@@ -131,7 +131,7 @@ npm run dev
 
 ## 未来规划
 
-- **后端演进规划**：[docs/future-plan-backend-2026-12-03.md](docs/future-plan-backend-2026-12-03.md) — 涵盖视频类型集合化、主/子 Agent 工具与血缘补齐、Harness 工作流优化、规划书视觉细化、场景级 Subagent 团队编排、提示词体系治理、字幕可插拔化与动画效果升级。
+- **后端演进规划**：[docs/future-plan-backend-2026-12-03.md](docs/future-plan-backend-2026-12-03.md) — 涵盖视频类型集合化、主/子 Agent 工具与血缘补齐、Harness 工作流优化、规划书视觉细化、场景级 Subagent 团队编排、提示词体系治理、动画 Agent 两阶段（先规划出词再生成代码）重构、字幕可插拔化与动画效果升级。
 - **前端演进规划**：[Clipweight_Client · 前端未来演进规划（2026-12-03）](https://github.com/Zam233/Clipweight_Client/blob/doc/zam_future_plan/docs/future-plan-frontend-2026-12-03.md)（[`master`](https://github.com/Zam233/Clipweight_Client/blob/master/docs/future-plan-frontend-2026-12-03.md)）。
 
 ## 许可证
