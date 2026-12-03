@@ -569,11 +569,12 @@ async def workspace_events_stream(project_id: str,
             if not batch:
                 idle += 1
                 if idle % 15 == 0:
-                    yield ": keep-alive\n\n"
+                    # 发标准 data 帧 ping（EventSource.onmessage 会忽略 ": comment" 注释行，导致静默误报）
+                    yield f"data: {json.dumps({'type': 'ping', 't': int(time.time())})}\n\n"
             await asyncio.sleep(1)
 
     return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 
 def _check_file_allowed(raw: str) -> Path:

@@ -237,3 +237,69 @@ async def test_mix_audio_zero_volume_is_preserved(tmp_path: Path) -> None:
     ]
     await rs._mix_audio(str(video), segments, str(out), afp="", bfp="")
     assert "volume=0.0" in captured[0]
+
+
+def test_audio_eq_and_pan_filter_helpers() -> None:
+    """EQ 预设映射覆盖全部 7 种前端枚举；声像滤镜正确钳制并忽略居中/None。"""
+    for preset in ("bass-boost", "vocal-boost", "treble-boost", "bass-reduce",
+                   "loudness", "podcast", "voice"):
+        flt = RenderService._audio_eq_filter(preset)
+        assert flt, f"预设 {preset} 应返回非空 FFmpeg 滤镜"
+        assert "equalizer=" in flt
+    assert RenderService._audio_eq_filter("none") == ""
+    assert RenderService._audio_eq_filter(None) == ""
+    assert RenderService._audio_eq_filter("unknown-eq") == ""
+
+    assert RenderService._audio_pan_filter(None) == ""
+    assert RenderService._audio_pan_filter(0.0) == ""
+    assert "c0=1.000*c0|c1=0.000*c1" in RenderService._audio_pan_filter(-1.0)
+    assert "c0=0.000*c0|c1=1.000*c1" in RenderService._audio_pan_filter(1.0)
+    assert "c0=0.500*c0|c1=1.000*c1" in RenderService._audio_pan_filter(0.5)
+    # 越界值安全钳制到 [-1, 1]
+    assert "c0=0.000*c0|c1=1.000*c1" in RenderService._audio_pan_filter(5.0)
+
+
+@pytest.mark.asyncio
+async def test_mix_audio_applies_eq_preset_and_stereo_pan_multi_and_single(tmp_path: Path) -> None:
+    """多音源与单音源路径均正确注入 eq_preset 与 audio_pan 滤镜。"""
+    video = tmp_path / "video.mp4"
+    voice = tmp_path / "voice.wav"
+    bgm = tmp_path / "bgm.mp3"
+    for p in (video, voice, bgm):
+        p.write_bytes(b"x" * 64)
+    out = tmp_path / "out.mp4"
+    rs = RenderService(work_dir=tmp_path / "work")
+    captured: list[str] = []
+
+    async def fake_ff(cmd, **kwargs):
+        captured.append(" ".join(cmd))
+        out.write_bytes(b"mp4")
+        return type("R", (), {"returncode": 0})()
+
+    rs._ff = fake_ff  # type: ignore[method-assign]
+
+    # 1) 多音源 C11 路径
+    segments_multi = [
+        {"source_path": str(voice), "volume": 1.0, "start_sec": 0, "duration_sec": 3,
+         "is_voice": True, "eq_preset": "podcast", "audio_pan": -0.5},
+        {"source_path": str(bgm), "volume": 0.3, "start_sec": 0, "duration_sec": 3,
+         "is_bgm": True, "eq_preset": "bass-reduce", "audio_pan": 0.4},
+    ]
+    await rs._mix_audio(str(video), segments_multi, str(out), afp="", bfp="")
+    multi_cmd = captured[0]
+    assert "acompressor=" in multi_cmd
+    assert "highpass=f=120" in multi_cmd
+    assert "pan=stereo|c0=1.000*c0|c1=0.500*c1" in multi_cmd
+    assert "pan=stereo|c0=0.600*c0|c1=1.000*c1" in multi_cmd
+
+    # 2) 单音源回退路径
+    captured.clear()
+    segments_single = [
+        {"source_path": str(voice), "volume": 1.0, "start_sec": 0, "duration_sec": 3,
+         "eq_preset": "voice", "audio_pan": 0.8, "denoise": True},
+    ]
+    await rs._mix_audio(str(video), segments_single, str(out), afp="", bfp="")
+    single_cmd = captured[0]
+    assert "afftdn=nr=12:nf=-25" in single_cmd
+    assert "equalizer=f=3000" in single_cmd
+    assert "pan=stereo|c0=0.200*c0|c1=1.000*c1" in single_cmd

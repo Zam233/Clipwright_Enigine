@@ -171,6 +171,32 @@ def test_events_stream_emits_sse_frames(monkeypatch):
     assert any("data:" in str(c) for c in chunks)
 
 
+def test_events_stream_emits_ping_heartbeat(monkeypatch):
+    """空转期间按 _SSE_PING_INTERVAL_SEC 推标准 ping data 帧并附防缓冲响应头。"""
+    from clipwright.api import task as api
+
+    monkeypatch.setattr(api, "_SSE_POLL_INTERVAL_SEC", 0.005)
+    monkeypatch.setattr(api, "_SSE_PING_INTERVAL_SEC", 0.01)
+
+    client = _client()
+    tid = client.post("/api/task", json={"topic": "heartbeat"}).json()["task"]["id"]
+
+    async def collect_one_ping():
+        transport = _FakeRequest()
+        resp = await api.stream_task_events(tid, transport)  # type: ignore[arg-type]
+        assert resp.headers.get("cache-control") == "no-cache"
+        assert resp.headers.get("x-accel-buffering") == "no"
+        async for chunk in resp.body_iterator:  # type: ignore[union-attr]
+            text = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+            if '"type": "ping"' in text or '"type":"ping"' in text:
+                return text
+        return ""
+
+    ping_frame = asyncio.run(collect_one_ping())
+    assert ping_frame.startswith("data: ")
+    assert '"ping"' in ping_frame
+
+
 class _FakeRequest:
     """最小 Request：SSE 生成器只用 is_disconnected()；鉴权只读 state。"""
 
