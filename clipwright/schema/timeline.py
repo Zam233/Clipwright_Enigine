@@ -115,8 +115,17 @@ class Clip(BaseModel):
     label_color: Optional[str] = Field(default=None, description="片段标签颜色（hex）")
     notes: Optional[str] = Field(default=None, description="片段备注")
 
-    # 音频 EQ 预设
-    eq_preset: Optional[str] = Field(default=None, description="音频 EQ 预设名称。【预留未实现】混音端无 EQ 滤镜，设置无效果")
+    # 音频 EQ 预设与立体声声像（渲染混音端通过 FFmpeg equalizer / pan 滤镜生效）
+    eq_preset: Optional[str] = Field(
+        default=None,
+        description="音频 EQ 预设名称：none / bass-boost / vocal-boost / treble-boost / bass-reduce / loudness / podcast / voice",
+    )
+    audio_pan: Optional[float] = Field(
+        default=None,
+        ge=-1.0,
+        le=1.0,
+        description="立体声声像位置：-1.0（纯左）到 1.0（纯右），默认 0 居中",
+    )
 
     # 音频淡入淡出（M6：仅 audio / waveform 类型，渲染时 afade 应用）
     audio_fade_in_sec: Optional[float] = Field(default=None, ge=0, description="音频淡入时长（秒）")

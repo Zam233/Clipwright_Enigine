@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from typing import Any, Optional
 
@@ -21,6 +22,10 @@ from pydantic import BaseModel, Field
 from clipwright.schema.task import TaskRequest
 
 router = APIRouter(prefix="/api/task", tags=["task"])
+
+#: 任务 SSE 轮询间隔与空转心跳间隔（与 requirements.py 的 10s ping 对齐，防止前端 30s 静默误报）
+_SSE_POLL_INTERVAL_SEC: float = 0.5
+_SSE_PING_INTERVAL_SEC: float = 10.0
 
 #: 任务后台协程（用于"同一任务不并发跑两份"）
 _RUNNING: dict[str, asyncio.Task] = {}
@@ -323,6 +328,7 @@ async def stream_task_events(
 
     async def generator():
         last = start_seq
+        last_emit = time.monotonic()
         while True:
             if await request.is_disconnected():
                 return
@@ -330,14 +336,26 @@ async def stream_task_events(
             for event in pending:
                 last = event.seq
                 yield f"data: {json.dumps(event.to_public(), ensure_ascii=False)}\n\n"
+                last_emit = time.monotonic()
                 if event.type == "task_end":
                     return
             task = _kernel().get(task_id)
             if not pending and task is not None and task.terminal:
                 return
-            await asyncio.sleep(0.5)
+            if not pending and (time.monotonic() - last_emit) >= _SSE_PING_INTERVAL_SEC:
+                yield f"data: {json.dumps({'type': 'ping', 't': int(time.time())})}\n\n"
+                last_emit = time.monotonic()
+            await asyncio.sleep(_SSE_POLL_INTERVAL_SEC)
 
-    return StreamingResponse(generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/{task_id}/executions")

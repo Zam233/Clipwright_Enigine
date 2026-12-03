@@ -217,6 +217,18 @@ class TestCaptionStyleFields:
         with pytest.raises(Exception):
             Clip(**self.CAPTION_ARGS, audio_fade_in_sec=-1)
 
+    def test_audio_pan_field(self) -> None:
+        """立体声声像默认 None，合法区间 [-1, 1] round-trip 保持，越界拒绝。"""
+        clip = Clip(**self.CAPTION_ARGS)
+        assert clip.audio_pan is None
+        c2 = Clip(**self.CAPTION_ARGS, audio_pan=-0.5)
+        restored = Clip(**c2.model_dump(mode="json"))
+        assert restored.audio_pan == -0.5
+        with pytest.raises(Exception):
+            Clip(**self.CAPTION_ARGS, audio_pan=-1.5)
+        with pytest.raises(Exception):
+            Clip(**self.CAPTION_ARGS, audio_pan=1.5)
+
     def test_group_id_field(self) -> None:
         """M2: group_id 字段默认 None，赋值后 round-trip 保持。"""
         clip = Clip(**self.CAPTION_ARGS)

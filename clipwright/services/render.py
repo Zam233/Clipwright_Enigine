@@ -1470,9 +1470,11 @@ class RenderService:
                              mask_rotation=getattr(clip, 'mask_rotation', None),
                              mask_feather=getattr(clip, 'mask_feather', None),
                              mask_inverted=getattr(clip, 'mask_inverted', None),
-                             # /M6: 音频淡入淡出
+                             # /M6: 音频淡入淡出、EQ 预设与立体声声像
                              audio_fade_in_sec=getattr(clip, 'audio_fade_in_sec', None),
                              audio_fade_out_sec=getattr(clip, 'audio_fade_out_sec', None),
+                             eq_preset=getattr(clip, 'eq_preset', None),
+                             audio_pan=getattr(clip, 'audio_pan', None),
                              # 视频特效
                              fx_brightness=getattr(clip, 'fx_brightness', None),
                              fx_contrast=getattr(clip, 'fx_contrast', None),
@@ -3574,6 +3576,42 @@ class RenderService:
             v["fade_in"] = float(v.get("fade_in") or 0)
             v["fade_out"] = float(v.get("fade_out") or 0)
 
+    # 音频 EQ 预设 → FFmpeg 滤镜链（与前端 AudioSection.tsx 预设枚举一一对齐）
+    _AUDIO_EQ_FILTERS: dict[str, str] = {
+        "bass-boost": "equalizer=f=100:width_type=o:width=1.5:g=6,equalizer=f=250:width_type=o:width=1.5:g=3",
+        "vocal-boost": "highpass=f=80,equalizer=f=2500:width_type=o:width=1.5:g=4,equalizer=f=5000:width_type=o:width=1.5:g=2",
+        "treble-boost": "equalizer=f=6000:width_type=o:width=1.5:g=5,equalizer=f=10000:width_type=o:width=1.5:g=3",
+        "bass-reduce": "highpass=f=120,equalizer=f=100:width_type=o:width=1.5:g=-6",
+        "loudness": "equalizer=f=100:width_type=o:width=1.5:g=4,equalizer=f=8000:width_type=o:width=1.5:g=4",
+        "podcast": "highpass=f=85,equalizer=f=200:width_type=o:width=1.5:g=-2,equalizer=f=3000:width_type=o:width=1.5:g=3,acompressor=threshold=-18dB:ratio=3:attack=10:release=120",
+        "voice": "highpass=f=80,equalizer=f=250:width_type=o:width=1.5:g=-2,equalizer=f=3000:width_type=o:width=1.5:g=3.5",
+    }
+
+    @classmethod
+    def _audio_eq_filter(cls, preset: str | None) -> str:
+        """将预设名映射为 FFmpeg 音频 EQ 滤镜链；none/空值/未知预设返回空串安全跳过。"""
+        if not preset or not isinstance(preset, str):
+            return ""
+        key = preset.strip().lower()
+        if not key or key == "none":
+            return ""
+        return cls._AUDIO_EQ_FILTERS.get(key, "")
+
+    @staticmethod
+    def _audio_pan_filter(pan: float | None) -> str:
+        """立体声声像（-1.0 纯左 ~ 1.0 纯右）→ FFmpeg stereo pan 滤镜；居中或未设返回空串。"""
+        if pan is None:
+            return ""
+        try:
+            p = max(-1.0, min(1.0, float(pan)))
+        except (TypeError, ValueError):
+            return ""
+        if abs(p) <= 1e-3:
+            return ""
+        left = min(1.0, 1.0 - p)
+        right = min(1.0, 1.0 + p)
+        return f"aformat=channel_layouts=stereo,pan=stereo|c0={left:.3f}*c0|c1={right:.3f}*c1"
+
     @staticmethod
     def _audio_volume(value):
         """0 是合法音量；不能用 `or 1.0` 把 0 抹成 1。"""
@@ -3618,6 +3656,9 @@ class RenderService:
                     "is_bgm": bool(seg.get("is_bgm")),
                     # 轮 95：语音降噪标记（afftdn 消费）
                     "denoise": bool(seg.get("denoise")),
+                    # EQ 预设与立体声声像
+                    "eq_preset": seg.get("eq_preset"),
+                    "audio_pan": seg.get("audio_pan"),
                     # 源内偏移与时间线位置分离
                     "source_offset": float(
                         seg.get("source_offset_sec",
@@ -3666,6 +3707,12 @@ class RenderService:
                     # 对人声友好；上传配音/嘈杂环境录制的旁白显著受益）
                     if v.get("denoise"):
                         parts.append("afftdn=nr=12:nf=-25")
+                    eq_f = self._audio_eq_filter(v.get("eq_preset"))
+                    if eq_f:
+                        parts.append(eq_f)
+                    pan_f = self._audio_pan_filter(v.get("audio_pan"))
+                    if pan_f:
+                        parts.append(pan_f)
                     if abs(sp - 1.0) > 1e-3:
                         remaining = sp
                         while remaining > 2.0:
@@ -3771,6 +3818,14 @@ class RenderService:
             elif so > 0:
                 afilters.append(f"atrim=start={so:.6f}")
                 afilters.append("asetpts=PTS-STARTPTS")
+            if v0.get("denoise"):
+                afilters.append("afftdn=nr=12:nf=-25")
+            eq_fb = self._audio_eq_filter(v0.get("eq_preset"))
+            if eq_fb:
+                afilters.append(eq_fb)
+            pan_fb = self._audio_pan_filter(v0.get("audio_pan"))
+            if pan_fb:
+                afilters.append(pan_fb)
             if abs(speed - 1.0) > 1e-3:
                 remaining = speed
                 while remaining > 2.0:
