@@ -93,7 +93,7 @@ flowchart TD
 
 #### 4.1.1 用户交互流程（端到端 UX）
 1. **进入批注模式**：
-   - 用户在时间轴或监视器中选中任意场景/片段（或将播放头停在需要修改的画面），点击**监视器顶部工具栏**新增的 **「批注 / Comment」** 按钮（快捷键 `C`，需接入冷启动快捷键冲突检测）。
+   - 用户在时间轴或监视器中选中任意场景/片段（或将播放头停在需要修改的画面），点击**监视器顶部工具栏**（`PreviewPanel.tsx` Header 右侧、缩放按钮左侧）新增的 **「批注 / Comment」** 按钮（默认快捷键 **`Shift+C`**，避开已绑定 `tool-razor` 剃刀工具的 `C` 键，并注册进 `defaultBindings.ts` 接入冷启动快捷键冲突检测）。
    - 进入批注模式后：
      - 若当前正在播放，**自动暂停**以锁定当前帧；
      - 监视器光标切换为十字准星（`crosshair`），原有变换手柄与拖拽擦洗暂时让位给框选层（避免手势冲突）；
@@ -216,6 +216,49 @@ flowchart TD
   - 在 `produce_scene` 中将复杂动画拆为 **Stage A（LLM 规划动画蓝图 + 生成专属代码提示词）→ Stage B（代码生成 + `visual_judge` 帧检局部回炉修复）**，天然融入分幕工作流。
 - **前端对话流连续工具折叠摘要（解决 G9）**：
   - `SessionTimeline.tsx` 引入分组折叠渲染器：连续的 `tool` / `skill` / `subagent` 事件自动折叠为一行可展开摘要（例：`运行 12 次工具、派发 9 个幕 Subagent ▾`），保留默认展开的关键里程碑文本、批注卡、规划卡、变更对照表与提问卡，大幅提升长对话可读性。
+
+---
+
+### 4.4 前端专项适配规格（对齐现有 D1–D5 / M0–M5 架构与红线）
+
+为防止仅停留在功能描述、落地时与现有前端重构成果（D1 监视器唯一传输条、D2 右侧单栏双 Tab、D3 底部非遮挡 Diff 抽屉、60 tok/s 性能基线、57 项快捷键、全站动态 i18n）发生冲突，补充以下 **6 大模块文件级前端适配契约**：
+
+#### 1. Store 边界与状态隔离（不污染撤销栈）
+- **新增 `src/stores/visualCommentStore.ts`**：独立管理 `mode: 'select' | 'comment'`、`draftComments`、`submittedComments`、`activeRect`、`editingCommentId`；按 `projectId + sessionId` 隔离，切换项目时原子清空并水合 `GET /api/requirements/{sid}/comments`。**严禁**将批注草稿写入 `timelineStore` 或 `historyStore`，避免 `Ctrl+Z` 误撤批注或把批注混入剪辑撤销栈。
+- **扩展 `src/stores/taskStore.ts` & `src/stores/sessionTimelineStore.ts`**：新增对 `scene_team_init`、`scene_status_update`、`scene_team_merge`、`visual_comment_status` 四个 SSE 事件的消费，全部走既有 **帧级 rAF 合批 + O(1) 增量索引**，确保 `useEditorAiBadge.perf.test.tsx` 连续 100 帧 `chunk/thinking` 仍保持 **0 额外重绘**。
+- **扩展 `src/types/timeline.ts` & `src/features/agent/selectionSnapshot.ts`**：为 `Clip` 增加 `scene_id?: string`、`shot_id?: string`，为 `Timeline` 增加 `scenes?: TimelineSceneSpan[]`；`buildSelectionSnapshot()` 透传 `scene_id` 与所属幕起止时间。
+
+#### 2. 监视器画布手势互斥、坐标系换算与双图合成（`src/features/preview/`）
+- **手势状态机统一收口（`canvasClickAction.ts` + `PreviewPanel.tsx`）**：
+  - 引入交互模式 `'select' | 'comment'`；进入 `'comment'` 模式时自动暂停播放、隐藏变换控制框、屏蔽拖拽擦洗/单击选片段/双击改字，所有指针事件交由 `PreviewCommentOverlay` 处理；
+  - 批注弹窗开启时挂载既有 `useModalKeybindingGuard`（键盘锁），确保输入中文/空格/退格/方向键不误触播放或删片段；按 `Esc` 优先关闭弹窗，再按 `Esc` 退出批注模式回 `'select'`（不误清空时间轴选中状态）。
+- **有效渲染区归一化坐标**：BBox 必须以 `CanvasRenderer` 实际绘制的视频画面矩形 `contentRect`（扣除 letterbox/pillarbox 黑边并计入 `zoomLevel`）为基准做 `[0, 1]` 归一化与反算，窗口缩放或切换工作区预设时框选框位置零漂移。
+- **离屏双图合成一致性**：复用 `PreviewPanel.tsx:669-712` 的离屏合成逻辑，依次绘制视频/图片底图、MG 矢量层（`mgRenderer`）、文字/字幕层与 `MotionSpecOverlay` 近似层，再叠加编号红框导出 `annotated_frame`（长边 ≤1280px）与外扩 10% padding 的 `crop_frame`；无视频帧或跨域资源异常时提供可读降级提示，不崩溃。
+- **入口挂载点**：批注按钮（含激活高亮态与待发数量徽标）挂载在 `PreviewPanel.tsx` 顶栏右侧缩放控件左侧，同时预留 `<Slot name="preview.toolbar" />` 供插件扩展，不破坏 D1 底部 `PreviewControls` 的传输条极简布局。
+
+#### 3. 编辑器时间轴 Canvas 2D 适配（`src/features/timeline/engine/`）
+- **幕/章节色带（Scene Band）**：在 `TimelineEngine.ts` 与 `renderers.ts` 标尺下方增加紧凑幕分区条（高度 18–20px），渲染 `A01..A16` 标题与状态点；支持 hover 高亮该幕所有片段、单击选幕、右键菜单触发「批注该幕 / 单幕重跑」。
+- **标尺批注图钉**：在时间轴标尺上绘制 `VisualComment` 小气泡标记（区分草稿/处理中/已解决三色），点击图钉自动 `seek` 到 `time_sec` 并在预览画布高亮对应 BBox。
+- **非遮挡 Diff 抽屉按幕分组（D3 升级）**：`TimelineDiffView.tsx` 在多幕修改场景下支持按 `scene_id` 分组折叠展示变更片段，支持按幕批量勾选合并。
+
+#### 4. 右侧单栏双 Tab 窄栏布局适配（严守 D2：桌面端 320–420px，中心区 ≥480px）
+- **`ComposerBar.tsx` 四类上下文防挤压**：同时可能存在「选中片段」「In/Out 选区」「多图上传队列」「`N 条批注` 胶囊」，窄栏下必须收纳为**单行横向紧凑胶囊条**，点击对应胶囊通过 `AnchoredPortal` 向上弹出明细浮层（支持缩略图预览、删除、跳帧），绝不把输入框挤出视口；同时接入 `multiple` 选图、拖拽放图与 `Ctrl+V` 剪贴板贴图。
+- **`SceneTeamBoard` 窄栏微矩阵**：在 Copilot 顶栏/轨迹区采用「总进度条（`10/16 幕`）+ 4 列紧凑幕胶囊网格（`A01 ✓` / `A02 ⟳`）」，点击单幕进入既有 `CopilotSubagentTab` 查看思考/工具/产物，并内嵌单幕 `SendMessage` 追问框与「单幕重跑」按钮。
+- **连续工具调用折叠摘要（`SessionTimeline.tsx`）**：仅在视图层用 memoized selector 将连续同类 `tool / skill / subagent` 行归并成 1 行可展开摘要（运行中组默认露最新一条状态；遇到 `error / degradation / question / comment_receipt / delivery_summary` 强制断组显露），不改动底层事件数组、不破坏 `EventFeed` 250 条窗口化。
+- **聊天流交付卡片（`DeliverySummaryCard`）**：将原本藏在 Trace Tab 的完成/降级信息以紧凑卡片引入聊天流，支持双列变更表（点击幕号直接跳转预览播放头）、素材到位率（如 `208/212`）与未采用素材说明，所有文本字段强制过 `asText()`（不变量 #13）。
+
+#### 5. 规划书交互解锁、多题表单与预算提醒
+- **解锁 `ReviewPanel.tsx`**：移除 `ReviewPanel.tsx:238-243` 对 `PlanReviewPanel` 的 `readOnly + hideConfirm` 强制锁定，接入 `VisualDirectionCard`（配色板/字体/动效流派切换）、`QuoteBanner`（执行前耗时与费用预估）、每幕镜头数与字幕错字行内编辑；点击「保存并确认」时先 `PATCH /api/requirements/{sid}/plan` 写回，再触发 `confirmPlanAction`。
+- **多题澄清升级**：`TaskQuestionCard.tsx` 与 `SessionTimeline.tsx (QuestionActions)` 兼容单题单选老格式与新 `questions[]` 批量表单（支持 `multi_select` 复选框 + 底部统一提交）。
+- **挂载孤岛 `BudgetBar`**：将当前未挂载的 `src/features/supervisor/BudgetBar.tsx` 轻量化后接入 Copilot 顶栏/底栏状态条（仅在配置了预算上限或余额低于 20% 时显露提醒）。
+
+#### 6. 快捷键、API 客户端、i18n 与主题适配清单
+- **快捷键（`src/features/keyboard/defaultBindings.ts`）**：新增 `preview-comment`（默认 `shift+c`，零冲突，绝不占用 `c` 剃刀工具），自动纳入设置页冷启动冲突检测与快捷键速查表（57 → 58 项）。
+- **API 客户端（`src/services/api/`）**：
+  - `workspace.ts`：`uploadAnnotationFrames(projectId, fullBlob, cropBlob)`、`uploadMaterialsBatch(projectId, files[])`；
+  - `requirements.ts`：`submitComments(sid, comments[])`、`listComments(sid)`、`updateComment(sid, cid, patch)`、`patchPlan(sid, patch)`、`getPlanQuote(sid)`；
+  - `task.ts`：`sendSceneMessage(taskId, sceneId, text, attachments)`、`rerunScene(taskId, sceneId, instruction)`。
+- **全站动态 i18n & 双主题**：所有新增按钮、提示条、胶囊、弹窗、批注状态、幕进度与错误文案必须同步补齐 `src/locales/zh.json` 与 `src/locales/en.json`（过 `npm run check:i18n`），并在暗/亮双主题下校验 BBox 框选框、批注编号与按钮对比度（不低于 WCAG AA）。
 
 ---
 
