@@ -137,6 +137,11 @@ Open <http://localhost:5173>. The Vite dev server proxies `/api` to the engine (
 | Realtime | SSE (task events / session timeline / render progress / agent stream) |
 | Testing | pytest, prompt lint (strict), ruff error gate |
 
+## Roadmap
+
+- **Backend Future Plan**: [docs/future-plan-backend-2026-12-03.md](docs/future-plan-backend-2026-12-03.md) — prioritized roadmap covering video type bundles, main/subagent tool & lineage completion, Harness workflow optimization, visual direction planning, scene-level subagent teams, prompt governance, two-stage LLM animation planning → codegen, pluggable subtitles, and animation upgrades.
+- **Frontend Future Plan**: [Clipweight_Client · future-plan-frontend-2026-12-03.md](https://github.com/Zam233/Clipweight_Client/blob/doc/zam_future_plan/docs/future-plan-frontend-2026-12-03.md) ([`master`](https://github.com/Zam233/Clipweight_Client/blob/master/docs/future-plan-frontend-2026-12-03.md)).
+
 ## License
 
 [Mozilla Public License 2.0](LICENSE) © Clipwright contributors.
