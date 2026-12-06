@@ -52,7 +52,7 @@ flowchart TD
 |---|---|---|---|---|---|
 | **G1** | **预览画布框选批注（Comment）** | `PreviewPanel.tsx` 仅支持暂停拖拽变换、拖动擦洗、单击选片段、双击改字、下载单帧 PNG（`onSnapshot`）；无任何 ROI 框选与批注浮层 | 完全空白（无批注 Schema、无接口、`context_loader.py` 不支持注入帧图与 BBox） | **前后端完全缺失**：缺顶部 Comment 按钮、画布 BBox 拖拽框选、多条批注暂存与画布图钉、帧图+裁剪图落盘、结构化 `VisualComment` 注入主 Agent 与回执状态 | **P0** |
 | **G2** | **时间线 ↔ 幕/场景一等归属（`scene_id / act_id`）** | `src/types/timeline.ts` 的 `Clip` / `Timeline` / `TimelineMarker` **零 `scene_id` / `act_id` 字段**；仅靠 `start_sec` 与无类型 `metadata` | `ProductionPlan` 有 `scenes`，但合入扁平 `Timeline` 后未强制打标 `scene_id`，也没有按幕组织的局部时间线模型 | 预览批注、单幕重录、场景团队进度矩阵全部需要 `Clip ↔ Scene/Act` 强映射；当前无法从选中片段/时间点稳定反查所属幕 | **P0** |
-| **G3** | **按幕 N 并发 Subagent + 持久会话 `SendMessage` + 增量重录** | `TaskRuns.tsx` 支持按阶段查看 run、发单条待消费 note（`runMessage`）和整阶段重跑（`runReplay`）；无按幕进度矩阵与单幕重跑按钮 | `agent_loop.py:drive` 工具调用**严格串行**（`for call in calls`）；`delegate_agent` 写死 6 阶段枚举；子 Agent 无状态用完即毁，`AgentBus` 无活会话双向邮箱；仅动画支持 `retry_clip_ids` | 无法按幕并发拉起 N 个 Subagent；无活会话 `SendMessage` 跨幕纠偏；修改 1 幕无法只重录该幕并复用其余幕 | **P0** |
+| **G3** | **通用 Subagent 复活机制（`subagent_id` + `send_message`）+ 按幕 N 并发 + 全量无截断回传** | `TaskRuns.tsx` 仅支持按阶段看 run、留单条被动便条（`runMessage`）与整阶段重跑；无法按 `subagent_id` 查看完整对话/输出或主动复活已结束子 Agent | `agent_loop.py:drive` 工具调用**严格串行**；`delegate_agent` 写死 6 阶段；子 Agent 用完即毁且不存 `messages[]`；**`spawn.py:305` 把调研输出硬截断为 `text[:2000]`**；主 Agent 工具面无 `send_message` 工具，`add_pending_note` 仅是不会唤醒子 Agent 的内存便条 | 缺通用 Subagent 持久会话与复活机制（无法给已结束的调研/阶段/幕子 Agent 发消息继续干活）；调研与子 Agent 全量信息丢失/截断；无法 N 并发派发与按幕增量重录 | **P0** |
 | **G4** | **按幕局部渲染 + 全局 `Assemble` 混音合片** | 仅支持整片渲染与全轨时间线 Diff | `render.py` 渲染扁平单条时间线（改 1 幕视频即全片缓存失效）；`loudnorm` 仅单遍且无后验审计；`render.py:_mix_audio` 侧链闪避只绑**第一个**人声且 BGM 硬截断 `bgm_bases[:3]`；`audio_agent.py` 忽略章节切歌、无自动音效布点 | 缺分幕子成片渲染 + `assemble_video` 拼接缓存；缺二遍精确 LUFS + 多章节 BGM 切换全量闪避 + 批量音效点自动布点 | **P0** |
 | **G5** | **多图直传对话流 + VLM 识图归类 + 场景路由** | `ComposerBar.tsx` 文件选择无 `multiple`（只读 `files[0]`）、无缩略图队列、无粘贴/拖拽传图 | `api/requirements.py:/upload/{session_id}` 单文件临时看图描述后 **立即 `os.unlink` 删除文件**，不入工作区 `materials/`；`ChatRequest` 仅接受纯文本 | 用户无法在对话中一次发多张素材图让 Agent 识图登记、自动归幕并定向触发受影响幕重录 | **P1** |
 | **G6** | **原声 ASR 词级时间戳 + 原稿差异纠错 + 严格强对轴** | 支持音频上传与基础字幕展示 | `plugins/stt_providers/backends.py` 开 `word_timestamps=True` 却**丢弃了 `words` 数组**；`STTService.align` 竟是**按字数比例平分时长**（无声学对轴）；无 ASR 与原稿 diff 纠错；`WhisperTranscribeTool` 有字段访问 bug | 长片口播原声字幕容易错字、跨幕时间漂移，缺少严格字级对齐校验门禁 | **P1** |
@@ -152,7 +152,7 @@ flowchart TD
 
 ---
 
-### 4.2 底座重构：时间线 ↔ 幕归属 + 按幕 N 并发 Subagent 团队 + `SendMessage` + 增量合片
+### 4.2 底座重构：时间线 ↔ 幕归属 + 通用 Subagent 复活机制 + 按幕 N 并发团队 + 增量合片
 
 #### 4.2.1 一等 `scene_id` / `act_id` 归属模型（解决 G2）
 - 后端 `clipwright/schema/timeline.py` 与前端 `src/types/timeline.ts`：
@@ -160,17 +160,41 @@ flowchart TD
   - `Timeline` 新增 `scenes?: TimelineSceneSpan[]`（`{ scene_id, act_index, title, start_sec, end_sec, status, shot_count, render_hash, segment_path }`）；
   - 时间轴标尺增加**章节/幕分区色带**，支持点击幕标题一键选中整幕或发起单幕批注/重跑。
 
-#### 4.2.2 主循环并发派发 + 按幕持久 Subagent + `SendMessage`（解决 G3，直接落地 #2 / #3 / #7）
-- **解除主循环串行瓶颈**：`services/agent_loop.py:drive` 改造为支持同轮只读工具与 `delegate_scene_batch` 通过 `asyncio.gather` + `asyncio.Semaphore(max_concurrent_scenes)`（默认 4–8，可配至 16）真正并发执行。
-- **引入 `SceneSubagent`（按幕自治单元）**：
-  - 支持两种模式：`plan_scene`（规划阶段：输出本幕分镜、MG/动画规划与提示词、素材清单）与 `produce_scene`（制作阶段：素材落实、动效代码生成、字幕对轴、局部质检，输出 `SceneTimelinePatch` + `scene_N.mp4`）；
-  - **持久会话上下文 + `SendMessage(target_scene_id, instruction, attachments)`**：
-    - 每个幕 Subagent 的上下文与黑板分片持久化在 `workspace/scenes/<scene_id>/`（含 `plan.json`、`history.jsonl`、`patch.json`、`report.md`）；
-    - 当主 Agent 跨幕巡检发现冲突、用户发来多张新图、或收到某几幕的 `VisualComment` 时，主 Agent 通过 `SendMessage` 唤醒指定幕 Subagent，**带着历史记忆增量修改该幕**，其余未受影响的幕 100% 跳过。
-- **SSE 幕进度聚合协议**：
-  - 新增 `scene_team_init`、`scene_status_update`、`scene_team_merge` 事件，携带 `completed_count / total_count / pending_scene_ids[]`，前端据此渲染紧凑进度条与幕矩阵，且不破坏 `useEditorAiBadge` 60 tok/s 0 额外重绘性能红线。
+#### 4.2.2 通用 Subagent 复活机制与全量信息获取（解决 G3，直接落地 #7 / #3）
+面向**所有类型子 Agent**（阶段子 Agent `stage`、只读调研员 `research`、按幕子 Agent `scene`）建立统一的持久会话与复活抽象，不再把 `send_message` 绑死在某一特定业务类型上：
 
-#### 4.2.3 分幕渲染缓存 + 全局 `Assemble` 专业混音（解决 G4）
+1. **双层身份契约：`subagent_id`（长生命周期会话）vs `run_id`（单次执行）**：
+   - 任意子 Agent 首次被派发时，分配唯一持久化 **`subagent_id`**（如 `sa_01J...`，同时支持绑定可读唯一别名如 `scene:A08`、`stage:edit`、`research:fact_01`）；
+   - 单次执行完成后，子 Agent **不销毁上下文**，而是落盘转入 **`idle`（休眠态，零协程/内存常驻开销）**，持久化至 `workspace/subagents/<subagent_id>/`：
+     - `session.json`：会话元数据（`subagent_id`, `task_id`, `kind`, `role`, `stage`, `scene_id`, `aliases[]`, `tools`, `provider`, `model`, `state: running|idle|failed|cancelled`, `latest_run_id`, `total_attempts`, `total_cost_usd`）；
+     - `messages.jsonl`：**完整多轮 LLM 对话轨迹**（append-only 记录 `system` / `user` / `assistant` / `tool_call` / `tool_result`）；
+     - `output_full.md` & `result_latest.json`：完整无截断正文输出与结构化产物清单；
+     - `state.json`：局部结构化状态与黑板分片引用（如幕子 Agent 的 `plan.json` / `patch.json`）。
+   - 初次派发与每一次 `send_message` 复活执行，均产生独立 **`run_id`**、递增 `attempt` 并记录 `subagent_id` 与 `prev_run_id`，严格遵守 `AGENTS.md` 不变量 #16（归属校验强制验证 `subagent.task_id === task_id`）。
+2. **取消调研/子 Agent 输出截断 & 主 Agent 获取全部信息**：
+   - **彻底移除截断**：删除 `clipwright/supervisor/spawn.py:305` 的 `text[:2000]` 截断（UI 列表预览仍可按需展示截断摘要，但**存储层与返回给主 Agent 的正文严禁截断**）；
+   - **全量返回与按需深读**：
+     - 每次子 Agent 执行/复活结束，返回给主 Agent 的 `AgentResult` 必携带 `subagent_id`、`run_id`、`attempt`、**完整未截断输出正文**（超单条内联上下文阈值如 32KB 时，同步返回 `output_full_path` + `output_bytes` + `output_sha256` 供全文读取，绝不悄悄丢字）、完整 `outputs`、`writes`、`tool_calls`、`degradations`、`needs`、`report_path` 与 `cost_usd`；
+     - 主 Agent 工具面提供 **`get_subagent(subagent_id, include_messages=false, message_offset=0)`** 与 **`list_subagents()`**：主 Agent 可随时读取任意子 Agent 的**全部信息**（完整输出、全部历史 run、全部工具调用明细、产物路径及分页读取完整 `messages.jsonl` 对话上下文），不再盲猜子 Agent 干了什么。
+3. **通用复活工具：`send_message(subagent_id, message, attachments?, budget_delta?)`**：
+   - 注册到主 Agent 工具面（`tool/surface.py`，`permission_tier="costly"`），支持传入 `subagent_id` 或唯一别名（如 `scene:A08`）；
+   - **确定性复活流水线（`services/subagent_session.py`）**：
+     1. 校验任务归属（`subagent.task_id === current_task_id`），跨任务直接拒绝；
+     2. 单会话互斥锁（`Lock(subagent_id)`）：同一子 Agent 运行中收到新消息时按队列串行等待，严防并发写花 `messages.jsonl`；
+     3. 加载 `session.json` + `messages.jsonl` + `state.json`，原样继承 `kind / role / tools / provider / model`（严格复用原权限策略，**禁止复活时越权提权**）；若历史 `messages.jsonl` 逼近上下文窗口上限，自动做保真摘要压缩（保留 `system`、全部产物引用与最近 N 轮原文，磁盘 `messages.jsonl` 仍保留全量）；
+     4. 追加新的 `user` 提示词与多模态 `attachments`（如预览批注帧图或用户补传素材）→ 创建新 `run_id`（`attempt += 1`）→ 唤醒继续工作 → 落盘新轮对话与完整输出后重新进入 `idle` 休眠态；
+     5. 成本累计进主任务账单，绝不双计（遵守不变量 #21）；取消主任务时 100% 级联终止所有正在运行的复活协程。
+   - **替代被动便条**：`POST /api/task/{task_id}/subagents/{subagent_id}/message`（兼容旧 `/runs/{run_id}/message`）直接触发通用复活流程，取代原 `add_pending_note` 的被动内存便条模式。
+
+#### 4.2.3 主循环并发派发 + 按幕 N 并发 Subagent 团队（基于通用复活底座，直接落地 #2）
+- **解除主循环串行瓶颈**：`services/agent_loop.py:drive` 改造为支持同轮只读工具、`delegate_scene_batch` 以及**同一轮针对多个不同 `subagent_id` 的并行 `send_message` 调用**，全部通过 `asyncio.gather` + `asyncio.Semaphore(max_concurrent_scenes)`（默认 4–8，可配至 16）真正并发执行（例如图 3 一次 `send_message ×9` 并行复活 9 个幕 Subagent）。
+- **`SceneSubagent` 作为通用持久 Subagent 的特化角色**：
+  - 每幕对应一个持久 `subagent_id`（绑定别名 `scene:<scene_id>`），支持 `plan_scene`（输出本幕分镜、动画规划与提示词、素材清单）与 `produce_scene`（素材落实、动效代码生成、字幕对轴、局部质检，输出 `SceneTimelinePatch` + `scene_N.mp4`）；
+  - 当主 Agent 跨幕巡检发现冲突、用户发来多张新图、或收到某几幕的 `VisualComment` 时，主 Agent 直接调用通用 `send_message(subagent_id="scene:A08", ...)` 并行复活受影响的几幕，**带着完整历史记忆增量修改**，其余未受影响的幕 100% 跳过。
+- **SSE 幕进度与复活状态事件协议**：
+  - 新增 `scene_team_init`、`scene_status_update`、`scene_team_merge` 及 `subagent_state_change(subagent_id, state: running|idle|failed, run_id, attempt)` 事件，携带 `completed_count / total_count / pending_scene_ids[]`，前端据此渲染紧凑进度条、幕矩阵与子 Agent 休眠/复活徽标，且守住 `useEditorAiBadge` 60 tok/s 0 额外重绘性能红线。
+
+#### 4.2.4 分幕渲染缓存 + 全局 `Assemble` 专业混音（解决 G4）
 - **分幕渲染 + 增量拼接（`services/scene_assembler.py` + `render.py`）**：
   - 每幕基于「本幕时间线切片 + 素材哈希 + 视觉令牌哈希」计算 `render_hash`，独立渲染缓存 `renders/scenes/<scene_id>_<hash>.mp4`；
   - 用户通过批注或补图只改了 3 幕时，**仅重渲染这 3 幕**，其余 13 幕直接流拷贝拼接（`-c copy` 或无缝转场拼接），大幅压缩迭代等待时间。
@@ -225,7 +249,7 @@ flowchart TD
 
 #### 1. Store 边界与状态隔离（不污染撤销栈）
 - **新增 `src/stores/visualCommentStore.ts`**：独立管理 `mode: 'select' | 'comment'`、`draftComments`、`submittedComments`、`activeRect`、`editingCommentId`；按 `projectId + sessionId` 隔离，切换项目时原子清空并水合 `GET /api/requirements/{sid}/comments`。**严禁**将批注草稿写入 `timelineStore` 或 `historyStore`，避免 `Ctrl+Z` 误撤批注或把批注混入剪辑撤销栈。
-- **扩展 `src/stores/taskStore.ts` & `src/stores/sessionTimelineStore.ts`**：新增对 `scene_team_init`、`scene_status_update`、`scene_team_merge`、`visual_comment_status` 四个 SSE 事件的消费，全部走既有 **帧级 rAF 合批 + O(1) 增量索引**，确保 `useEditorAiBadge.perf.test.tsx` 连续 100 帧 `chunk/thinking` 仍保持 **0 额外重绘**。
+- **扩展 `src/stores/taskStore.ts` & `src/stores/sessionTimelineStore.ts`**：新增对 `scene_team_init`、`scene_status_update`、`scene_team_merge`、`subagent_state_change`、`visual_comment_status` 五类 SSE 事件的消费，全部走既有 **帧级 rAF 合批 + O(1) 增量索引**（按 `subagent_id` 聚合多轮复活 `attempt` 与 `running/idle` 状态），确保 `useEditorAiBadge.perf.test.tsx` 连续 100 帧 `chunk/thinking` 仍保持 **0 额外重绘**。
 - **扩展 `src/types/timeline.ts` & `src/features/agent/selectionSnapshot.ts`**：为 `Clip` 增加 `scene_id?: string`、`shot_id?: string`，为 `Timeline` 增加 `scenes?: TimelineSceneSpan[]`；`buildSelectionSnapshot()` 透传 `scene_id` 与所属幕起止时间。
 
 #### 2. 监视器画布手势互斥、坐标系换算与双图合成（`src/features/preview/`）
@@ -243,7 +267,7 @@ flowchart TD
 
 #### 4. 右侧单栏双 Tab 窄栏布局适配（严守 D2：桌面端 320–420px，中心区 ≥480px）
 - **`ComposerBar.tsx` 四类上下文防挤压**：同时可能存在「选中片段」「In/Out 选区」「多图上传队列」「`N 条批注` 胶囊」，窄栏下必须收纳为**单行横向紧凑胶囊条**，点击对应胶囊通过 `AnchoredPortal` 向上弹出明细浮层（支持缩略图预览、删除、跳帧），绝不把输入框挤出视口；同时接入 `multiple` 选图、拖拽放图与 `Ctrl+V` 剪贴板贴图。
-- **`SceneTeamBoard` 窄栏微矩阵**：在 Copilot 顶栏/轨迹区采用「总进度条（`10/16 幕`）+ 4 列紧凑幕胶囊网格（`A01 ✓` / `A02 ⟳`）」，点击单幕进入既有 `CopilotSubagentTab` 查看思考/工具/产物，并内嵌单幕 `SendMessage` 追问框与「单幕重跑」按钮。
+- **`SceneTeamBoard` & 通用 Subagent 复活详情**：在 Copilot 顶栏/轨迹区采用「总进度条（`10/16 幕`）+ 4 列紧凑幕胶囊网格（`A01 ✓` / `A02 ⟳`）」，点击任意幕或任意阶段/调研子 Agent 进入既有 `CopilotSubagentTab`（按 `subagent_id` 聚合展示全部历史轮次、完整未截断输出正文与工具轨迹），并内嵌通用 **`send_message` 复活追问框**（取代旧被动便条）与「单幕重跑」按钮。
 - **连续工具调用折叠摘要（`SessionTimeline.tsx`）**：仅在视图层用 memoized selector 将连续同类 `tool / skill / subagent` 行归并成 1 行可展开摘要（运行中组默认露最新一条状态；遇到 `error / degradation / question / comment_receipt / delivery_summary` 强制断组显露），不改动底层事件数组、不破坏 `EventFeed` 250 条窗口化。
 - **聊天流交付卡片（`DeliverySummaryCard`）**：将原本藏在 Trace Tab 的完成/降级信息以紧凑卡片引入聊天流，支持双列变更表（点击幕号直接跳转预览播放头）、素材到位率（如 `208/212`）与未采用素材说明，所有文本字段强制过 `asText()`（不变量 #13）。
 
@@ -257,7 +281,7 @@ flowchart TD
 - **API 客户端（`src/services/api/`）**：
   - `workspace.ts`：`uploadAnnotationFrames(projectId, fullBlob, cropBlob)`、`uploadMaterialsBatch(projectId, files[])`；
   - `requirements.ts`：`submitComments(sid, comments[])`、`listComments(sid)`、`updateComment(sid, cid, patch)`、`patchPlan(sid, patch)`、`getPlanQuote(sid)`；
-  - `task.ts`：`sendSceneMessage(taskId, sceneId, text, attachments)`、`rerunScene(taskId, sceneId, instruction)`。
+  - `task.ts`：`listSubagents(taskId)`、`getSubagent(taskId, subagentId, opts)`、`sendSubagentMessage(taskId, subagentId, text, attachments)`、`team(taskId)`、`rerunScene(taskId, sceneId, instruction)`。
 - **全站动态 i18n & 双主题**：所有新增按钮、提示条、胶囊、弹窗、批注状态、幕进度与错误文案必须同步补齐 `src/locales/zh.json` 与 `src/locales/en.json`（过 `npm run check:i18n`），并在暗/亮双主题下校验 BBox 框选框、批注编号与按钮对比度（不低于 WCAG AA）。
 
 ---
@@ -267,7 +291,7 @@ flowchart TD
 | 阶段 | 里程碑主题 | 核心交付范围（前 + 后） | 顺带完成的 Future Plan | 验收标准（Exit Criteria） |
 |---|---|---|---|---|
 | **M1（P0 · 约 2 周）** | **幕归属模型 + 预览画布框选批注闭环** | 1. `Clip.scene_id` & `Timeline.scenes[]` 前后端一等落盘；<br>2. 前端预览区顶部「批注」按钮 + BBox 框选 + 多条批注胶囊 + 双帧图捕获落盘；<br>3. 后端 `VisualComment` Schema / API / `context_loader` 多模态注入 + 定向局部修改回执 | #5（核心交互）、#7（上下文精准定位） | 选中任意片段/画面框选 3 处批注一次发送，LLM 能准确读出帧图/坐标/文字内容并定向改完对应片段，回执可一键定位核验；前端 `typecheck + check:i18n + vitest` 全绿 |
-| **M2（P0 · 约 3 周）** | **按幕 N 并发 Subagent 团队 + `SendMessage` + 分幕增量合片** | 1. 解除 `agent_loop.py` 串行限制，支持 `batch_delegate` N 并发幕 Subagent；<br>2. 幕持久上下文 + `SendMessage` 增量修订；<br>3. 分幕渲染缓存 + `assemble_video`（二遍 LUFS + 全量人声侧链闪避 + 多章节 BGM）；<br>4. 前端幕并发进度矩阵 + 连续工具折叠摘要 | **#2、#3、#7、#5（完成）** | 8+ 幕项目并行规划与制作；批注修改 2 幕时其余幕 100% 缓存命中零重渲染；取消主任务 100% 级联终止所有幕子协程；60 tok/s 性能红线 0 额外重绘 |
+| **M2（P0 · 约 3 周）** | **通用 Subagent 复活机制 + 按幕 N 并发团队 + 分幕增量合片** | 1. 通用 Subagent 持久会话（`subagent_id` + `messages.jsonl` + 取消调研 2000 字截断 + `get_subagent` 全量读取 + 通用 `send_message` 复活工具）；<br>2. 解除 `agent_loop.py` 串行限制，支持 `delegate_scene_batch` 与多路 `send_message` 真并发；<br>3. 分幕渲染缓存 + `assemble_video`（二遍 LUFS + 全量人声侧链闪避 + 多章节 BGM）；<br>4. 前端幕并发进度矩阵、通用子 Agent 复活追问与连续工具折叠摘要 | **#2、#3、#7、#5（完成）** | 任意已结束的调研/阶段/幕子 Agent 均可通过 `send_message(subagent_id)` 带完整历史复活继续工作；主 Agent 可拿到 100% 无截断输出与轨迹；8+ 幕并行且批注修改 2 幕时其余幕 100% 缓存命中；60 tok/s 0 额外重绘 |
 | **M3（P1 · 约 2–3 周）** | **规划书可编辑化 + 报价单 + 原声强对轴 + 多图识图路由** | 1. 多题澄清表单 + 执行前 `Quote` 报价卡 + 挂载 `BudgetBar`；<br>2. 解锁 `PlanReviewPanel` 内联编辑 `visual_direction` / BGM / 字幕错字并 `PATCH` 写回；<br>3. 修复 Whisper 词级时间戳 + 原稿差异纠错 + 声学强对轴；<br>4. `ComposerBar` 多图直传/粘贴/拖拽持久化 + VLM 识图归幕重录 + 变更对照表 | **#10（完成）**、#8（部分）、#11（主干） | 确认规划前可直接微调配色/字体/动效并看到报价；15 分钟原声自动修错字且幕尾对轴误差 ≤150ms；对话一次发 10 张图自动归类进对应幕并只重录受影响幕 |
 | **M4（P1 · 约 2 周）** | **通用 VLM 看图体检 + 动画两阶段生成 + 提示词收口与音效布点** | 1. 插件化 `visual_judge` 能力（搜图/生图/MG 帧体检 + 到位率与降级对照）；<br>2. 动画 Agent 落地「Stage A 规划出词 → Stage B 代码生成与局部修复」；<br>3. 批量音效布点 `sfx_spotter`；<br>4. 全量提示词收口 `prompts.py` + Golden Harness 回归门禁 | **#6、#12（完成）**、#4（主干） | 动画首轮过检率较基线显著提升；低清/错图自动拦截并透明回报；所有提示词 100% 在 `prompts.py` 过快照回归；不变量全绿 |
 

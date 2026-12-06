@@ -23,11 +23,11 @@ flowchart LR
         M1BE1 --> M1FE1 --> M1FE2 --> M1FE3
     end
 
-    subgraph M2["M2 (P0 · N并发幕Subagent + SendMessage + 分幕合片)"]
-        M2BE1["M2-BE-1\nagent_loop 并发派发\n& SceneSubagent"]
-        M2BE2["M2-BE-2\nSendMessage 持久会话\n& SSE 幕进度事件"]
+    subgraph M2["M2 (P0 · 通用Subagent复活 + N并发幕团队 + 分幕合片)"]
+        M2BE1["M2-BE-1\n通用 Subagent 持久会话\n无截断全量输出 & send_message"]
+        M2BE2["M2-BE-2\nagent_loop 并发派发\n& SceneSubagent + SSE协议"]
         M2BE3["M2-BE-3\n分幕缓存渲染 + Assemble\n二遍LUFS + 全量闪避"]
-        M2FE1["M2-FE-1\ntaskStore rAF 幕索引\n& SceneTeamBoard 窄栏"]
+        M2FE1["M2-FE-1\ntaskStore rAF 幕/子会话索引\n& SceneTeamBoard + 复活追问"]
         M2FE2["M2-FE-2\nSessionTimeline 工具折叠\n& 幕色带/Diff分组"]
         M2BE1 --> M2BE2 --> M2BE3
         M2BE2 --> M2FE1 --> M2FE2
@@ -144,34 +144,44 @@ flowchart LR
 
 ---
 
-## 三、M2 Coding Plan（P0 · 按幕 N 并发 Subagent + `SendMessage` + 分幕合片）
+## 三、M2 Coding Plan（P0 · 通用 Subagent 复活机制 + 按幕 N 并发团队 + 分幕合片）
 
-> **M2 目标**：打通「按幕 N 并发分镜规划/制作 → 持久子会话 `SendMessage` 增量修订 → 分幕缓存渲染 + 母带级混音合片 → 前端窄栏幕矩阵与工具折叠」，同步直接完成 Future Plan **#2 / #3 / #5 / #7**。
+> **M2 目标**：建立面向所有子 Agent 的 **「持久会话 `subagent_id` + 取消输出截断全量读取 + 通用 `send_message` 复活」** 底座，并在其上落地按幕 N 并发团队、分幕缓存渲染、母带级混音合片与前端窄栏幕矩阵/工具折叠，同步完成 Future Plan **#2 / #3 / #5 / #7**。
 
-### M2-BE-1：主循环并发派发 & `SceneSubagent` 幕自治单元
+### M2-BE-1：通用 Subagent 持久会话、无截断全量信息与 `send_message` 复活引擎
+- **修改 / 新建文件（后端 `Clipwright_Enigine`）**：
+  - `[修改] clipwright/schema/run.py`：
+    - `RunKind` 扩展为 `Literal["stage", "research", "scene"]`；
+    - `RunSpec` 与 `AgentResult` 新增一等字段：`subagent_id: str = ""`、`prev_run_id: str = ""`、`output_full_path: str = ""`、`output_bytes: int = 0`、`output_sha256: str = ""`；新增 `SubagentSessionMeta`（`subagent_id`, `task_id`, `kind`, `role`, `stage`, `scene_id`, `aliases[]`, `tools`, `provider`, `model`, `state: running|idle|failed|cancelled`, `latest_run_id`, `total_attempts`, `total_cost_usd`）。
+  - `[新建] clipwright/services/subagent_session.py`：
+    - 统一管理 `workspace/subagents/<subagent_id>/{session.json, messages.jsonl, output_full.md, result_latest.json, state.json}`（原子落盘、按 `task_id` 强隔离、支持 `subagent_id` 与唯一别名如 `scene:A08` 双向索引）；
+    - **`revive_and_send(task_id, target_id, message, attachments?, budget_delta?)`**：
+      1. 校验 `session.task_id === task_id`（跨任务越权拒绝）；
+      2. 按 `subagent_id` 加单会话 `asyncio.Lock`（运行中排队串行，严防并发写花 `messages.jsonl`）；
+      3. 读取 `messages.jsonl` + `state.json`，继承原 `kind / role / tools / provider / model`（严格复用原权限边界，禁止复活提权）；超上下文阈值时仅对送入模型的副本做尾部保真压缩（磁盘 `messages.jsonl` 永不截断）；
+      4. 追加新 `user` 提示词与多模态 `attachments` → 分配新 `run_id`（`attempt += 1`, `prev_run_id`）→ 恢复执行 → 写回新对话与完整未截断输出 → 切回 `idle` 休眠态并累计账单（不双计）。
+    - **`get_subagent_full(task_id, target_id, include_messages=False, message_offset=0, message_limit=100)`**：返回完整 `session`、全部历史 `run_id` 摘要、**完整未截断 `output_full.md` 正文**、全部 `tool_calls` / `outputs` / `writes` / `degradations` 以及分页 `messages.jsonl`。
+  - `[修改] clipwright/supervisor/spawn.py`：
+    - **取消 `text[:2000]` 截断**（原 Line 305）：改为写入 `output_full.md` 并在返回结果中提供完整 `output`（超单次内联阈值如 32KB 时同时附 `output_full_path` + `output_bytes` + `output_sha256` 供全文读取），UI 列表预览与主 Agent 全量数据彻底分离；
+    - 接入 `subagent_session`：在 `_run_worker` 中捕获并落盘完整多轮 `messages[]`（不再用完即丢），支持从已有 `messages` 续跑。
+  - `[修改] clipwright/services/agent_run.py` & `clipwright/tool/surface.py`：
+    - 在主 Agent 工具面新增通用工具 **`send_message`**（`permission_tier="costly"`）、**`get_subagent`**（`read`）、**`list_subagents`**（`read`），严守 `TIER_MAP` 恒为空；
+    - 兼容保留 `get_agent_run` / `list_agent_runs` 并在返回值中强制附带 `subagent_id` 与无截断全文路径；废弃 `add_pending_note` 的被动便条逻辑，收口至通用复活通道。
+- **单测**：`tests/test_subagent_revival.py`（分别测试 `research` / `stage` / `scene` 三类子 Agent 结束后通过 `send_message(subagent_id)` 带完整历史复活、超 10,000 字调研输出 0 截断完整读回、同一 `subagent_id` 并发 `send_message` 互斥不花文件、跨任务归属校验拒绝、复活禁止提权）。
+
+### M2-BE-2：主循环并发派发、`SceneSubagent` 幕团队 & SSE 协议
 - **修改 / 新建文件（后端 `Clipwright_Enigine`）**：
   - `[修改] clipwright/services/agent_loop.py`：
-    - 改造 `drive()`（原 901–908 行严格串行循环）：对同轮只读工具调用与批量派发工具 `delegate_scene_batch` 采用 `asyncio.gather` + `asyncio.Semaphore(settings.max_concurrent_scenes)`（默认 6，可配 1–16），保持事件 `seq` 单调原子分配；
-    - 支持 `fail_fast` / `best_effort` 两种 Barrier 策略，单幕失败不拖垮其余已完成幕。
+    - 改造 `drive()`（原 901–908 行严格串行循环）：对同轮只读工具、批量派发工具 `delegate_scene_batch` 以及**同一轮针对多个不同 `subagent_id` 的并行 `send_message` 调用**，采用 `asyncio.gather` + `asyncio.Semaphore(settings.max_concurrent_scenes)`（默认 6，可配 1–16）真正并发执行，保持事件 `seq` 单调原子分配；
+    - 支持 `fail_fast` / `best_effort` Barrier 策略，单幕失败不拖垮其余已完成幕。
   - `[新建] clipwright/services/scene_subagent.py` & `clipwright/schema/scene_team.py`：
-    - 定义 `SceneSubagent`（支持 `mode="plan_scene" | "produce_scene"`）、`SceneTimelinePatch`、`SceneReport`（含 `status`, `artifacts`, `needs[]` 逐字段缺键, `blocker_code`, `cost_usd`, `render_hash`）；
-    - 按 `workspace/scenes/<scene_id>/` 隔离黑板分片与产物，由主 Agent 统一原子合入总黑板，根除并发脏写；
-    - 派发时切分子配额（`max_rounds` / `max_calls` / `budget_usd`），汇总进主任务账单绝不双计（遵守不变量 #21）。
-  - `[修改] clipwright/tool/surface.py`：注册主 Agent 工具 `delegate_scene_batch`、`send_scene_message`、`assemble_video`（严格自声明 `permission_tier`，`TIER_MAP` 保持为空）。
-- **单测**：`tests/test_scene_subagent_parallel.py`（8 幕并发零脏写、单幕失败隔离、取消主任务 100% 级联终止全部子协程、成本不双计）。
-
-### M2-BE-2：持久子会话 `SendMessage` 通信 & SSE 幕进度聚合协议
-- **修改 / 新建文件（后端 `Clipwright_Enigine`）**：
-  - `[新建] clipwright/services/scene_mailbox.py`（或扩展 `agent_bus.py`）：
-    - 持久化每幕对话轨迹 `workspace/scenes/<scene_id>/history.jsonl`；
-    - `send_scene_message(task_id, scene_id, instruction, attachments)`：唤醒指定幕 Subagent，加载该幕历史与最新 `patch.json` 增量执行，生成新 `run_id` 与递增 `attempt`（遵守不变量 #16）。
-  - `[修改] clipwright/api/task.py`：
-    - 新增 `GET /api/task/{task_id}/team`（按 `scene_id` 分组返回树状状态、成本与产物）；
-    - 新增 `POST /api/task/{task_id}/scenes/{scene_id}/message` 与 `POST /api/task/{task_id}/scenes/{scene_id}/rerun`（校验 `run.task_id === task_id`）。
-  - `[修改] clipwright/services/task_events.py` & `agent_kernel.py`：
-    - 新增 SSE 事件 `scene_team_init`、`scene_status_update`、`scene_team_merge`；
-    - 收口报告 `reports/agent-closeout.json` 新增 `scene_status[]`，续跑任务自动跳过已 `done` 幕。
-- **单测**：`tests/test_scene_send_message.py`（`SendMessage` 增量修改保留未触及幕、独立 `run_id/attempt`、归属校验 403/404、`capped` 分幕续跑跳过已完成幕）。
+    - 定义 `SceneSubagent`（复用 `subagent_session` 持久底座，自动绑定别名 `scene:<scene_id>`，支持 `mode="plan_scene" | "produce_scene"`）、`SceneTimelinePatch`、`SceneReport`（含 `status`, `artifacts`, `needs[]` 逐字段缺键, `blocker_code`, `cost_usd`, `render_hash`）；
+    - 按 `workspace/scenes/<scene_id>/` 隔离黑板分片与产物，由主 Agent 原子合入总黑板，根除并发脏写；派发时切分子配额并统一记账（不双计）。
+  - `[修改] clipwright/tool/surface.py`：注册 `delegate_scene_batch`、`assemble_video`（跨幕修订与补图直接复用通用 `send_message`，不再造特化 `send_scene_message`）。
+  - `[修改] clipwright/api/task.py` & `clipwright/services/task_events.py` & `agent_kernel.py`：
+    - 新增 `GET /api/task/{task_id}/subagents`、`GET /api/task/{task_id}/subagents/{subagent_id}`（支持 `include_messages=true`）、`POST /api/task/{task_id}/subagents/{subagent_id}/message`（直接复活，兼容旧 `/runs/{run_id}/message`）、`GET /api/task/{task_id}/team`、`POST /api/task/{task_id}/scenes/{scene_id}/rerun`；
+    - 新增 SSE 事件 `subagent_state_change`、`scene_team_init`、`scene_status_update`、`scene_team_merge`；收口报告 `reports/agent-closeout.json` 新增 `scene_status[]`，续跑自动跳过已 `done` 幕。
+- **单测**：`tests/test_scene_subagent_parallel.py`（8 幕并发零脏写、1 次并发 `send_message ×5` 并行复活 5 幕、取消主任务 100% 级联终止所有运行/复活子协程、`capped` 续跑跳过已完成幕）。
 
 ### M2-BE-3：分幕缓存渲染 & `assemble_video` 专业母带混音
 - **新建 / 修改文件（后端 `Clipwright_Enigine`）**：
@@ -185,14 +195,14 @@ flowchart LR
     - **升级二遍精确 LUFS**：Pass-1 `loudnorm=print_format=json` 测量 → Pass-2 `linear=true:I={target}:LRA=11:TP=-1.5` 精确渲染，并记录实际测量响度到交付回执。
 - **单测**：`tests/test_scene_assembler_and_mix.py`（改 1 幕其余 N-1 幕缓存命中、多 clip 人声总线 + >3 段章节 BGM 全量闪避 FFmpeg 命令断言、二遍 LUFS 过滤器参数校验）。
 
-### M2-FE-1：`taskStore` rAF 幕状态索引 & 窄栏 `SceneTeamBoard`
+### M2-FE-1：`taskStore` rAF 子会话/幕状态索引 & 窄栏 `SceneTeamBoard` + 通用复活追问
 - **修改 / 新建文件（前端 `Clipweight_Client`）**：
   - `[修改] src/stores/taskStore.ts` & `src/services/api/task.ts`：
-    - 接入 `scene_team_init` / `scene_status_update` / `scene_team_merge` 至既有帧级 rAF 合批队列，维护 O(1) `sceneStatusById` 与 `sceneSummary`（`done/total/running/failed`）；
-    - 新增 `taskApi.team(taskId)`、`taskApi.sendSceneMessage(...)`、`taskApi.rerunScene(...)`。
-  - `[新建] src/features/copilot/SceneTeamBoard.tsx`：
+    - 接入 `subagent_state_change` / `scene_team_init` / `scene_status_update` / `scene_team_merge` 至既有帧级 rAF 合批队列，维护 O(1) `subagentsById`、`sceneStatusById` 与 `sceneSummary`（`done/total/running/failed`）；
+    - 新增 `taskApi.listSubagents`、`taskApi.getSubagent`、`taskApi.sendSubagentMessage`、`taskApi.team`、`taskApi.rerunScene`。
+  - `[新建] src/features/copilot/SceneTeamBoard.tsx` & `[修改] src/features/copilot/CopilotSubagentTab.tsx` / `TaskRuns.tsx`：
     - 严守 D2 窄栏（320–420px）：顶部单行进度条（`10/16 幕`）+ 4 列微胶囊网格（`A01 ✓` / `A02 ⟳`）；
-    - 点击单幕打开/复用 `CopilotSubagentTab`，内嵌单幕 `SendMessage` 追问框、「单幕重跑」与「定位时间轴」按钮。
+    - 点击任意幕或阶段/调研子 Agent，在 `CopilotSubagentTab` 按 `subagent_id` 展示多轮复活历史、**完整未截断输出（支持展开/搜索）** 与工具调用详情，并将原「待消费便条」输入框升级为直接调用 `taskApi.sendSubagentMessage` 复活该子 Agent 继续工作。
 - **单测**：`src/stores/taskStore.sceneTeam.test.ts` + 复跑 `useEditorAiBadge.perf.test.tsx` 验证 0 额外重绘。
 
 ### M2-FE-2：对话流连续工具折叠摘要、时间轴幕色带 & Diff 按幕分组
