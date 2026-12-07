@@ -1,7 +1,7 @@
 # 成熟视频剪辑 Agent 工作流对标审计与产品需求文档（PRD）
 
 - **文档日期**：2026-12-04
-- **所属分支**：`ref/zam_mature_agent_workflow_prd`（前端基线 `origin/master` `9c4ccff` · 后端基线 `origin/main` `310f41e`）
+- **所属分支**：`ref/zam_mature_agent_workflow_refined`（前端基线 `origin/master` `9c4ccff` · 后端基线 `origin/main` `310f41e`）
 - **适用范围**：ClipWright 全栈（后端 `Clipwright_Enigine` + 前端 `Clipweight_Client`）
 - **关联规划文档**：
   - 后端未来演进规划：[future-plan-backend-2026-12-03.md](future-plan-backend-2026-12-03.md)

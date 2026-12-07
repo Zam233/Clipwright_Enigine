@@ -1,7 +1,7 @@
 # 成熟视频剪辑 Agent 工作流升级 Coding Plan（M1–M4）
 
 - **文档日期**：2026-12-04
-- **所属分支**：`ref/zam_mature_agent_workflow_prd`
+- **所属分支**：`ref/zam_mature_agent_workflow_refined`
 - **上位 PRD**：[mature-agent-workflow-gap-and-visual-comment-prd-2026-12-04.md](mature-agent-workflow-gap-and-visual-comment-prd-2026-12-04.md)
 - **适用范围**：后端 `Clipwright_Enigine`（Python 3.12 + FastAPI + Pydantic v2 + FFmpeg）+ 前端 `Clipweight_Client`（React 19 + TS + Zustand + Canvas 2D）
 - **编码原则**：**契约先冻结 → 后端/前端按 WP 并行开发 → 单测先行守住性能与不变量 → 端到端联调验收**。
