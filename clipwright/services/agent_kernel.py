@@ -1989,6 +1989,72 @@ class AgentKernel:
         import os
 
         completed, unfinished = self._closeout_evidence(task)
+        ws_root_path = Path(_workspace_root_of(task))
+        # M2-BE-2：写入各幕执行状态快照 scene_status[]，供续跑跳过已 done 幕
+        scene_status: list[dict[str, Any]] = []
+        try:
+            from clipwright.services import subagent_session as _sa_sess
+
+            for _meta in _sa_sess.list_subagents(task.id, workspace_root=str(ws_root_path)):
+                if isinstance(_meta, dict) and (_meta.get("kind") == "scene" or _meta.get("scene_id")):
+                    scene_status.append({
+                        "scene_id": str(_meta.get("scene_id") or ""),
+                        "subagent_id": str(_meta.get("subagent_id") or ""),
+                        "state": str(_meta.get("state") or ""),
+                        "done": str(_meta.get("state") or "") == "idle",
+                        "attempts": int(_meta.get("total_attempts") or 0),
+                    })
+        except Exception:
+            scene_status = []
+
+        # M1-BE-3：收尾时写回预览框选批注终态并广播 visual_comment_status SSE
+        vc_raw = (task.request.extra or {}).get("visual_comments") if task.request else None
+        if isinstance(vc_raw, list) and vc_raw:
+            try:
+                from clipwright.schema.visual_comment import VisualCommentPatchRequest
+                from clipwright.services.task_events import emit as _emit_vc
+                from clipwright.services import visual_comment_service as _vc_svc
+
+                final_vc_status = "resolved" if str(terminal_reason) == "achieved" else "needs_user_input"
+                note = str(why or ("已完成批注修改" if final_vc_status == "resolved" else "未完全收口，请核对后继续"))[:300]
+                sid = str(getattr(task, "session_id", "") or "")
+                pid = str((task.request.extra or {}).get("proceed_project_id") or "")
+                for _vc in vc_raw:
+                    if not isinstance(_vc, dict):
+                        continue
+                    _cid = str(_vc.get("comment_id") or "")
+                    if not _cid:
+                        continue
+                    if sid:
+                        _vc_svc.update_comment(
+                            sid,
+                            _cid,
+                            VisualCommentPatchRequest(
+                                status=final_vc_status,
+                                resolution_note=note,
+                                project_id=pid,
+                            ),
+                            project_id=pid,
+                        )
+                    _emit_vc(
+                        task.id,
+                        "visual_comment_status",
+                        f"预览批注 {_cid}：{final_vc_status}",
+                        {
+                            "comment_id": _cid,
+                            "session_id": sid,
+                            "scene_id": str(_vc.get("scene_id") or ""),
+                            "time_sec": _vc.get("time_sec", 0.0),
+                            "timecode": str(_vc.get("timecode") or ""),
+                            "comment": str(_vc.get("comment") or ""),
+                            "status": final_vc_status,
+                            "resolution_note": note,
+                        },
+                        span="visual_comment",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("收尾写回批注状态失败 %s: %s", task.id, exc)
+
         payload = {
             "task_id": task.id,
             "goal_id": _goal_of(task).id if _goal_of(task) else "",
@@ -1996,6 +2062,7 @@ class AgentKernel:
             "why": str(why or "")[:500],
             "completed": completed,
             "unfinished": unfinished,
+            "scene_status": scene_status,
             "blocker_code": task.blocker_code,
             "usage": task.usage.model_dump(),
             "closeout": _closeout_of(task).model_dump(mode="json"),
@@ -2004,7 +2071,7 @@ class AgentKernel:
             "generated_at": _utcnow().isoformat(),
             "generated_by": "kernel",
         }
-        path = Path(_workspace_root_of(task)) / "reports" / "agent-closeout.json"
+        path = ws_root_path / "reports" / "agent-closeout.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(path.name + ".tmp")

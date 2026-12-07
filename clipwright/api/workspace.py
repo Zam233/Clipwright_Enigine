@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from clipwright.config import logger, settings
@@ -384,6 +384,172 @@ async def upload_material(project_id: str, file: UploadFile = File(...),
     report = await scan_and_index(ws)
     return {"project_id": project_id, "saved": str(target), "kind": kind,
             "bytes": written, "overwritten": bool(overwrite), "scan": report}
+
+
+ANNOTATION_FRAME_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB / 帧图
+_ANNOTATION_EXT_BY_MIME = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
+
+async def _write_annotation_blob(upload: UploadFile, target: Path) -> int:
+    part = target.with_name(target.name + ".part")
+    written = 0
+    try:
+        with part.open("wb") as fh:
+            while True:
+                chunk = await upload.read(256 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > ANNOTATION_FRAME_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="批注帧图超过上限 10 MiB")
+                fh.write(chunk)
+    except HTTPException:
+        part.unlink(missing_ok=True)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        part.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"批注帧图写盘失败：{type(exc).__name__}") from exc
+    if written == 0:
+        part.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="批注帧图为空")
+    os.replace(part, target)
+    return written
+
+
+def _pick_image_ext(upload: UploadFile) -> str:
+    ctype = str(upload.content_type or "").split(";")[0].strip().lower()
+    if ctype in _ANNOTATION_EXT_BY_MIME:
+        return _ANNOTATION_EXT_BY_MIME[ctype]
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
+        return ".jpg"
+    if suffix in (".png", ".webp"):
+        return suffix
+    raise HTTPException(status_code=415, detail=f"不支持的批注帧图格式：{ctype or suffix or 'unknown'}")
+
+
+@router.post("/{project_id}/annotations/frame")
+async def upload_annotation_frames(
+    project_id: str,
+    comment_id: str = Form(""),
+    annotated_frame: UploadFile = File(...),
+    crop_frame: UploadFile | None = File(default=None),
+) -> dict[str, Any]:
+    """M1-BE-2：持久化保存预览批注的整帧标注图与框选裁剪图至 `materials/annotations/`。
+
+    返回工作区相对路径，禁止临时删除（遵守 AGENTS.md 不变量 #18/#22）。
+    """
+    ws = _ws(project_id)
+    if not ws.exists:
+        ws, _ = ws_mod.ensure_workspace(project_id, name=project_id)
+    raw_cid = str(comment_id or "").strip() or f"vc_{uuid.uuid4().hex[:12]}"
+    safe_cid = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in raw_cid)[:64]
+    if not safe_cid:
+        raise HTTPException(status_code=400, detail="无效的 comment_id")
+
+    ann_dir = ws.dirs().materials / "annotations"
+    ann_dir.mkdir(parents=True, exist_ok=True)
+
+    full_ext = _pick_image_ext(annotated_frame)
+    full_name = f"{safe_cid}_full{full_ext}"
+    full_target = ann_dir / full_name
+    full_bytes = await _write_annotation_blob(annotated_frame, full_target)
+    full_rel = f"materials/annotations/{full_name}"
+
+    crop_rel = ""
+    crop_bytes = 0
+    if crop_frame is not None and (crop_frame.filename or crop_frame.content_type):
+        crop_ext = _pick_image_ext(crop_frame)
+        crop_name = f"{safe_cid}_crop{crop_ext}"
+        crop_target = ann_dir / crop_name
+        crop_bytes = await _write_annotation_blob(crop_frame, crop_target)
+        crop_rel = f"materials/annotations/{crop_name}"
+
+    return {
+        "project_id": project_id,
+        "comment_id": safe_cid,
+        "annotated_frame_path": full_rel,
+        "crop_frame_path": crop_rel,
+        "annotated_bytes": full_bytes,
+        "crop_bytes": crop_bytes,
+    }
+
+
+@router.post("/{project_id}/materials/batch")
+async def upload_materials_batch(
+    project_id: str,
+    files: list[UploadFile] = File(...),
+    subdir: str = Form("user_uploads"),
+    overwrite: bool = Form(False),
+) -> dict[str, Any]:
+    """批量流式持久化素材至 `materials/<subdir>/`（M1 批注附件 & M3 多图直传共用）。"""
+    from clipwright.services.workspace_index import scan_and_index
+
+    ws = _ws(project_id)
+    if not ws.exists:
+        ws, _ = ws_mod.ensure_workspace(project_id, name=project_id)
+    if not files or len(files) > 30:
+        raise HTTPException(status_code=400, detail="单次批量上传数量须在 1~30 个文件之间")
+    safe_sub = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(subdir or "user_uploads"))[:48] or "user_uploads"
+    dest_dir = ws.dirs().materials / safe_sub
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    saved: list[dict[str, Any]] = []
+    for upload in files:
+        base_name = _safe_name(upload.filename or f"upload_{uuid.uuid4().hex[:6]}")
+        kind = kind_of(base_name)
+        if not kind:
+            raise HTTPException(status_code=400, detail=f"不支持的素材类型：{base_name}")
+        target = dest_dir / base_name
+        if target.exists() and not overwrite:
+            stem = target.stem
+            suffix = target.suffix
+            target = dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+        part = target.with_name(target.name + ".part")
+        written = 0
+        try:
+            with part.open("wb") as fh:
+                while True:
+                    chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > UPLOAD_MAX_BYTES:
+                        raise HTTPException(status_code=413, detail=f"文件超过上限：{base_name}")
+                    fh.write(chunk)
+        except HTTPException:
+            part.unlink(missing_ok=True)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            part.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"批量写盘失败：{type(exc).__name__}") from exc
+        if written == 0:
+            part.unlink(missing_ok=True)
+            continue
+        os.replace(part, target)
+        rel = f"materials/{safe_sub}/{target.name}"
+        saved.append({
+            "filename": target.name,
+            "kind": kind,
+            "path": rel,
+            "bytes": written,
+        })
+
+    if not saved:
+        raise HTTPException(status_code=400, detail="没有有效的非空文件")
+    report = await scan_and_index(ws)
+    return {
+        "project_id": project_id,
+        "count": len(saved),
+        "items": saved,
+        "paths": [it["path"] for it in saved],
+        "scan": report,
+    }
 
 
 @router.get("/{project_id}/legacy-assets")

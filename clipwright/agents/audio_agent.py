@@ -1244,9 +1244,27 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
         未配置 API key / 输入为空 / LLM 失败 / 输出非法 → 一律返回 {}，
         由调用方回退 `_match_bgm_slot` 规则（管线在 LLM 不可用时仍可运行）。
         """
-        if not (settings.llm_api_key or settings.llm_flash_api_key):
-            return {}
         if not scenes_emotions or not bgm_slots:
+            return {}
+        # M2-BE-3：优先经语义能力 `bgm_match` 交由插件匹配（无插件时优雅降级继续原有路径）
+        try:
+            cap_res = await self.call_tool(
+                "bgm_match",
+                scenes=scenes_emotions,
+                bgm_slots=bgm_slots,
+            )
+            if cap_res.status == "success" and isinstance(cap_res.output, dict):
+                assigns = cap_res.output.get("assignments") or {}
+                if assigns and not (settings.llm_api_key or settings.llm_flash_api_key):
+                    return {
+                        "allocations": [
+                            {"scene_id": sid, "slot": slot, "source": "bgm_match_plugin"}
+                            for sid, slot in assigns.items()
+                        ]
+                    }
+        except Exception:
+            pass
+        if not (settings.llm_api_key or settings.llm_flash_api_key):
             return {}
         slot_keys = [str(k) for k in bgm_slots.keys()]
         try:

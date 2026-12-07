@@ -71,6 +71,9 @@ class _Question:
     timeout_sec: int = DEFAULT_TIMEOUT_SEC
     deadline_at: float = 0.0   # epoch 秒
     context_refs: list[str] = field(default_factory=list)
+    #: M3-BE-1：向后兼容扩展多选与批量多题 QuestionGroup（1-4 题一次下发）
+    multi_select: bool = False
+    questions: list[dict[str, Any]] = field(default_factory=list)
     status: str = PENDING
     created_at: float = field(default_factory=time.time)
     answer: Optional[dict[str, Any]] = None
@@ -87,6 +90,8 @@ class _Question:
             "timeout_sec": self.timeout_sec,
             "deadline_at": self.deadline_at,
             "context_refs": self.context_refs,
+            "multi_select": self.multi_select,
+            "questions": self.questions,
             "status": self.status,
             "created_at": self.created_at,
             "answer": self.answer,
@@ -265,13 +270,31 @@ def create(owner_type: str, owner_id: str, *, question: str,
            options: Iterable[Any] = (), allow_free_text: bool = False,
            default_option_id: Optional[str] = None,
            timeout_sec: int = DEFAULT_TIMEOUT_SEC,
-           context_refs: Iterable[str] | None = None) -> dict[str, Any]:
-    """建一个问题（不发事件、不挂起）。返回公开结构。"""
+           context_refs: Iterable[str] | None = None,
+           multi_select: bool = False,
+           questions: Iterable[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """建一个问题（支持 M3-BE-1 批量 1-4 题 QuestionGroup 与 multi_select）。返回公开结构。"""
     if not owner_id:
         raise AskUserError("missing_owner", "缺少任务/会话标识", http_status=400)
     _load(owner_type, owner_id)
     opts = _clean_options(options)
-    _validate(str(question), opts, bool(allow_free_text), default_option_id, timeout_sec)
+    sub_qs: list[dict[str, Any]] = []
+    for idx, raw_q in enumerate(list(questions or [])[:4]):
+        if not isinstance(raw_q, dict):
+            continue
+        sub_id = str(raw_q.get("id") or f"sub_{idx + 1}").strip()[:64]
+        sub_text = str(raw_q.get("question") or "").strip()[:MAX_QUESTION_CHARS]
+        if not sub_text:
+            continue
+        sub_qs.append({
+            "id": sub_id,
+            "question": sub_text,
+            "options": _clean_options(raw_q.get("options") or ()),
+            "multi_select": bool(raw_q.get("multi_select", False)),
+            "allow_free_text": bool(raw_q.get("allow_free_text", True)),
+        })
+    if not sub_qs:
+        _validate(str(question), opts, bool(allow_free_text), default_option_id, timeout_sec)
     pend = [q for q in _QUESTIONS.values()
             if q.owner_type == owner_type and q.owner_id == owner_id
             and q.status == PENDING]
@@ -287,11 +310,13 @@ def create(owner_type: str, owner_id: str, *, question: str,
         question_id=f"q_{uuid.uuid4().hex[:12]}",
         owner_type=str(owner_type), owner_id=str(owner_id),
         question=str(question).strip(), options=opts,
-        allow_free_text=bool(allow_free_text),
+        allow_free_text=bool(allow_free_text or bool(sub_qs)),
         default_option_id=default_option_id,
         timeout_sec=int(timeout_sec),
         deadline_at=now + int(timeout_sec),
         context_refs=[str(x)[:200] for x in (context_refs or [])][:20],
+        multi_select=bool(multi_select),
+        questions=sub_qs,
     )
     _QUESTIONS[q.question_id] = q
     _persist(owner_type, owner_id)
@@ -333,8 +358,10 @@ def list_for_owner(owner_type: str, owner_id: str) -> list[dict[str, Any]]:
 
 
 def answer(question_id: str, *, option_id: str | None = None, text: str | None = None,
+           option_ids: Iterable[str] | None = None,
+           answers: dict[str, Any] | None = None,
            source: str | None = None) -> dict[str, Any]:
-    """回答一个问题。唯一入口：REST `/answer` 与测试都走这里。
+    """回答一个问题（兼容单选、多选 option_ids 与批量多题 answers dict）。唯一入口：REST `/answer` 与测试都走这里。
 
     错误码（映射到 HTTP）：`question_not_found` 404、`already_answered` 409、
     `question_expired` 410、`question_cancelled` 409、`invalid_option` 400 等。
@@ -358,14 +385,21 @@ def answer(question_id: str, *, option_id: str | None = None, text: str | None =
                            http_status=409, detail={"question_id": qid})
 
     opt = str(option_id or "").strip() or None
+    opt_list = [str(x).strip() for x in (option_ids or []) if str(x).strip()]
+    batch_answers = dict(answers or {}) if isinstance(answers, dict) else {}
     txt = (text or "").strip()
-    if opt is None and not txt:
+    if opt is None and not opt_list and not batch_answers and not txt:
         raise AskUserError("empty_answer", "请选择一项，或填写自由文本",
                            http_status=400, detail={"question_id": qid})
-    if opt is not None and opt not in {o["id"] for o in q.options}:
+    valid_ids = {o["id"] for o in q.options}
+    if opt is not None and valid_ids and opt not in valid_ids:
         raise AskUserError("invalid_option", f"选项 {opt} 不在该问题里",
                            http_status=400, detail={"question_id": qid})
-    if opt is None and not q.allow_free_text:
+    for oid in opt_list:
+        if valid_ids and oid not in valid_ids:
+            raise AskUserError("invalid_option", f"选项 {oid} 不在该问题里",
+                               http_status=400, detail={"question_id": qid})
+    if opt is None and not opt_list and not batch_answers and not q.allow_free_text:
         raise AskUserError("free_text_not_allowed", "该问题不接受自由输入",
                            http_status=400, detail={"question_id": qid})
     if len(txt) > MAX_FREE_TEXT_CHARS:
@@ -373,9 +407,15 @@ def answer(question_id: str, *, option_id: str | None = None, text: str | None =
                            f"回答超过 {MAX_FREE_TEXT_CHARS} 字", http_status=400,
                            detail={"question_id": qid})
 
-    src = source or ("user_option" if opt else "user_text")
-    ans = {"option_id": opt, "text": txt or None, "source": src,
-           "answered_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    src = source or ("user_batch" if batch_answers else ("user_multi_option" if opt_list else ("user_option" if opt else "user_text")))
+    ans: dict[str, Any] = {
+        "option_id": opt or (opt_list[0] if opt_list else None),
+        "option_ids": opt_list or ([opt] if opt else []),
+        "answers": batch_answers or None,
+        "text": txt or None,
+        "source": src,
+        "answered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
     q.status = ANSWERED
     q.answer = ans
     _persist(q.owner_type, q.owner_id)

@@ -101,6 +101,77 @@ def _validate_clips(final_tl: dict, plugin: Any) -> int:
     return invalid
 
 
+def assign_scene_spans(
+    final_tl: dict,
+    plan: Optional[dict[str, Any]] = None,
+) -> dict:
+    """为时间线补齐一等 `scenes[]` 并按时间中点回填缺失的 `clip.scene_id`（M1-BE-1）。"""
+    if not isinstance(final_tl, dict):
+        return final_tl
+    tl = copy.deepcopy(final_tl)
+    existing_spans = [s for s in (tl.get("scenes") or []) if isinstance(s, dict) and s.get("scene_id")]
+
+    if not existing_spans and isinstance(plan, dict):
+        raw_scenes = plan.get("scenes") or plan.get("sections") or []
+        cursor = 0.0
+        for idx, sc in enumerate(raw_scenes):
+            if not isinstance(sc, dict):
+                continue
+            sid = str(sc.get("scene_id") or sc.get("id") or f"A{idx + 1:02d}")
+            dur = float(sc.get("duration_sec") or sc.get("duration") or 0.0)
+            start = float(sc.get("start_sec") if sc.get("start_sec") is not None else sc.get("t0", cursor))
+            end = float(
+                sc.get("end_sec")
+                if sc.get("end_sec") is not None
+                else sc.get("t1", start + max(dur, 0.0))
+            )
+            if end < start:
+                end = start
+            existing_spans.append({
+                "scene_id": sid,
+                "act_index": idx,
+                "title": str(sc.get("title") or sc.get("name") or sid)[:200],
+                "chapter_id": str(sc.get("chapter_id") or ""),
+                "start_sec": round(start, 3),
+                "end_sec": round(end, 3),
+                "shot_count": int(sc.get("shot_count") or len(sc.get("shots") or []) or 0),
+                "status": "ready",
+                "render_hash": "",
+                "segment_path": "",
+            })
+            cursor = max(cursor, end)
+        if existing_spans:
+            tl["scenes"] = existing_spans
+
+    if existing_spans:
+        for tr in tl.get("tracks") or []:
+            if not isinstance(tr, dict):
+                continue
+            for clip in tr.get("clips") or []:
+                if not isinstance(clip, dict) or clip.get("scene_id"):
+                    continue
+                start = float(clip.get("start_sec") or 0.0)
+                dur = float(clip.get("duration_sec") or 0.0)
+                mid = start + dur * 0.5
+                matched = ""
+                for span in existing_spans:
+                    s0 = float(span.get("start_sec") or 0.0)
+                    s1 = float(span.get("end_sec") or 0.0)
+                    if s0 <= mid <= s1:
+                        matched = str(span["scene_id"])
+                        break
+                if not matched and existing_spans:
+                    # 落在尾端容差内时归入最近一幕
+                    nearest = min(
+                        existing_spans,
+                        key=lambda sp: abs(mid - (float(sp.get("start_sec") or 0.0) + float(sp.get("end_sec") or 0.0)) * 0.5),
+                    )
+                    matched = str(nearest["scene_id"])
+                if matched:
+                    clip["scene_id"] = matched
+    return tl
+
+
 def finalize(
     final_tl: Optional[dict],
     *,
@@ -109,7 +180,7 @@ def finalize(
     pid: str = "",
     on_degradation: Optional[Callable[[str, str, str, str], None]] = None,
 ) -> dict:
-    """最终时间线收尾：类型 transform → 规范校验 → 片尾授权名单。
+    """最终时间线收尾：类型 transform → 规范校验 → 幕归属回填 → 片尾授权名单。
 
     `on_degradation(kind, detail, scope, impact)`：降级要**可见**（旧实现写进
     AgentContext.extra_params，现在由调用方决定往哪记）。
@@ -143,6 +214,15 @@ def finalize(
         except Exception as e:  # noqa: BLE001
             logger.warning("类型 validate_clip 校验失败（跳过）: %s", e)
 
+    # 幕/场景归属回填（M1-BE-1）
+    try:
+        plan_hint = params.get("production_plan") if isinstance(params.get("production_plan"), dict) else None
+        if plan_hint is None and isinstance(params.get("scenes"), list):
+            plan_hint = {"scenes": params["scenes"]}
+        final_tl = assign_scene_spans(final_tl, plan_hint)
+    except Exception:  # noqa: BLE001
+        logger.exception("回填时间线幕归属失败（已忽略）")
+
     # 片尾授权名单（默认开；`credit_outro=false` 关闭）
     if params.get("credit_outro", True):
         try:
@@ -156,4 +236,4 @@ def finalize(
 
 
 __all__ = ["CREDIT_DUR_SEC", "CREDIT_MAX_SOURCES", "append_credit_outro",
-           "collect_credit_lines", "finalize"]
+           "assign_scene_spans", "collect_credit_lines", "finalize"]

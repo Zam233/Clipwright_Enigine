@@ -920,9 +920,12 @@ class RequirementsService:
 
     async def answer_question(
         self, session_id: str, *, question_id: str,
-        option_id: str | None = None, text: str | None = None,
+        option_id: str | None = None,
+        option_ids: list[str] | None = None,
+        answers: dict[str, Any] | None = None,
+        text: str | None = None,
     ) -> dict[str, Any]:
-        """回答问题并让 agent 继续。
+        """回答问题并让 agent 继续（支持单选、多选 option_ids 与批量多题 answers）。
 
         返回 `{"answer": {...}, "reply": ..., "status": ...}`；错误以
         `{"error": code, "http_status": n}` 形式如实返回（不假装已收到答案）。
@@ -939,7 +942,13 @@ class RequirementsService:
         if rec.get("owner_type") != REQUIREMENTS_OWNER or rec.get("owner_id") != session_id:
             return {"error": "question_not_found", "http_status": 404}
         try:
-            ans = ask_user.answer(question_id, option_id=option_id, text=text)
+            ans = ask_user.answer(
+                question_id,
+                option_id=option_id,
+                option_ids=option_ids,
+                answers=answers,
+                text=text,
+            )
         except ask_user.AskUserError as exc:
             return {"error": exc.code, "http_status": exc.http_status, **exc.detail}
 
@@ -1018,6 +1027,8 @@ class RequirementsService:
         on_event: "Callable[[dict], Any] | None" = None,
         request: Any = None,
         project_id: str = "",
+        visual_comments: list[dict[str, Any]] | None = None,
+        attached_material_paths: list[str] | None = None,
     ) -> dict:
         """处理需求对话。on_delta 非空时 gathering 态通过流式回调增量推送
         reply 文本片段（token 级真流式），由 stream_chat 的 SSE 生成器消费。
@@ -1028,13 +1039,35 @@ class RequirementsService:
         会话唯一有序流（`session.log`），流式部分走 `Turn` 的懒开占位 + 增量填充。
         写时间线失败不能阻断对话——外面包一层，异常只落 warning。
         """
+        vc_list = list(visual_comments or [])
+        mat_paths = list(attached_material_paths or [])
+        if vc_list:
+            try:
+                from clipwright.schema.visual_comment import VisualComment as _VC
+                from clipwright.services import visual_comment_service as _vc_svc
+
+                await asyncio.to_thread(
+                    _vc_svc.upsert_batch,
+                    session_id,
+                    [_VC.model_validate(item) for item in vc_list],
+                    project_id=project_id,
+                    force_status="resolving",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("持久化本轮预览批注失败（继续对话）%s: %s", session_id, exc)
+
         log, live = _timeline_turn(session_id)
         if log is not None and live is not None:
             try:
+                meta: dict[str, Any] = {"role": "user"}
+                if vc_list:
+                    meta["visual_comments"] = vc_list
+                if mat_paths:
+                    meta["attached_material_paths"] = mat_paths
                 log.append(
                     type="content", content=truncate_message(user_message),
                     source="requirements", turn=live.turn,
-                    meta={"role": "user"},
+                    meta=meta,
                 )
             except Exception as exc:  # noqa: BLE001 — 时间线写入失败不阻断对话
                 logger.warning("时间线写用户消息失败 %s: %s", session_id, exc)
@@ -1042,7 +1075,8 @@ class RequirementsService:
             return await self._chat_router(
                 session_id, user_message,
                 on_delta=on_delta, on_reasoning=on_reasoning, on_event=on_event,
-                live=live, request=request,
+                live=live, request=request, project_id=project_id,
+                visual_comments=vc_list, attached_material_paths=mat_paths,
             )
         except Exception:
             if live is not None:
@@ -1062,6 +1096,8 @@ class RequirementsService:
         live: Any = None,
         request: Any = None,
         project_id: str = "",
+        visual_comments: list[dict[str, Any]] | None = None,
+        attached_material_paths: list[str] | None = None,
     ) -> dict:
         """状态路由本体（写库/生成方案/规划书）；时间线由 `chat` 与 `_close_turn` 负责。"""
         await self._ensure_cleanup()
@@ -1174,6 +1210,8 @@ class RequirementsService:
         _cont = await self._maybe_continue_as_task(
             session_id, session_data, user_message, request=request, status=status,
             project_id=project_id,
+            visual_comments=visual_comments,
+            attached_material_paths=attached_material_paths,
         )
         if _cont is not None:
             note = str(_cont.get("note") or "")
@@ -2916,6 +2954,67 @@ class RequirementsService:
                 "production_plan": plan,
             })
 
+    def patch_production_plan(
+        self,
+        session_id: str,
+        patch: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """M3-BE-1：对规划书做字段级局部修订并落库，免整份重写。"""
+        session = self.get_session(session_id)
+        if not session:
+            return None
+        plan = dict(session.get("production_plan") or {})
+        if not plan:
+            return None
+
+        if patch.get("visual_direction") is not None:
+            vd = patch["visual_direction"]
+            plan["visual_direction"] = vd if isinstance(vd, dict) else {}
+        if patch.get("music_suggestion") is not None:
+            plan["music_suggestion"] = str(patch["music_suggestion"])
+        if patch.get("transition_style") is not None:
+            plan["transition_style"] = str(patch["transition_style"])
+
+        scene_patches = patch.get("scene_patches") or []
+        if scene_patches and isinstance(plan.get("scenes"), list):
+            scenes = [dict(s) if isinstance(s, dict) else s for s in plan["scenes"]]
+            by_id: dict[str, int] = {}
+            for idx, sc in enumerate(scenes):
+                if isinstance(sc, dict):
+                    sid = str(sc.get("scene_id") or sc.get("id") or idx)
+                    by_id[sid] = idx
+            for sp in scene_patches:
+                if not isinstance(sp, dict):
+                    continue
+                target_id = str(sp.get("scene_id") or sp.get("id") or "")
+                idx = by_id.get(target_id)
+                if idx is None and isinstance(sp.get("index"), int):
+                    cand = int(sp["index"])
+                    if 0 <= cand < len(scenes):
+                        idx = cand
+                if idx is not None and isinstance(scenes[idx], dict):
+                    for k, v in sp.items():
+                        if k in ("index",):
+                            continue
+                        scenes[idx][k] = v
+            plan["scenes"] = scenes
+            plan["scene_count"] = len(scenes)
+
+        from clipwright.services.cost_estimator import collect_plugin_unit_prices, estimate_plan_quote
+
+        quote = estimate_plan_quote(plan, plugin_unit_prices=collect_plugin_unit_prices())
+        plan["quote"] = quote.model_dump(mode="json")
+
+        self._persist(
+            session_id=session_id,
+            status=str(session.get("status") or "plan_ready"),
+            messages=list(session.get("messages") or []),
+            brief=session.get("creative_brief"),
+            plan=plan,
+            user_inputs=dict(session.get("user_inputs") or {}),
+        )
+        return plan
+
     # ── 文件处理 ──────────────────────────────
 
     async def process_upload(
@@ -3042,6 +3141,8 @@ class RequirementsService:
     async def stream_chat(
         self, session_id: str, user_message: str, request: Any = None,
         project_id: str = "",
+        visual_comments: list[dict[str, Any]] | None = None,
+        attached_material_paths: list[str] | None = None,
     ):
         """SSE 流式推送对话结果。
 
@@ -3095,9 +3196,13 @@ class RequirementsService:
                 queue.put_nowait({"type": "reasoning", "data": text})
             async def _run() -> None:
                 try:
-                    result = await self.chat(session_id, user_message, on_delta=_on_delta,
-                                             on_reasoning=_on_reasoning,
-                                             request=request)
+                    result = await self.chat(
+                        session_id, user_message, on_delta=_on_delta,
+                        on_reasoning=_on_reasoning,
+                        request=request, project_id=project_id,
+                        visual_comments=visual_comments,
+                        attached_material_paths=attached_material_paths,
+                    )
                     # PRD §15.5：agent 提问 → 单独的 question 帧（前端据此立刻出问题卡），
                     # 再补 result 帧（含同一 question，刷新后从事件流也能重建）
                     _q = result.get("question") if isinstance(result, dict) else None
@@ -3166,8 +3271,12 @@ class RequirementsService:
                 queue_b.put_nowait(chunk)
 
             try:
-                res = await self.chat(session_id, user_message, on_event=_on_event,
-                                 request=request)
+                res = await self.chat(
+                    session_id, user_message, on_event=_on_event,
+                    request=request, project_id=project_id,
+                    visual_comments=visual_comments,
+                    attached_material_paths=attached_material_paths,
+                )
                 queue_b.put_nowait({"type": "result", "data": res})
             except asyncio.CancelledError:
                 raise
@@ -3270,6 +3379,8 @@ class RequirementsService:
     async def _maybe_continue_as_task(
         self, session_id: str, session: dict, user_message: str, *,
         request: Any = None, status: str = "", project_id: str = "",
+        visual_comments: list[dict[str, Any]] | None = None,
+        attached_material_paths: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """判断这条消息该不该当成"续跑指令"；该就把主 agent 拉起来。"""
         text = (user_message or "").strip()
@@ -3309,12 +3420,18 @@ class RequirementsService:
                 return None
             return {"task_id": res.get("task_id"),
                     "note": "收到，已按你的要求重新派发规划书（主 agent 正在生成）。"}
-        return await self._continue_as_task(session_id, session, text,
-                                          request=request, project_id=project_id)
+        return await self._continue_as_task(
+            session_id, session, text,
+            request=request, project_id=project_id,
+            visual_comments=visual_comments,
+            attached_material_paths=attached_material_paths,
+        )
 
     async def _continue_as_task(
         self, session_id: str, session: dict, instruction: str, *,
         request: Any = None, project_id: str = "",
+        visual_comments: list[dict[str, Any]] | None = None,
+        attached_material_paths: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """把用户这句新指令当成新任务目标，重新拉起主 agent（带上一轮上下文）。"""
         from clipwright.schema.task import TaskLimits, TaskRequest
@@ -3422,6 +3539,9 @@ class RequirementsService:
             # 收尾要把成片时间线写回**发起这次对话的那个项目**（否则写回工作区 id，
             # 编辑器里看到的仍是旧时间线）。前端 chat 带上 project_id 时才有值。
             **({"proceed_project_id": project_id} if project_id else {}),
+            # M1-BE-3 / M3-BE-3：预览画布框选批注与本轮随消息持久化素材
+            **({"visual_comments": list(visual_comments)} if visual_comments else {}),
+            **({"attached_material_paths": list(attached_material_paths)} if attached_material_paths else {}),
         }
         topic = str(plan.get("title") or user_inputs.get("topic") or "").strip()
         try:
@@ -3452,6 +3572,43 @@ class RequirementsService:
             session_projection.bind(session_id, task.id)
         except Exception as exc:  # noqa: BLE001 — 绑定失败不阻断开工
             logger.warning("续跑：绑定时间线失败（继续）%s: %s", session_id, exc)
+        # M1-BE-3：若携带预览画布框选批注，标记 resolving 并广播 visual_comment_status SSE
+        if visual_comments:
+            try:
+                from clipwright.schema.visual_comment import VisualCommentPatchRequest
+                from clipwright.services.task_events import emit as _emit_vc
+                from clipwright.services import visual_comment_service as _vc_svc
+
+                for _vc in visual_comments:
+                    if not isinstance(_vc, dict):
+                        continue
+                    _cid = str(_vc.get("comment_id") or "")
+                    if not _cid:
+                        continue
+                    _vc_svc.update_comment(
+                        session_id,
+                        _cid,
+                        VisualCommentPatchRequest(status="resolving", project_id=project_id or ""),
+                        project_id=project_id or "",
+                    )
+                    _emit_vc(
+                        task.id,
+                        "visual_comment_status",
+                        f"开始处理预览批注 {_cid}",
+                        {
+                            "comment_id": _cid,
+                            "session_id": session_id,
+                            "scene_id": str(_vc.get("scene_id") or ""),
+                            "time_sec": _vc.get("time_sec", 0.0),
+                            "timecode": str(_vc.get("timecode") or ""),
+                            "comment": str(_vc.get("comment") or ""),
+                            "status": "resolving",
+                            "resolution_note": "",
+                        },
+                        span="visual_comment",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("续跑：批注状态广播失败（继续）%s: %s", session_id, exc)
         # ★ 继承上一轮的黑板（script_skeleton / candidate_clips / timeline …）：
         # 新任务黑板天然是空的，不继承的话主 agent 只会看到"黑板空了"，然后把
         # edit 直接派出去 → `阶段 edit 缺输入：script_skeleton、candidate_clips`。

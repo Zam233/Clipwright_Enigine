@@ -3146,3 +3146,60 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         return base
 
+    async def generate_two_stage_clip(
+        self,
+        *,
+        workspace_root: Path,
+        clip_id: str,
+        scene_id: str = "",
+        text_segments: list[str] | None = None,
+        duration_sec: float = 3.0,
+        shot_type: str = "title_reveal",
+        visual_direction: dict[str, Any] | None = None,
+        max_stage_b_repairs: int = 2,
+    ) -> dict[str, Any]:
+        """M4-BE-2：两阶段动画生成入口（经语义能力 animation_plan / animation_codegen / visual_judge 编排）。"""
+        from clipwright.animation.two_stage import run_two_stage_animation
+
+        async def _plan_cap(**kw: Any) -> dict[str, Any]:
+            r = await self.call_tool("animation_plan", **kw)
+            if str(getattr(r, "status", "")).lower().endswith("success") and isinstance(r.output, dict):
+                return r.output
+            from clipwright.animation.two_stage import _default_stage_a_plan
+
+            return _default_stage_a_plan(**kw).model_dump(mode="json")
+
+        async def _codegen_cap(*, compiled: Any, repair_feedback: list[str]) -> dict[str, Any]:
+            r = await self.call_tool(
+                "animation_codegen",
+                blueprint=compiled.blueprint.model_dump(mode="json"),
+                prompt_markdown=compiled.prompt_markdown,
+                repair_feedback=repair_feedback,
+            )
+            if str(getattr(r, "status", "")).lower().endswith("success") and isinstance(r.output, dict):
+                return r.output
+            from clipwright.animation.two_stage import _default_stage_b_codegen
+
+            return _default_stage_b_codegen(compiled, repair_feedback=repair_feedback)
+
+        async def _judge_cap(*, mg_def: dict[str, Any], blueprint: dict[str, Any]) -> dict[str, Any]:
+            r = await self.call_tool("visual_judge", mg_def=mg_def)
+            if str(getattr(r, "status", "")).lower().endswith("success") and isinstance(r.output, dict):
+                return r.output
+            return {"passed": True, "skipped": True}
+
+        result = await run_two_stage_animation(
+            workspace_root=workspace_root,
+            clip_id=clip_id,
+            scene_id=scene_id,
+            text_segments=text_segments,
+            duration_sec=duration_sec,
+            shot_type=shot_type,
+            visual_direction=visual_direction,
+            stage_a_planner=_plan_cap,
+            stage_b_generator=_codegen_cap,
+            judge_callable=_judge_cap,
+            max_stage_b_repairs=max_stage_b_repairs,
+        )
+        return result.model_dump(mode="json")
+

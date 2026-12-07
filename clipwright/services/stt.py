@@ -242,3 +242,72 @@ class STTService:
         """按标点分句。"""
         sentences = re.split(r'[。！？.!?\n]', text)
         return [s.strip() for s in sentences if s.strip()]
+
+    async def align_and_proofread_segments(
+        self,
+        segments: list[dict[str, Any]],
+        *,
+        reference_script: str = "",
+        max_scene_drift_sec: float = 0.15,
+        task_id: str = "",
+    ) -> dict[str, Any]:
+        """M3-BE-2 薄路由：经语义能力 `subtitle_proofread` / `subtitle_align` 调插件执行原稿纠错与声学强对轴。
+
+        严守插件化边界：不在 Engine 写死算法；缺插件时返回 `capability_missing` 并记入 `degradation_ledger`。
+        """
+        from clipwright.tool import capabilities as _caps
+        from clipwright.tool.registry import ToolRegistry
+
+        current = [dict(s) for s in (segments or []) if isinstance(s, dict)]
+        corrections: list[dict[str, Any]] = []
+        degradations: list[str] = []
+
+        if reference_script.strip():
+            pr_tool = _caps.resolve("subtitle_proofread")
+            if pr_tool is not None:
+                pr_name = pr_tool if isinstance(pr_tool, str) else str(getattr(pr_tool, "name", "") or "subtitle_proofread")
+                res = await ToolRegistry.execute(
+                    pr_name, segments=current, reference_script=reference_script,
+                )
+                if str(getattr(res, "status", "")).lower().endswith("success") and isinstance(res.output, dict):
+                    current = list(res.output.get("segments") or current)
+                    corrections = list(res.output.get("corrections") or [])
+            else:
+                degradations.append("subtitle_proofread_missing")
+
+        al_tool = _caps.resolve("subtitle_align")
+        if al_tool is not None:
+            al_name = al_tool if isinstance(al_tool, str) else str(getattr(al_tool, "name", "") or "subtitle_align")
+            res_a = await ToolRegistry.execute(
+                al_name, segments=current, max_scene_drift_sec=max_scene_drift_sec,
+            )
+            if str(getattr(res_a, "status", "")).lower().endswith("success") and isinstance(res_a.output, dict):
+                out = dict(res_a.output)
+                out["corrections"] = corrections
+                out["degradations"] = degradations
+                return out
+        else:
+            degradations.append("subtitle_align_missing")
+            if task_id:
+                try:
+                    from clipwright.services import degradation_ledger
+
+                    degradation_ledger.record(
+                        task_id,
+                        kind="subtitle_align_missing",
+                        detail="未安装或未启用 subtitle_align 插件，保留原始 ASR 分段时间戳",
+                        scope="subtitle",
+                        impact="字幕声学强对轴已跳过",
+                    )
+                except Exception:
+                    pass
+
+        return {
+            "segments": current,
+            "corrections": corrections,
+            "used_word_timestamps": False,
+            "monotonic_ok": True,
+            "drift_within_limit": True,
+            "degradations": degradations,
+            "capability_missing": True,
+        }

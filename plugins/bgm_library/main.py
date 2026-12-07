@@ -22,6 +22,8 @@ from clipwright.plugins import CapabilityPlugin
 from clipwright.plugins.contribution import Contribution, ContributionKind
 from clipwright.schema.material import MaterialAsset, MaterialType
 from clipwright.schema.plugin import PluginManifest, PluginKind
+from clipwright.schema.tool import ToolExecResult, ToolStatus
+from clipwright.tool.base import BaseTool
 
 FREESOUND_BASE = "https://freesound.org/apiv2"
 
@@ -116,6 +118,70 @@ class LocalBGMSource(MaterialSource):
         return results
 
 
+class BgmMatchTool(BaseTool):
+    """M2-BE-3：按章节/幕情绪与进度匹配 BGM 槽位（声明语义能力 bgm_match）。"""
+
+    name = "bgm_match"
+    capability = "bgm_match"
+    permission_tier = "read"
+    dry_run_capable = True
+    description = "根据章节标题、情绪标签与视频进度为各幕匹配最合适的 BGM 槽位与候选曲目"
+
+    async def execute(
+        self,
+        scenes: list[dict[str, Any]],
+        bgm_slots: dict[str, Any] | None = None,
+        total_duration_sec: float = 0.0,
+        **kwargs: Any,
+    ) -> ToolExecResult:
+        slots = dict(bgm_slots or {})
+        slot_keys = list(slots.keys())
+        if not slot_keys:
+            return ToolExecResult(
+                status=ToolStatus.SUCCESS,
+                tool_name=self.name,
+                output={"assignments": {}, "matched_count": 0, "reason": "no_bgm_slots"},
+            )
+
+        mood_hints = {
+            "intro": ("开场", "引入", "hook", "intro", "opening"),
+            "climax": ("高潮", "反转", "冲突", "激昂", "climax", "intense", "build"),
+            "outro": ("结尾", "总结", "收尾", "升华", "outro", "ending", "reflection"),
+            "backing": ("论述", "分析", "科普", "铺垫", "backing", "main", "calm"),
+        }
+        assignments: dict[str, str] = {}
+        total_dur = max(float(total_duration_sec or 0.0), 1.0)
+        for idx, sc in enumerate(scenes or []):
+            if not isinstance(sc, dict):
+                continue
+            sid = str(sc.get("scene_id") or f"A{idx + 1:02d}")
+            blob = " ".join([
+                str(sc.get("title") or ""),
+                str(sc.get("emotion") or sc.get("mood") or ""),
+                str(sc.get("description") or ""),
+            ]).lower()
+            picked = ""
+            for bucket, kws in mood_hints.items():
+                if any(kw in blob for kw in kws):
+                    for sk in slot_keys:
+                        if any(kw in sk.lower() for kw in kws) or bucket in sk.lower():
+                            picked = sk
+                            break
+                if picked:
+                    break
+            if not picked:
+                start_sec = float(sc.get("start_sec") or 0.0)
+                prog = min(0.999, max(0.0, start_sec / total_dur if total_duration_sec > 0 else idx / max(len(scenes), 1)))
+                picked = slot_keys[min(len(slot_keys) - 1, int(prog * len(slot_keys)))]
+            assignments[sid] = picked
+
+        return ToolExecResult(
+            status=ToolStatus.SUCCESS,
+            tool_name=self.name,
+            output={"assignments": assignments, "matched_count": len(assignments)},
+        )
+
+
 class BGMLibraryPlugin(CapabilityPlugin):
     manifest = PluginManifest(
         id="bgm_library", name="BGM Library", version="1.0.0",
@@ -128,8 +194,10 @@ class BGMLibraryPlugin(CapabilityPlugin):
         self._sources: list[MaterialSource] = []
 
     def contributions(self) -> list[Any]:
-        """新契约（P1 迁移）：按配置贡献 Freesound / 本地目录两个 BGM 素材源。"""
-        items: list[Any] = []
+        """新契约（P1 迁移）：贡献 bgm_match 语义工具，并按配置贡献 Freesound / 本地目录素材源。"""
+        items: list[Any] = [
+            Contribution(ContributionKind.TOOL, "bgm_match", BgmMatchTool()),
+        ]
         api_key = (self.config or {}).get("freesound_api_key", "") or os.environ.get("FREESOUND_API_KEY", "")
         if api_key:
             src = FreesoundBGMSource(api_key=api_key)
@@ -144,10 +212,9 @@ class BGMLibraryPlugin(CapabilityPlugin):
             items.append(Contribution(
                 ContributionKind.MATERIAL_SOURCE, src.source_id, src,
             ))
-        if not items:
-            # B4：迁移前的 print 提示改为结构化日志（用户仍能查到为什么没有 BGM 源）
+        if len(items) == 1:
             logger.info("[BGMPlugin] 未配置 FREESOUND_API_KEY 与 BGM_LOCAL_DIR"
-                        "——本次不贡献素材源")
+                        "——仅贡献 bgm_match 语义匹配工具")
         return items
 
     def shutdown(self) -> None:

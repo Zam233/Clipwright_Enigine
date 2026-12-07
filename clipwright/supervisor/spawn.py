@@ -295,14 +295,59 @@ async def _run_worker(pid: str, worker_id: str) -> dict[str, Any]:
 
         reg.mark(worker_id, "done")
         if node_id:
+            # tracker 节点仅作 UI 列表预览摘要；返回给主 Agent 与落盘正文严禁截断！
             tracker.finish(node_id, status="done", last_output=text[:500],
                            duration_ms=duration_ms)
+        # M2-BE-1：同步落盘通用持久会话（无截断 output_full.md + 对话轨迹），供 send_message 复活
+        output_full_path = ""
+        output_bytes = len(text.encode("utf-8"))
+        try:
+            from clipwright.services import subagent_session as _ss
+
+            _meta = _ss.create_or_get_session(
+                task_id=pid,
+                kind="research",
+                role=spec.role,
+                subagent_id=node_id or worker_id,
+                tools=list(spec.tools),
+                provider=spec.provider,
+                model=spec.model,
+                system_prompt=spec.system_prompt,
+                workspace_root=spec.workspace_root,
+            )
+            _saved = _ss.record_turn(
+                task_id=pid,
+                subagent_id=_meta.subagent_id,
+                run_id=worker_id,
+                user_prompt=prompt,
+                assistant_output=text,
+                result_dict={
+                    "worker_id": worker_id,
+                    "subagent_id": _meta.subagent_id,
+                    "role": spec.role,
+                    "status": "done",
+                    "output": text,
+                    "cost_usd": cost_usd,
+                    "duration_ms": duration_ms,
+                    "tool_calls": list(entry.tool_calls),
+                },
+                state="idle",
+                cost_usd=cost_usd,
+                workspace_root=spec.workspace_root,
+            )
+            output_full_path = _saved.output_full_path
+            output_bytes = _saved.output_bytes
+        except Exception as exc:  # noqa: BLE001 — 落盘异常不阻断主结果返回
+            logger.debug("调研子代理持久化会话失败（继续）%s: %s", worker_id, exc)
         return {
             "worker_id": worker_id,
             "subagent_id": node_id,
             "role": spec.role,
             "status": "done",
-            "output": text[:2000],
+            # M2-BE-1：取消原 text[:2000] 截断，完整返回全部调研输出
+            "output": text,
+            "output_full_path": output_full_path,
+            "output_bytes": output_bytes,
             "cost_usd": cost_usd,
             "duration_ms": duration_ms,
             "tool_calls": list(entry.tool_calls),

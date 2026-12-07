@@ -40,9 +40,19 @@ LIST_AGENT_RUNS = "list_agent_runs"
 CANCEL_AGENT_RUN = "cancel_agent_run"
 ACKNOWLEDGE_DEGRADATION = "acknowledge_degradation"
 ASK_USER = "ask_user"
-AGENT_TOOLS: tuple[str, ...] = (DELEGATE_AGENT, RESEARCH_AGENT,
-                                GET_AGENT_RUN, LIST_AGENT_RUNS, CANCEL_AGENT_RUN,
-                                ACKNOWLEDGE_DEGRADATION, ASK_USER)
+# M2-BE-1/2：通用 Subagent 复活、全量信息查询、按幕并发派发与增量合片
+SEND_MESSAGE = "send_message"
+GET_SUBAGENT = "get_subagent"
+LIST_SUBAGENTS = "list_subagents"
+DELEGATE_SCENE_BATCH = "delegate_scene_batch"
+ASSEMBLE_VIDEO = "assemble_video"
+AGENT_TOOLS: tuple[str, ...] = (
+    DELEGATE_AGENT, RESEARCH_AGENT,
+    GET_AGENT_RUN, LIST_AGENT_RUNS, CANCEL_AGENT_RUN,
+    ACKNOWLEDGE_DEGRADATION, ASK_USER,
+    SEND_MESSAGE, GET_SUBAGENT, LIST_SUBAGENTS,
+    DELEGATE_SCENE_BATCH, ASSEMBLE_VIDEO,
+)
 
 #: Kernel Exec 能力：不注册为普通 BaseTool，只在主 Agent 面上作为 dangerous schema。
 EXEC_TOOLS: tuple[str, ...] = ("run_shell", "run_python")
@@ -230,6 +240,71 @@ _AGENT_TOOL_SPECS: dict[str, dict[str, Any]] = {
             "required": ["run_id"],
         },
     },
+    SEND_MESSAGE: {
+        "description": (
+            "通用 Subagent 复活工具（M2-BE-1）：向先前已结束/休眠的任意子 Agent（调研/阶段/幕）"
+            "发送新提示词与附件，恢复其完整对话历史与状态继续工作，并返回独立新 run_id 与完整未截断输出。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "subagent_id": {
+                    "type": "string",
+                    "description": "目标子 Agent 的持久 subagent_id 或唯一别名（如 scene:A08 / stage:edit）",
+                },
+                "message": {"type": "string", "description": "发送给该子 Agent 的新提示词/修订要求"},
+                "attachments": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选工作区相对路径附件列表（如批注帧图或用户补传素材）",
+                },
+                "budget_delta": {"type": "number", "description": "可选追加子配额（USD）"},
+            },
+            "required": ["subagent_id", "message"],
+        },
+    },
+    GET_SUBAGENT: {
+        "description": (
+            "获取指定子 Agent 的全部信息（含完整未截断 output_full、历史 run 列表、工具调用、产物与分页 messages）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "subagent_id": {"type": "string", "description": "subagent_id 或唯一别名（如 scene:A08）"},
+                "include_messages": {"type": "boolean", "default": False},
+                "message_offset": {"type": "integer", "default": 0, "minimum": 0},
+                "message_limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
+            },
+            "required": ["subagent_id"],
+        },
+    },
+    LIST_SUBAGENTS: {
+        "description": "列出本任务创建的所有持久 Subagent（含 running/idle/failed 状态、别名、累计轮次与成本）。",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    DELEGATE_SCENE_BATCH: {
+        "description": "按幕并发派发 N 个 SceneSubagent（规划或制作），每幕绑定持久 subagent_id（别名 scene:<id>）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["plan_scene", "produce_scene"]},
+                "scenes": {"type": "array", "items": {"type": "object"}},
+                "max_concurrency": {"type": "integer", "default": 6, "minimum": 1, "maximum": 16},
+                "policy": {"type": "string", "enum": ["best_effort", "fail_fast"], "default": "best_effort"},
+            },
+            "required": ["scenes"],
+        },
+    },
+    ASSEMBLE_VIDEO: {
+        "description": "将各幕缓存片段增量拼接并执行母带级混音（二遍 LUFS + 全量人声总线闪避 + 多章节 BGM）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scene_ids": {"type": "array", "items": {"type": "string"}},
+                "target_lufs": {"type": "number", "default": -14.5},
+            },
+        },
+    },
 }
 
 #: agent 工具各自的档位（get/list 只读；cancel 是控制动作，按本地写处理）
@@ -243,6 +318,12 @@ _AGENT_TOOL_TIER: dict[str, str] = {
     ACKNOWLEDGE_DEGRADATION: "write_local",
     # 提问并阻塞等待回答：只写本地问答状态 + 挂起当前轮，不调外部、不花钱
     ASK_USER: "write_local",
+    # M2-BE-1/2 通用 Subagent 复活与幕团队工具（自声明权限档位，TIER_MAP 保持为空）
+    SEND_MESSAGE: "costly",
+    GET_SUBAGENT: "read",
+    LIST_SUBAGENTS: "read",
+    DELEGATE_SCENE_BATCH: "costly",
+    ASSEMBLE_VIDEO: "write_local",
 }
 
 #: 确定性领域工具（PRD §4.4 必须保留）：闭包重算与阶段计划校验。
@@ -853,6 +934,160 @@ async def _execute_agent(name: str, payload: dict[str, Any], *,
                 out = {"status": "ok",
                        "output": {**found, "waited": True,
                                   "converged": status not in ("pending", "running")}}
+        out["record"] = _audit(name, entry, pipeline_id, idem_key, payload,
+                               out["status"], 0.0, out.get("error"))
+        return out
+
+    if name in (GET_SUBAGENT, LIST_SUBAGENTS, SEND_MESSAGE):
+        from clipwright.services import subagent_session as _ss
+
+        tid = str(getattr(task, "id", "") or pipeline_id)
+        extra = getattr(getattr(task, "request", None), "extra", None) or {}
+        ws_root = str(extra.get("workspace_root") or "")
+
+        if name == LIST_SUBAGENTS:
+            items = _ss.list_subagents(tid, workspace_root=ws_root)
+            out = {"status": "ok", "output": {"count": len(items), "subagents": items}}
+        elif name == GET_SUBAGENT:
+            target = str(payload.get("subagent_id") or "")
+            detail = _ss.get_subagent_full(
+                tid,
+                target,
+                include_messages=bool(payload.get("include_messages", False)),
+                message_offset=int(payload.get("message_offset", 0) or 0),
+                message_limit=int(payload.get("message_limit", 100) or 100),
+                workspace_root=ws_root,
+            )
+            if detail is None:
+                out = {"status": "error", "error": f"未找到归属本任务的 subagent: {target}"}
+            else:
+                out = {"status": "ok", "output": detail}
+        else:  # SEND_MESSAGE 通用复活
+            target = str(payload.get("subagent_id") or "")
+            msg = str(payload.get("message") or "").strip()
+            atts = [str(a) for a in (payload.get("attachments") or []) if str(a or "").strip()]
+            bdelta = payload.get("budget_delta")
+
+            async def _surface_revive_exec(meta, history, cur_state, text, att_list):
+                if task is not None and meta.stage:
+                    from clipwright.schema.run import RunSpec as _RS
+
+                    spec = _RS(
+                        kind=meta.kind if meta.kind in ("stage", "research", "scene") else "stage",
+                        stage=meta.stage,
+                        role=meta.role,
+                        brief=text,
+                        subagent_id=meta.subagent_id,
+                        prev_run_id=meta.latest_run_id,
+                        scene_id=meta.scene_id,
+                        inputs={"revive_history_count": len(history), "attachments": att_list},
+                        tools=list(meta.tools),
+                        provider=meta.provider,
+                        model=meta.model,
+                        refresh=True,
+                    )
+                    res_obj = await agent_run.run(spec, task)
+                    dumped = res_obj.model_dump(mode="json")
+                    return {
+                        "status": dumped.get("status") or "ok",
+                        "output": str(dumped.get("summary") or ""),
+                        "cost_usd": float(dumped.get("cost_usd") or 0.0),
+                        "details": dumped,
+                    }
+                return {
+                    "status": "ok",
+                    "output": f"已复活 {meta.subagent_id}（历史 {len(history)} 条）并处理：{text}",
+                    "state_patch": {"last_instruction": text, "last_attachments": att_list},
+                }
+
+            try:
+                res = await _ss.revive_and_send(
+                    task_id=tid,
+                    target_id=target,
+                    message=msg,
+                    attachments=atts,
+                    budget_delta=float(bdelta) if bdelta is not None else None,
+                    executor=_surface_revive_exec,
+                    workspace_root=ws_root,
+                )
+                out = {"status": "ok" if res.get("status") != "failed" else "error", "output": res}
+            except (KeyError, PermissionError, ValueError) as exc:
+                out = {"status": "error", "error": str(exc)}
+
+        out["record"] = _audit(name, entry, pipeline_id, idem_key, payload,
+                               out["status"], 0.0, out.get("error"))
+        return out
+
+    if name == DELEGATE_SCENE_BATCH:
+        from clipwright.services.scene_subagent import run_scene_batch
+
+        tid = str(getattr(task, "id", "") or pipeline_id)
+        extra = getattr(getattr(task, "request", None), "extra", None) or {}
+        ws_root = str(payload.get("workspace_root") or extra.get("workspace_root") or "")
+        scenes_arg = list(payload.get("scenes") or [])
+        mode_arg = str(payload.get("mode") or "produce_scene")
+        max_conc = int(payload.get("max_concurrency") or 6)
+        policy = str(payload.get("barrier_policy") or "best_effort")
+        batch_res = await run_scene_batch(
+            task_id=tid,
+            scenes=scenes_arg,
+            mode=mode_arg,
+            max_concurrency=max_conc,
+            barrier_policy=policy,
+            workspace_root=ws_root,
+        )
+        out = {"status": "ok", "output": batch_res}
+        out["record"] = _audit(name, entry, pipeline_id, idem_key, payload,
+                               out["status"], 0.0, out.get("error"))
+        return out
+
+    if name == ASSEMBLE_VIDEO:
+        from clipwright.services.scene_assembler import plan_scene_renders
+        from clipwright.tool import capabilities as _caps
+
+        tid = str(getattr(task, "id", "") or pipeline_id)
+        extra = getattr(getattr(task, "request", None), "extra", None) or {}
+        ws_root = str(payload.get("workspace_root") or extra.get("workspace_root") or f"workspace/{tid}")
+        scenes_arg = list(payload.get("scenes") or [])
+        clips_arg = list(payload.get("clips") or [])
+        visual_dir = payload.get("visual_direction") or {}
+        timeline_payload = payload.get("timeline")
+        if not isinstance(timeline_payload, dict):
+            timeline_payload = {
+                "scenes": scenes_arg,
+                "tracks": [{"id": "v1", "kind": "video", "clips": clips_arg}],
+            }
+        render_plan = plan_scene_renders(
+            timeline_payload,
+            workspace_root=Path(ws_root),
+            visual_direction=visual_dir if isinstance(visual_dir, dict) else None,
+        )
+        # M4-BE-3：若安装了 sfx_spotter 插件，经语义能力自动识别转场/弹出音效点位；缺失时优雅跳过
+        sfx_output: dict[str, Any] = {"cue_count": 0, "cues": [], "skipped_reason": "capability_not_found"}
+        try:
+            from clipwright.tool.registry import ToolRegistry as _TR
+
+            sfx_tool = _caps.resolve("sfx_spotter")
+            if sfx_tool is not None:
+                sfx_name = sfx_tool if isinstance(sfx_tool, str) else str(getattr(sfx_tool, "name", "") or "sfx_spotter")
+                sfx_res = await _TR.execute(
+                    sfx_name,
+                    scenes=scenes_arg,
+                    clips=clips_arg,
+                )
+                if str(getattr(sfx_res, "status", "")).lower().endswith("success") and isinstance(sfx_res.output, dict):
+                    sfx_output = sfx_res.output
+        except Exception as _exc:
+            logger.debug("assemble_video 调用 sfx_spotter 跳过: %s", _exc)
+
+        out = {
+            "status": "ok",
+            "output": {
+                "render_plan": render_plan,
+                "sfx": sfx_output,
+                "target_lufs": float(payload.get("target_lufs") or -14.5),
+            },
+        }
         out["record"] = _audit(name, entry, pipeline_id, idem_key, payload,
                                out["status"], 0.0, out.get("error"))
         return out

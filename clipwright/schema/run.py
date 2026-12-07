@@ -23,7 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .agent import Need, RedoRequest
 
-RunKind = Literal["stage", "research"]
+RunKind = Literal["stage", "research", "scene"]
+SubagentSessionState = Literal["running", "idle", "failed", "cancelled"]
 #: v2 终态（pending/running 只属于 live RunState，不在 AgentResult 里出现）。
 RunStatus = Literal["needs", "ok", "degraded", "failed",
                     "refused", "cancelled", "dry_run"]
@@ -61,8 +62,37 @@ class RunSpec(BaseModel):
     idem_key: str = ""
     parent_run_id: str = ""
     trace_id: str = ""
+    #: M2-BE-1：长生命周期子 Agent 会话 ID 与幕 ID（支持 send_message 复活）
+    subagent_id: str = ""
+    prev_run_id: str = ""
+    scene_id: str = ""
     #: 显式重跑（run 详情里的「重放」/降级补救）：跳过幂等回放，真的再干一次。
     refresh: bool = False
+
+
+class SubagentSessionMeta(BaseModel):
+    """通用 Subagent 长生命周期会话元数据（M2-BE-1）。"""
+
+    subagent_id: str
+    task_id: str
+    kind: RunKind = "stage"
+    role: str = ""
+    stage: str = ""
+    scene_id: str = ""
+    aliases: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+    provider: str = ""
+    model: str = ""
+    state: SubagentSessionState = "idle"
+    latest_run_id: str = ""
+    run_ids: list[str] = Field(default_factory=list)
+    total_attempts: int = 0
+    total_cost_usd: float = 0.0
+    output_full_path: str = ""
+    output_bytes: int = 0
+    output_sha256: str = ""
+    created_at: float = Field(default_factory=lambda: round(time.time(), 3))
+    updated_at: float = Field(default_factory=lambda: round(time.time(), 3))
 
 
 class AgentResult(BaseModel):
@@ -79,6 +109,13 @@ class AgentResult(BaseModel):
     task_id: str = ""
     trace_id: str = ""
     attempt: int = 1
+    #: M2-BE-1：通用 Subagent 持久会话身份 & 无截断输出引用
+    subagent_id: str = ""
+    prev_run_id: str = ""
+    scene_id: str = ""
+    output_full_path: str = ""
+    output_bytes: int = 0
+    output_sha256: str = ""
     stage: str = ""
     role: str = ""
     status: RunStatus

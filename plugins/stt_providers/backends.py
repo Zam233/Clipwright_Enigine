@@ -54,11 +54,23 @@ def transcribe_whisper(
 
     segments = []
     for seg in result.get("segments", []):
+        raw_words = seg.get("words") or []
+        words = [
+            {
+                "word": str(w.get("word", "")).strip(),
+                "start": round(float(w.get("start", 0) or 0), 3),
+                "end": round(float(w.get("end", 0) or 0), 3),
+                "prob": round(float(w.get("probability", w.get("prob", 1.0)) or 0), 4),
+            }
+            for w in raw_words
+            if isinstance(w, dict) and str(w.get("word", "")).strip()
+        ]
         segments.append({
             "start": round(seg.get("start", 0), 2),
             "end": round(seg.get("end", 0), 2),
             "text": seg.get("text", "").strip(),
             "confidence": seg.get("confidence", 0),
+            **({"words": words} if words else {}),
         })
 
     return STTResult(
@@ -91,11 +103,23 @@ def transcribe_faster_whisper(
     segments = []
     full_text = ""
     for seg in segments_raw:
+        raw_words = getattr(seg, "words", None) or []
+        words = [
+            {
+                "word": str(getattr(w, "word", "") or "").strip(),
+                "start": round(float(getattr(w, "start", 0) or 0), 3),
+                "end": round(float(getattr(w, "end", 0) or 0), 3),
+                "prob": round(float(getattr(w, "probability", 1.0) or 0), 4),
+            }
+            for w in raw_words
+            if str(getattr(w, "word", "") or "").strip()
+        ]
         segments.append({
             "start": round(seg.start, 2),
             "end": round(seg.end, 2),
             "text": seg.text.strip(),
             "confidence": round(seg.avg_logprob, 4) if seg.avg_logprob else 0,
+            **({"words": words} if words else {}),
         })
         full_text += seg.text + " "
 

@@ -1511,6 +1511,27 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             "material_notes": scene_notes,
         }
 
+    async def evaluate_with_visual_judge(
+        self,
+        *,
+        frame_paths: list[str] | None = None,
+        texts: list[str] | None = None,
+        mg_def: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """M4-BE-1：通过语义能力 `visual_judge` 对候选画面执行 5 维度体检（缺插件时优雅跳过）。"""
+        res = await self.call_tool(
+            "visual_judge",
+            frame_paths=frame_paths or [],
+            texts=texts or [],
+            mg_def=mg_def,
+        )
+        if str(getattr(res, "status", "")).lower().endswith("not_found"):
+            logger.debug("MaterialAgent: 未安装 visual_judge 插件，跳过视觉体检")
+            return {"skipped": True, "reason": "capability_not_found"}
+        if str(getattr(res, "status", "")).lower().endswith("success") and isinstance(res.output, dict):
+            return dict(res.output)
+        return {"skipped": True, "reason": str(getattr(res, "error", "") or "judge_error")}
+
 
 def _hdr(name: str) -> str:
     """小标题类提示词（B5 常量覆盖）：插件可替换，未覆盖时即 prompts.py 默认值。"""

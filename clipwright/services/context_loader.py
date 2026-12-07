@@ -95,6 +95,29 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
         sources.append({"name": "user_instruction", "bytes": len(instr_txt),
                         "missing": False})
 
+    # ①0a 预览画布框选批注（M1-BE-3：与用户指令同为最高优先级，附多模态帧图路径）
+    vc_txt, vc_attachments, vc_count = _visual_comments_digest(task, root)
+    if vc_txt:
+        parts.append(("visual_comments", "## 预览框选批注（Visual Comments，必须逐条处理）\n" + vc_txt, 0))
+        sources.append({
+            "name": "visual_comments",
+            "bytes": len(vc_txt),
+            "count": vc_count,
+            "attachments": len(vc_attachments),
+            "missing": False,
+        })
+
+    # ①0a2 本轮随消息上传的持久化本地素材路径（M1 批注附件 & M3 多图直传）
+    mat_txt, mat_attachments = _attached_materials_digest(task)
+    if mat_txt:
+        parts.append(("attached_materials", "## 用户本轮附带素材（已持久化至工作区）\n" + mat_txt, 1))
+        sources.append({
+            "name": "attached_materials",
+            "bytes": len(mat_txt),
+            "count": len(mat_attachments),
+            "missing": False,
+        })
+
     # ①0b 会话对话 + 上一轮执行轨迹（工具 / 技能 / 子 agent）
     conv_txt, run_txt, sess_sources = _session_digest(task)
     for entry in sess_sources:
@@ -182,8 +205,125 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
             used += len(text)
 
     text = "\n\n".join(out).strip() or "（无历史上下文）"
-    return {"text": text, "sources": sources, "trimmed": trimmed,
-            "bytes": len(text), "budget": budget}
+    all_attachments = [*vc_attachments, *mat_attachments]
+    return {
+        "text": text,
+        "sources": sources,
+        "trimmed": trimmed,
+        "bytes": len(text),
+        "budget": budget,
+        "attachments": all_attachments,
+    }
+
+
+def _visual_comments_digest(
+    task: Any,
+    root: Path | None,
+) -> tuple[str, list[dict[str, Any]], int]:
+    """抽取本轮预览框选批注与命中 Clip 上下文，同时收集多模态图片附件列表（M1-BE-3）。"""
+    try:
+        request = getattr(task, "request", task)
+        extra = dict(getattr(request, "extra", {}) or {})
+    except Exception:  # noqa: BLE001
+        return "", [], 0
+
+    raw_comments = extra.get("visual_comments")
+    if not isinstance(raw_comments, list) or not raw_comments:
+        return "", [], 0
+
+    timeline: dict[str, Any] | None = None
+    try:
+        from clipwright.services import task_blackboard as bb
+
+        board = bb.get(str(getattr(task, "id", "") or ""))
+        if isinstance(board, dict):
+            tl = board.get("timeline") or board.get("final_timeline")
+            if isinstance(tl, dict):
+                timeline = tl
+    except Exception:  # noqa: BLE001
+        timeline = None
+    if timeline is None and isinstance(extra.get("timeline"), dict):
+        timeline = extra["timeline"]
+
+    from clipwright.services.visual_comment_service import resolve_clip_context
+
+    lines: list[str] = []
+    attachments: list[dict[str, Any]] = []
+    count = 0
+    for idx, item in enumerate(raw_comments, start=1):
+        try:
+            ctx = resolve_clip_context(timeline, item)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("解析预览批注上下文失败（跳过第 %d 条）: %s", idx, exc)
+            continue
+        count += 1
+        bbox = ctx["bbox"]
+        bbox_str = f"x={bbox['x']:.3f}, y={bbox['y']:.3f}, w={bbox['w']:.3f}, h={bbox['h']:.3f}"
+        scene_label = ctx["scene_id"] or "未归幕"
+        lines.append(
+            f"### 批注 #{idx}（{ctx['comment_id']}）\n"
+            f"- 时间点：{ctx['timecode']}（{ctx['time_sec']:.2f}s） · 所属幕：{scene_label}\n"
+            f"- 框选区域（归一化）：{bbox_str}\n"
+            f"- 用户批注：{ctx['comment']}"
+        )
+        if ctx["scene_span"]:
+            sp = ctx["scene_span"]
+            lines.append(
+                f"- 幕区间：{sp.get('scene_id')}《{sp.get('title', '')}》"
+                f"（{sp.get('start_sec', 0)}s–{sp.get('end_sec', 0)}s）"
+            )
+        if ctx["matched_clips"]:
+            clip_json = json.dumps(ctx["matched_clips"], ensure_ascii=False)
+            if len(clip_json) > 2000:
+                clip_json = clip_json[:2000] + "…"
+            lines.append(f"- 命中片段与素材：{clip_json}")
+        frame_refs: list[str] = []
+        for role, rel in (
+            ("annotated_frame", ctx.get("annotated_frame_path") or ""),
+            ("crop_frame", ctx.get("crop_frame_path") or ""),
+        ):
+            if not rel:
+                continue
+            exists = bool(root is not None and (root / rel).is_file())
+            frame_refs.append(f"{role}={rel}")
+            attachments.append({
+                "kind": "image",
+                "role": role,
+                "comment_id": ctx["comment_id"],
+                "path": rel,
+                "exists": exists,
+            })
+        for mat_rel in ctx.get("attached_material_paths") or []:
+            if not mat_rel:
+                continue
+            exists = bool(root is not None and (root / mat_rel).is_file())
+            frame_refs.append(f"material={mat_rel}")
+            attachments.append({
+                "kind": "material",
+                "role": "comment_material",
+                "comment_id": ctx["comment_id"],
+                "path": mat_rel,
+                "exists": exists,
+            })
+        if frame_refs:
+            lines.append("- 帧图与附件：" + "；".join(frame_refs))
+
+    return "\n\n".join(lines), attachments, count
+
+
+def _attached_materials_digest(task: Any) -> tuple[str, list[dict[str, Any]]]:
+    """汇总本轮随对话附带的持久化工作区素材相对路径。"""
+    try:
+        request = getattr(task, "request", task)
+        extra = dict(getattr(request, "extra", {}) or {})
+    except Exception:  # noqa: BLE001
+        return "", []
+    paths = [str(p).strip() for p in (extra.get("attached_material_paths") or []) if str(p or "").strip()]
+    if not paths:
+        return "", []
+    lines = [f"- `{p}`" for p in paths]
+    attachments = [{"kind": "material", "role": "user_upload", "path": p} for p in paths]
+    return "\n".join(lines), attachments
 
 
 def _script_digest(task: Any, root: Path | None) -> tuple[str, dict[str, Any] | None]:
