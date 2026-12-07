@@ -655,10 +655,12 @@ async def get_plan(session_id: str, request: Request) -> dict:
 
 
 class AnswerBody(BaseModel):
-    """需求会话回答：只给 option_id 或 text（二选一或并存）。"""
+    """需求会话回答（支持单选、多选 option_ids、批量多题 answers 与自由文本）。"""
 
     question_id: str = ""
     option_id: Optional[str] = None
+    option_ids: list[str] = Field(default_factory=list)
+    answers: Optional[dict[str, Any]] = None
     text: Optional[str] = None
 
 
@@ -684,8 +686,12 @@ async def answer_question(session_id: str, body: AnswerBody, request: Request) -
     from clipwright.services.ask_user import AskUserError
 
     result = await _service.answer_question(
-        session_id, question_id=body.question_id,
-        option_id=body.option_id, text=body.text,
+        session_id,
+        question_id=body.question_id,
+        option_id=body.option_id,
+        option_ids=body.option_ids or None,
+        answers=body.answers,
+        text=body.text,
     )
     # 错误判定只看 `error`：成功响应里也可能有 `answer` 字段，
     # 而 `already_answered` 的 detail 会带上上一次的 answer——旧条件会把它当成功。

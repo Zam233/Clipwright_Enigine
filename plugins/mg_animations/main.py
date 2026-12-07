@@ -13,6 +13,8 @@ from typing import Any
 from clipwright.config import logger
 from clipwright.plugins.base import BasePlugin
 from clipwright.plugins.contribution import Contribution, ContributionKind
+from clipwright.schema.tool import ToolExecResult, ToolStatus
+from clipwright.tool.base import BaseTool
 from clipwright.schema.animation import (
     AnimationDef,
     AnimationTarget,
@@ -120,11 +122,80 @@ def _build_anim_def(mg_def: dict[str, Any]) -> AnimationDef:
     )
 
 
+class MGAnimationPlanTool(BaseTool):
+    """M4-BE-2：默认 Stage A 动画蓝图规划工具（声明语义能力 animation_plan）。"""
+
+    name = "animation_plan"
+    capability = "animation_plan"
+    permission_tier = "read"
+    dry_run_capable = True
+    description = "生成结构化 AnimationBlueprint 蓝图，供两阶段动画 Stage B 消费"
+
+    async def execute(
+        self,
+        clip_id: str = "clip",
+        scene_id: str = "",
+        text_segments: list[str] | None = None,
+        duration_sec: float = 3.0,
+        shot_type: str = "title_reveal",
+        visual_direction: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> ToolExecResult:
+        from clipwright.animation.two_stage import _default_stage_a_plan
+
+        bp = _default_stage_a_plan(
+            clip_id=clip_id,
+            scene_id=scene_id,
+            text_segments=list(text_segments or []),
+            duration_sec=float(duration_sec or 3.0),
+            shot_type=shot_type or "title_reveal",
+            visual_direction=visual_direction,
+        )
+        return ToolExecResult(
+            status=ToolStatus.SUCCESS,
+            tool_name=self.name,
+            output=bp.model_dump(mode="json"),
+        )
+
+
+class MGAnimationCodegenTool(BaseTool):
+    """M4-BE-2：默认 Stage B 结构化 mg_def 生成工具（声明语义能力 animation_codegen）。"""
+
+    name = "animation_codegen"
+    capability = "animation_codegen"
+    permission_tier = "read"
+    dry_run_capable = True
+    description = "基于 Stage A 编译产物生成白名单结构化 mg_def JSON（绝不输出原始 HTML）"
+
+    async def execute(
+        self,
+        blueprint: dict[str, Any],
+        prompt_markdown: str = "",
+        repair_feedback: list[str] | None = None,
+        **kwargs: Any,
+    ) -> ToolExecResult:
+        from clipwright.animation.two_stage import _default_stage_b_codegen
+        from clipwright.schema.animation import AnimationBlueprint, CompiledAnimationPrompt
+
+        bp = AnimationBlueprint.model_validate(blueprint)
+        compiled = CompiledAnimationPrompt(
+            clip_id=bp.clip_id,
+            blueprint=bp,
+            prompt_markdown=prompt_markdown,
+        )
+        mg_def = _default_stage_b_codegen(compiled, repair_feedback=repair_feedback)
+        return ToolExecResult(
+            status=ToolStatus.SUCCESS,
+            tool_name=self.name,
+            output=mg_def,
+        )
+
+
 class MGAnimationPlugin(BasePlugin):
-    """MG 动画插件 — 以新契约贡献动画定义与两个目录扩展钩子。"""
+    """MG 动画插件 — 以新契约贡献动画定义、两阶段语义能力工具与两个目录扩展钩子。"""
 
     def contributions(self) -> list[Any]:
-        """JSON 里的每个 MG 动画 + 两个目录扩展 hook。"""
+        """JSON 里的每个 MG 动画 + 两阶段工具 + 两个目录扩展 hook。"""
         items: list[Any] = [
             Contribution(
                 ContributionKind.HOOK, "mg_renderer_extend", _mg_renderer_extender,
@@ -134,6 +205,8 @@ class MGAnimationPlugin(BasePlugin):
                 ContributionKind.HOOK, "mg_catalog_extend", _mg_catalog_extender,
                 meta={"point": "animation_catalog_extend"},
             ),
+            Contribution(ContributionKind.TOOL, "animation_plan", MGAnimationPlanTool()),
+            Contribution(ContributionKind.TOOL, "animation_codegen", MGAnimationCodegenTool()),
         ]
         mg_anims = _load_mg_animations(_ANIMATIONS_DIR)
         if not mg_anims:

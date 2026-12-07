@@ -1018,6 +1018,80 @@ async def _execute_agent(name: str, payload: dict[str, Any], *,
                                out["status"], 0.0, out.get("error"))
         return out
 
+    if name == DELEGATE_SCENE_BATCH:
+        from clipwright.services.scene_subagent import run_scene_batch
+
+        tid = str(getattr(task, "id", "") or pipeline_id)
+        extra = getattr(getattr(task, "request", None), "extra", None) or {}
+        ws_root = str(payload.get("workspace_root") or extra.get("workspace_root") or "")
+        scenes_arg = list(payload.get("scenes") or [])
+        mode_arg = str(payload.get("mode") or "produce_scene")
+        max_conc = int(payload.get("max_concurrency") or 6)
+        policy = str(payload.get("barrier_policy") or "best_effort")
+        batch_res = await run_scene_batch(
+            task_id=tid,
+            scenes=scenes_arg,
+            mode=mode_arg,
+            max_concurrency=max_conc,
+            barrier_policy=policy,
+            workspace_root=ws_root,
+        )
+        out = {"status": "ok", "output": batch_res}
+        out["record"] = _audit(name, entry, pipeline_id, idem_key, payload,
+                               out["status"], 0.0, out.get("error"))
+        return out
+
+    if name == ASSEMBLE_VIDEO:
+        from clipwright.services.scene_assembler import plan_scene_renders
+        from clipwright.tool import capabilities as _caps
+
+        tid = str(getattr(task, "id", "") or pipeline_id)
+        extra = getattr(getattr(task, "request", None), "extra", None) or {}
+        ws_root = str(payload.get("workspace_root") or extra.get("workspace_root") or f"workspace/{tid}")
+        scenes_arg = list(payload.get("scenes") or [])
+        clips_arg = list(payload.get("clips") or [])
+        visual_dir = payload.get("visual_direction") or {}
+        timeline_payload = payload.get("timeline")
+        if not isinstance(timeline_payload, dict):
+            timeline_payload = {
+                "scenes": scenes_arg,
+                "tracks": [{"id": "v1", "kind": "video", "clips": clips_arg}],
+            }
+        render_plan = plan_scene_renders(
+            timeline_payload,
+            workspace_root=Path(ws_root),
+            visual_direction=visual_dir if isinstance(visual_dir, dict) else None,
+        )
+        # M4-BE-3：若安装了 sfx_spotter 插件，经语义能力自动识别转场/弹出音效点位；缺失时优雅跳过
+        sfx_output: dict[str, Any] = {"cue_count": 0, "cues": [], "skipped_reason": "capability_not_found"}
+        try:
+            from clipwright.tool.registry import ToolRegistry as _TR
+
+            sfx_tool = _caps.resolve("sfx_spotter")
+            if sfx_tool is not None:
+                sfx_name = sfx_tool if isinstance(sfx_tool, str) else str(getattr(sfx_tool, "name", "") or "sfx_spotter")
+                sfx_res = await _TR.execute(
+                    sfx_name,
+                    scenes=scenes_arg,
+                    clips=clips_arg,
+                )
+                if str(getattr(sfx_res, "status", "")).lower().endswith("success") and isinstance(sfx_res.output, dict):
+                    sfx_output = sfx_res.output
+        except Exception as _exc:
+            logger.debug("assemble_video 调用 sfx_spotter 跳过: %s", _exc)
+
+        out = {
+            "status": "ok",
+            "output": {
+                "render_plan": render_plan,
+                "sfx": sfx_output,
+                "target_lufs": float(payload.get("target_lufs") or -14.5),
+            },
+        }
+        out["record"] = _audit(name, entry, pipeline_id, idem_key, payload,
+                               out["status"], 0.0, out.get("error"))
+        return out
+
     if task is None:
         return {"status": "refused",
                 "error": f"{name} 需要任务上下文（task 或有效 pipeline_id），当前都没有"}

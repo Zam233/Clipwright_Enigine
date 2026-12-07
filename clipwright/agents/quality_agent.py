@@ -1200,3 +1200,54 @@ async def _check_type_conformance(timeline, context) -> list[QualityIssue]:
         )
     return out
 
+
+async def check_timeline_with_visual_judge(
+    agent: Any,
+    timeline: Any,
+) -> dict[str, Any]:
+    """M4-BE-1：质检阶段经语义能力 `visual_judge` 抽检时间线 MG/文字片段（缺插件时优雅跳过）。"""
+    checked = 0
+    passed = 0
+    scores: list[float] = []
+    issues: list[QualityIssue] = []
+
+    for track in getattr(timeline, "tracks", None) or []:
+        for clip in getattr(track, "clips", None) or []:
+            meta = getattr(clip, "metadata", None) or {}
+            mg_def = meta.get("mg_def") if isinstance(meta, dict) else None
+            txt = getattr(clip, "text", None) or ""
+            if not mg_def and not txt:
+                continue
+            res = await agent.call_tool(
+                "visual_judge",
+                mg_def=mg_def if isinstance(mg_def, dict) else None,
+                texts=[txt] if txt else [],
+            )
+            status = str(getattr(res, "status", "")).lower()
+            if status.endswith("not_found"):
+                return {"skipped": True, "checked": 0, "passed": 0, "issues": []}
+            if status.endswith("success") and isinstance(res.output, dict):
+                checked += 1
+                verdict = res.output
+                if verdict.get("passed"):
+                    passed += 1
+                if isinstance(verdict.get("score"), (int, float)):
+                    scores.append(float(verdict["score"]))
+                for it in verdict.get("issues") or []:
+                    if isinstance(it, dict):
+                        issues.append(
+                            QualityIssue(
+                                severity="error" if it.get("severity") == "error" else "warning",
+                                category="visual_judge",
+                                message=str(it.get("message") or it.get("code") or "视觉体检未通过"),
+                            )
+                        )
+
+    return {
+        "skipped": False,
+        "checked": checked,
+        "passed": passed,
+        "avg_score": round(sum(scores) / len(scores), 2) if scores else None,
+        "issues": issues,
+    }
+

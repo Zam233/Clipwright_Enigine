@@ -79,10 +79,12 @@ class CreateTaskBody(BaseModel):
 
 
 class AnswerBody(BaseModel):
-    """SP15.5：回答 ask_user 的问题。option_id 与 text 至少给一个。"""
+    """SP15.5 + M3-BE-1：回答 ask_user 的问题（支持单选、多选 option_ids 与批量多题 answers）。"""
 
     question_id: str = Field(min_length=1, max_length=120)
     option_id: Optional[str] = Field(default=None, max_length=80)
+    option_ids: list[str] = Field(default_factory=list)
+    answers: Optional[dict[str, Any]] = None
     text: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -467,8 +469,13 @@ async def answer_task_question(task_id: str, payload: AnswerBody,
         raise HTTPException(status_code=404,
                             detail=f"问题不属于该任务: {payload.question_id}")
     try:
-        ans = ask_user.answer(payload.question_id, option_id=payload.option_id,
-                             text=payload.text)
+        ans = ask_user.answer(
+            payload.question_id,
+            option_id=payload.option_id,
+            option_ids=payload.option_ids or None,
+            answers=payload.answers,
+            text=payload.text,
+        )
     except ask_user.AskUserError as exc:
         raise HTTPException(status_code=exc.http_status,
                             detail={"reason": exc.code, "message": exc.message,
@@ -1053,3 +1060,72 @@ async def list_tasks(request: Request, limit: int = Query(default=20, ge=1, le=1
 
 def _new_id() -> str:  # pragma: no cover - 预留
     return f"task_{uuid.uuid4().hex[:10]}"
+
+
+@router.post("/{task_id}/scenes/{scene_id}/rerun")
+async def rerun_task_scene(
+    task_id: str,
+    scene_id: str,
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """M2-BE-2：单幕重跑 / 唤醒该幕 Subagent 执行局部修订，不重跑其余已完成幕。"""
+    _enforce_task_owner(request, task_id)
+    task = _kernel().get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
+    from pathlib import Path
+    from clipwright.services import subagent_session
+    from clipwright.services.task_events import emit as _emit
+
+    payload = body or {}
+    instruction = str(payload.get("instruction") or payload.get("message") or f"重新制作并核验第 {scene_id} 幕").strip()
+    attachments = list(payload.get("attachments") or [])
+    ws_root = Path(str((task.request.extra or {}).get("workspace_root") or f"workspace/{task_id}"))
+
+    alias = f"scene:{scene_id}"
+    ws_str = str(ws_root)
+    resolved = subagent_session.resolve_subagent_id(task_id, alias, workspace_root=ws_str)
+    _emit(
+        task_id,
+        "scene_status_update",
+        f"单幕重跑启动：{scene_id}",
+        {"scene_id": scene_id, "status": "running", "subagent_id": resolved or alias},
+        span="scene_team",
+    )
+    if resolved:
+        async def _rerun_executor(meta, history, cur_state, text, att_list):
+            return {
+                "status": "ok",
+                "output": f"已唤醒 {meta.subagent_id}（scene={scene_id}，历史 {len(history)} 条）执行重跑：{text}",
+                "state_patch": {"last_instruction": text, "last_attachments": att_list},
+            }
+
+        res = await subagent_session.revive_and_send(
+            task_id=task_id,
+            target_id=resolved,
+            message=instruction,
+            attachments=attachments,
+            executor=_rerun_executor,
+            workspace_root=ws_str,
+        )
+        ok = str(res.get("status") or "") not in ("error", "failed")
+        _emit(
+            task_id,
+            "scene_status_update",
+            f"单幕重跑结束：{scene_id}",
+            {"scene_id": scene_id, "status": "done" if ok else "failed", "subagent_id": resolved},
+            span="scene_team",
+        )
+        return {"task_id": task_id, "scene_id": scene_id, "mode": "revive", "result": res}
+
+    from clipwright.services.scene_subagent import run_scene_batch
+
+    batch = await run_scene_batch(
+        task_id=task_id,
+        scenes=[{"scene_id": scene_id, "instruction": instruction}],
+        mode="produce_scene",
+        max_concurrency=1,
+        workspace_root=ws_str,
+    )
+    return {"task_id": task_id, "scene_id": scene_id, "mode": "fresh", "result": batch}

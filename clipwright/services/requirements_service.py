@@ -920,9 +920,12 @@ class RequirementsService:
 
     async def answer_question(
         self, session_id: str, *, question_id: str,
-        option_id: str | None = None, text: str | None = None,
+        option_id: str | None = None,
+        option_ids: list[str] | None = None,
+        answers: dict[str, Any] | None = None,
+        text: str | None = None,
     ) -> dict[str, Any]:
-        """回答问题并让 agent 继续。
+        """回答问题并让 agent 继续（支持单选、多选 option_ids 与批量多题 answers）。
 
         返回 `{"answer": {...}, "reply": ..., "status": ...}`；错误以
         `{"error": code, "http_status": n}` 形式如实返回（不假装已收到答案）。
@@ -939,7 +942,13 @@ class RequirementsService:
         if rec.get("owner_type") != REQUIREMENTS_OWNER or rec.get("owner_id") != session_id:
             return {"error": "question_not_found", "http_status": 404}
         try:
-            ans = ask_user.answer(question_id, option_id=option_id, text=text)
+            ans = ask_user.answer(
+                question_id,
+                option_id=option_id,
+                option_ids=option_ids,
+                answers=answers,
+                text=text,
+            )
         except ask_user.AskUserError as exc:
             return {"error": exc.code, "http_status": exc.http_status, **exc.detail}
 
@@ -3563,6 +3572,43 @@ class RequirementsService:
             session_projection.bind(session_id, task.id)
         except Exception as exc:  # noqa: BLE001 — 绑定失败不阻断开工
             logger.warning("续跑：绑定时间线失败（继续）%s: %s", session_id, exc)
+        # M1-BE-3：若携带预览画布框选批注，标记 resolving 并广播 visual_comment_status SSE
+        if visual_comments:
+            try:
+                from clipwright.schema.visual_comment import VisualCommentPatchRequest
+                from clipwright.services.task_events import emit as _emit_vc
+                from clipwright.services import visual_comment_service as _vc_svc
+
+                for _vc in visual_comments:
+                    if not isinstance(_vc, dict):
+                        continue
+                    _cid = str(_vc.get("comment_id") or "")
+                    if not _cid:
+                        continue
+                    _vc_svc.update_comment(
+                        session_id,
+                        _cid,
+                        VisualCommentPatchRequest(status="resolving", project_id=project_id or ""),
+                        project_id=project_id or "",
+                    )
+                    _emit_vc(
+                        task.id,
+                        "visual_comment_status",
+                        f"开始处理预览批注 {_cid}",
+                        {
+                            "comment_id": _cid,
+                            "session_id": session_id,
+                            "scene_id": str(_vc.get("scene_id") or ""),
+                            "time_sec": _vc.get("time_sec", 0.0),
+                            "timecode": str(_vc.get("timecode") or ""),
+                            "comment": str(_vc.get("comment") or ""),
+                            "status": "resolving",
+                            "resolution_note": "",
+                        },
+                        span="visual_comment",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("续跑：批注状态广播失败（继续）%s: %s", session_id, exc)
         # ★ 继承上一轮的黑板（script_skeleton / candidate_clips / timeline …）：
         # 新任务黑板天然是空的，不继承的话主 agent 只会看到"黑板空了"，然后把
         # edit 直接派出去 → `阶段 edit 缺输入：script_skeleton、candidate_clips`。

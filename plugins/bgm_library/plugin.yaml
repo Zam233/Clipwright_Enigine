@@ -11,3 +11,4 @@ api_version: "2"
 contributions:
   - { kind: material_source, id: freesound }
   - { kind: material_source, id: local_bgm }
+  - { kind: tool, id: bgm_match }

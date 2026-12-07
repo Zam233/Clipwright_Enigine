@@ -73,6 +73,13 @@ EVENT_TYPES: tuple[str, ...] = (
     # ── 终止机制收口（devplan 2026-11-02 §4）──
     "goal_update",     # Goal 状态迁移（active/achieved/capped/blocked/paused + 轮次 + blocker 连续数）
     "soft_landing",    # 进入收口模式（一次性，幂等）：触发原因、轮次、工具面策略
+    # ── M1–M4 成熟工作流事件（2026-12-04 PRD，前后端同步）──
+    "visual_comment_status",  # 预览画布框选批注状态流转（resolving / resolved / needs_user_input）
+    "subagent_state_change",  # 通用 Subagent 会话态变更（running / idle / failed / cancelled）
+    "scene_team_init",        # 按幕 N 并发团队初始化
+    "scene_status_update",    # 单幕执行状态更新（pending / running / done / failed）
+    "scene_team_merge",       # 幕并发补丁原子合入总时间线
+    "delivery_summary",       # 结构化交付汇总卡（分幕改动、素材到位率、VLM 体检）
 )
 
 

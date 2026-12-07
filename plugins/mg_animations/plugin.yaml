@@ -9,6 +9,8 @@ api_version: "2"
 contributions:
   - { kind: hook, id: mg_renderer_extend }
   - { kind: hook, id: mg_catalog_extend }
+  - { kind: tool, id: animation_plan }
+  - { kind: tool, id: animation_codegen }
   - { kind: animation, id: mg_title_reveal }
   - { kind: animation, id: mg_data_counter }
   - { kind: animation, id: mg_countdown }
