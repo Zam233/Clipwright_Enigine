@@ -1,0 +1,11 @@
+api_version: "2"
+id: visual_judge
+name: "VLM 视觉体检与成片质检"
+version: "1.0.0"
+kind: capability
+entry_point: "visual_judge.main"
+description: "5 维度画面视觉体检（构图/可读性/主体一致/文本洁净/视觉统一）与修复定位插件"
+author: "Clipwright Team"
+contributions:
+  - kind: tool
+    id: visual_judge

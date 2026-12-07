@@ -1,0 +1,11 @@
+api_version: "2"
+id: sfx_spotter
+name: "转场与节拍音效智能点位识别"
+version: "1.0.0"
+kind: capability
+entry_point: "sfx_spotter.main"
+description: "识别章节切换、标题弹出、数据强调与硬切转场点位，产出防拥挤的音效点位清单（sfx_spotter）"
+author: "Clipwright Team"
+contributions:
+  - kind: tool
+    id: sfx_spotter

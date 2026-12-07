@@ -40,6 +40,13 @@ from .loop import *  # noqa: F401,F403
 from .mg import *  # noqa: F401,F403
 from .material import *  # noqa: F401,F403
 from .chat import CHAT_TITLE_SYSTEM  # noqa: F401
+from .m4_workflow import (  # noqa: F401
+    ANIMATION_STAGE_A_PLAN_SYSTEM,
+    ANIMATION_STAGE_B_CODEGEN_SYSTEM,
+    VISUAL_COMMENT_REPAIR_SYSTEM,
+    VISUAL_JUDGE_SYSTEM,
+    build_stage_b_prompt,
+)
 from .type_forge import TYPE_FORGE_SYSTEM, TYPE_TITLE_SYSTEM  # noqa: F401
 from .engine import (  # noqa: F401
     KINETIC_TYPOGRAPHY_SYSTEM,

@@ -345,3 +345,46 @@ class AnimationSequence(BaseModel):
         default_factory=list,
         description="转场动画序列",
     )
+
+
+# ── M4-BE-2：两阶段动画生成中立契约（Engine 定义协议，插件实现具体规划与代码生成）────
+
+class AnimationBlueprint(BaseModel):
+    """Stage A 产物：与具体前端/渲染器解耦的结构化动画蓝图（落盘为 `<clip_id>.plan.json`）。"""
+
+    clip_id: str = Field(min_length=1, max_length=128)
+    scene_id: str = Field(default="", max_length=64)
+    shot_type: str = Field(default="title_reveal", max_length=64)
+    motion_intent: str = Field(default="", max_length=500)
+    duration_sec: float = Field(default=3.0, gt=0.0, le=120.0)
+    width: int = Field(default=1920, ge=320, le=7680)
+    height: int = Field(default=1080, ge=240, le=4320)
+    text_segments: list[str] = Field(default_factory=list)
+    layout_zones: list[dict[str, Any]] = Field(default_factory=list)
+    beats: list[dict[str, Any]] = Field(default_factory=list)
+    palette: dict[str, str] = Field(default_factory=dict)
+    typography: dict[str, str] = Field(default_factory=dict)
+
+
+class CompiledAnimationPrompt(BaseModel):
+    """Stage A → Stage B 桥梁：编译后的可读提示词与产物路径（落盘为 `<clip_id>.prompt.md`）。"""
+
+    clip_id: str
+    blueprint: AnimationBlueprint
+    prompt_markdown: str
+    plan_artifact_path: str = ""
+    prompt_artifact_path: str = ""
+
+
+class TwoStageAnimationResult(BaseModel):
+    """两阶段动画编排结果（含安全白名单校验与局部修复统计）。"""
+
+    clip_id: str
+    scene_id: str = ""
+    mg_def: dict[str, Any] = Field(default_factory=dict)
+    plan_artifact_path: str = ""
+    prompt_artifact_path: str = ""
+    safe_validated: bool = True
+    safety_errors: list[str] = Field(default_factory=list)
+    judge_verdict: Optional[dict[str, Any]] = None
+    repair_attempts: int = 0
