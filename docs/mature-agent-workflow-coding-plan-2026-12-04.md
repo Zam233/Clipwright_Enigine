@@ -33,20 +33,20 @@ flowchart LR
         M2BE2 --> M2FE1 --> M2FE2
     end
 
-    subgraph M3["M3 (P1 · 报价/规划编辑 + 原声强对轴 + 多图路由)"]
-        M3BE1["M3-BE-1\n多题ask_user + Quote\n+ PATCH /plan"]
-        M3BE2["M3-BE-2\nWhisper词级时间戳\n原稿纠错 + 强对轴"]
-        M3BE3["M3-BE-3\n多图持久化 + VLM识图\n按幕路由重录"]
+    subgraph M3["M3 (P1 · 报价/规划编辑 + 插件化强对轴 + 插件化多图路由)"]
+        M3BE1["M3-BE-1\n多题ask_user + 报价聚合框架\n+ PATCH /plan"]
+        M3BE2["M3-BE-2\nplugins/stt_providers 词级\n+ plugins/subtitle_align"]
+        M3BE3["M3-BE-3\nmaterials/batch 存盘\n+ plugins/media_router"]
         M3FE1["M3-FE-1\n解锁ReviewPanel编辑\n多题表单 + Quote/Budget"]
         M3FE2["M3-FE-2\nComposer多图拖拽贴图\n+ DeliverySummaryCard"]
         M3BE1 --> M3FE1
         M3BE3 --> M3FE2
     end
 
-    subgraph M4["M4 (P1 · VLM体检 + 动画两阶段 + 音效布点 + 提示词)"]
+    subgraph M4["M4 (P1 · 插件化VLM体检 + 动画两阶段 + 音效插件 + 提示词)"]
         M4BE1["M4-BE-1\nplugins/visual_judge\n通用VLM看图体检"]
-        M4BE2["M4-BE-2\n动画两阶段\nplanner.py → codegen.py"]
-        M4BE3["M4-BE-3\nsfx_spotter 音效布点\n& prompts.py 回归门禁"]
+        M4BE2["M4-BE-2\nEngine two_stage 骨架\n+ animation_plan/codegen 插件"]
+        M4BE3["M4-BE-3\nplugins/sfx_spotter\n& prompts.py 回归门禁"]
         M4FE1["M4-FE-1\nVLM体检/动画双阶段\n产物溯源与降级展示"]
         M4BE1 --> M4BE2 --> M4FE1
         M4BE3 --> M4FE1
@@ -183,17 +183,19 @@ flowchart LR
     - 新增 SSE 事件 `subagent_state_change`、`scene_team_init`、`scene_status_update`、`scene_team_merge`；收口报告 `reports/agent-closeout.json` 新增 `scene_status[]`，续跑自动跳过已 `done` 幕。
 - **单测**：`tests/test_scene_subagent_parallel.py`（8 幕并发零脏写、1 次并发 `send_message ×5` 并行复活 5 幕、取消主任务 100% 级联终止所有运行/复活子协程、`capped` 续跑跳过已完成幕）。
 
-### M2-BE-3：分幕缓存渲染 & `assemble_video` 专业母带混音
+### M2-BE-3：分幕缓存渲染 & `assemble_video` 专业母带混音（Engine 骨架 + BGM 插件能力）
 - **新建 / 修改文件（后端 `Clipwright_Enigine`）**：
-  - `[新建] clipwright/services/scene_assembler.py`：
+  - `[新建 · Engine] clipwright/services/scene_assembler.py`：
     - 计算每幕 `render_hash`（本幕 clips + 素材 mtime/sha256 + `visual_direction`）；命中 `renders/scenes/<scene_id>_<hash>.mp4` 直接复用，仅重渲脏幕；
     - 调用 FFmpeg concat / 转场拼接生成总视频轨，大幅缩短多轮迭代时间。
-  - `[修改] clipwright/services/render.py` & `clipwright/agents/audio_agent.py`：
+  - `[修改 · Engine] clipwright/services/render.py` & `clipwright/agents/audio_agent.py`：
     - **修复 `_mix_audio` 两大既有缺陷**：
       1. 先将所有人声/旁白 clip 混为统一 `voice_bus`，再作为侧链触发源；
       2. 移除 `bgm_bases[:3]` 硬截断，对全部章节 BGM 轨执行侧链闪避与章节交叉淡变；
-    - **升级二遍精确 LUFS**：Pass-1 `loudnorm=print_format=json` 测量 → Pass-2 `linear=true:I={target}:LRA=11:TP=-1.5` 精确渲染，并记录实际测量响度到交付回执。
-- **单测**：`tests/test_scene_assembler_and_mix.py`（改 1 幕其余 N-1 幕缓存命中、多 clip 人声总线 + >3 段章节 BGM 全量闪避 FFmpeg 命令断言、二遍 LUFS 过滤器参数校验）。
+    - **升级二遍精确 LUFS**：Pass-1 `loudnorm=print_format=json` 测量 → Pass-2 `linear=true:I={target}:LRA=11:TP=-1.5` 精确渲染，并记录实际测量响度到交付回执；
+    - `audio_agent.py` 章节情绪选曲统一经语义能力 `call_tool("bgm_match")` 解析，不再在引擎内硬编码曲库逻辑。
+  - `[修改 · Plugin] plugins/bgm_library/`：扩展章节情绪/BPM 匹配并暴露标准 `bgm_match` 语义能力（卸载插件时 `audio_agent` 优雅跳过配乐并记降级）。
+- **单测**：`tests/test_scene_assembler_and_mix.py`（改 1 幕其余 N-1 幕缓存命中、多 clip 人声总线 + >3 段章节 BGM 全量闪避 FFmpeg 命令断言、二遍 LUFS 过滤器参数校验、无 `bgm_match` 插件时优雅降级）。
 
 ### M2-FE-1：`taskStore` rAF 子会话/幕状态索引 & 窄栏 `SceneTeamBoard` + 通用复活追问
 - **修改 / 新建文件（前端 `Clipweight_Client`）**：
@@ -222,30 +224,33 @@ flowchart LR
 
 > **M3 目标**：补齐「开局多题澄清 → 预估报价 + 视觉令牌可编辑规划书 → 长片原声精准词级对轴与原稿纠错 → 对话流多图直传 VLM 归幕重录」，同步完成 Future Plan **#10** 及 **#8/#11** 主干。
 
-### M3-BE-1：批量多题澄清、执行前报价（Quote）与 `PATCH /plan`
+### M3-BE-1：批量多题澄清、插件驱动报价框架（Quote）与 `PATCH /plan`
 - **修改 / 新建文件（后端 `Clipwright_Enigine`）**：
-  - `[修改] clipwright/services/ask_user.py` & `clipwright/api/requirements.py`：向后兼容扩展 `QuestionGroup`（1–4 题一次下发，支持 `multi_select: bool` 与批量作答 `answers: dict[str, AnswerPayload]`）。
-  - `[新建] clipwright/services/cost_estimator.py`：基于 `ProductionPlan` 幕数/镜数/时长/动效与素材缺口，结合当前 Provider 定价表输出结构化 `PlanQuote`（`estimated_duration_sec`, `estimated_cost_usd_range`, `breakdown[]`）。
-  - `[修改] clipwright/schema/requirements.py` & `clipwright/services/requirements_service.py`：
-    - `ProductionPlan` 新增 `visual_direction`（`animation_style`, `color_palette`, `typography`, `audio_direction`）与 `quote: PlanQuote | None`；
+  - `[修改 · Engine] clipwright/services/ask_user.py` & `clipwright/api/requirements.py`：向后兼容扩展 `QuestionGroup`（1–4 题一次下发，支持 `multi_select: bool` 与批量作答 `answers: dict[str, AnswerPayload]`）。
+  - `[新建 · Engine] clipwright/services/cost_estimator.py`：作为**纯聚合框架**，读取各 Provider / Tool 插件在 manifest/meta 中自声明的单价与速率元数据（**严禁在 Engine 写死任何厂商定价表**；未声明单价的插件显式标记 `unknown_cost` 区间），基于 `ProductionPlan` 幕数/镜数/时长输出结构化 `PlanQuote`（`estimated_duration_sec`, `estimated_cost_usd_range`, `unknown_cost_items[]`, `breakdown[]`）。
+  - `[修改 · Engine] clipwright/schema/requirements.py` & `clipwright/services/requirements_service.py`：
+    - `ProductionPlan` 新增中立 `visual_direction`（`animation_style`, `color_palette`, `typography`, `audio_direction`）与 `quote: PlanQuote | None`；具体风格预设由 `plugins/custom_style/`、`plugins/*_category/` 贡献；
     - 新增 `PATCH /api/requirements/{session_id}/plan`：支持字段级局部修改 `visual_direction`、BGM、单幕字幕文本与素材诉求，免整份 JSON 重写。
 - **单测**：`tests/test_plan_patch_and_quote.py`、`tests/test_ask_user_batch.py`。
 
-### M3-BE-2：修复 Whisper 词级时间戳 + 原稿差异纠错 + 声学强对轴
+### M3-BE-2：词级时间戳 + 插件化原稿纠错与声学强对轴（Engine 门禁 + `plugins/subtitle_align/`）
 - **修改 / 新建文件（后端 `Clipwright_Enigine`）**：
-  - `[修改] plugins/stt_providers/backends.py`：保留并返回 `words: list[WordTiming]`（停止丢弃 `word_timestamps=True` 产出）；
-  - `[修改] clipwright/tool/transcribe.py`：修复 `WhisperTranscribeTool.execute` 对 `STTResult` 的属性访问 bug；
-  - `[新建] clipwright/services/subtitle_alignment.py`（注册为语义能力 `subtitle_proofread` 与 `subtitle_align`，不写死后门）：
-    - 实现 ASR 文本与用户原稿的序列对齐纠错（修同音错字与专有名词，输出 `corrections[]` 清单）；
-    - 重写 `STTService.align`：优先消费词级声学时间戳（缺失时才降级为字数占比并显式写 `degradation_ledger`），加「单调递增 + 无重叠 + 幕尾误差 ≤150ms」校验门禁。
-- **单测**：`tests/test_word_forced_alignment.py`（含模拟错字纠错、15 分钟多幕拼接误差验证、无词级数据时的降级留痕）。
+  - `[修改 · Plugin] plugins/stt_providers/backends.py` & `plugins/whisper_stt/`：保留并返回 `words: list[WordTiming]`（停止丢弃 `word_timestamps=True` 产出）。
+  - `[修改 · Engine] clipwright/tool/transcribe.py`：修复 `WhisperTranscribeTool.execute` 对 `STTResult` 的属性访问 bug。
+  - `[修改 · Engine] clipwright/schema/timeline.py` & `clipwright/services/stt.py`：
+    - Engine 仅定义中立 `WordTiming` / `AlignedCaption` 数据契约、薄路由 `STTService`（经 `capabilities.resolve("subtitle_align")` / `"subtitle_proofread"` 解析，严禁把对轴算法沉进 `services/`）与跨幕时间轴硬校验门禁（单调递增 + 无重叠 + 幕尾误差 ≤150ms）；
+    - 缺 `subtitle_align` 插件时返回 `ToolStatus.NOT_FOUND` 并显式记入 `degradation_ledger`。
+  - `[新建 · Plugin] plugins/subtitle_align/`（含 `plugin.json`、`align.py`、`proofread.py`）：
+    - 提供语义能力 `subtitle_proofread`（ASR 与用户原稿序列对齐纠错，输出 `corrections[]`）与 `subtitle_align`（优先消费词级声学时间戳/强对轴后端，支持 WhisperX/CTC/MFA 热替换）。
+- **单测**：`tests/test_word_forced_alignment.py`（模拟错字纠错、15 分钟多幕拼接误差验证、卸载插件时 `NOT_FOUND` 透明降级留痕）。
 
-### M3-BE-3：多图对话直传持久化 + VLM 识图归幕路由
+### M3-BE-3：工作区多图批量落盘（Engine）+ VLM 识图归幕插件（`plugins/media_router/`）
 - **修改 / 新建文件（后端 `Clipwright_Enigine`）**：
-  - `[修改] clipwright/api/workspace.py`：新增 `POST /api/workspace/{project_id}/materials/batch`（批量流式写入 `materials/user_uploads/` 并建索引，严禁临时删除）；
-  - `[修改] clipwright/api/requirements.py`：`ChatRequest` 新增 `attached_material_paths: list[str] = Field(default_factory=list)`；
-  - `[新建] clipwright/services/media_router.py`（主 Agent 工具 `route_user_materials`）：批量调视觉模型识别 N 张图的画面主体/文字/语义，输出「图片 → `scene_id` + 替换说明」与「未采用图片 + 原因」，触发受影响幕的 `SendMessage` 增量重录，并产出结构化 `DeliverySummary`。
-- **单测**：`tests/test_multimage_scene_routing.py`。
+  - `[修改 · Engine] clipwright/api/workspace.py`：新增 `POST /api/workspace/{project_id}/materials/batch`（批量流式原子写入 `materials/user_uploads/` 并建索引，供多插件共享，严禁临时删除）。
+  - `[修改 · Engine] clipwright/api/requirements.py`：`ChatRequest` 新增 `attached_material_paths: list[str] = Field(default_factory=list)` 传参契约。
+  - `[新建 · Plugin] plugins/media_router/`（或扩展 `plugins/local_material/`，不落 `clipwright/services/`）：
+    - 声明语义能力 `media_vision_route`（`permission_tier="costly"`，遵守不变量 #19）：批量调视觉模型识别 N 张图的画面主体/文字/语义，输出「图片 → `scene_id` + 替换说明」与「未采用图片 + 原因」；主 Agent 收到建议后调用通用 `send_message` 并行复活受影响幕重录，并产出结构化 `DeliverySummary`。
+- **单测**：`tests/test_multimage_scene_routing.py`（含插件禁用时主 Agent 收到 `NOT_FOUND` 不崩溃验证）。
 
 ### M3-FE-1：解锁全屏规划书编辑、多题表单与报价/预算 UI
 - **修改 / 新建文件（前端 `Clipweight_Client`）**：
@@ -276,13 +281,16 @@ flowchart LR
   - `[修改] clipwright/agents/material_agent.py` & `quality_agent.py`：通过 `call_tool("visual_judge")` 接入体检（缺能力时优雅跳过并记日志），汇总「到位率（如 `208/212`）与降级替换表」。
 - **单测**：`tests/test_visual_judge_plugin.py`。
 
-### M4-BE-2：动画 Agent 两阶段范式（`planner.py` → `codegen.py`，落地 #12）
+### M4-BE-2：动画 Agent 两阶段范式（Engine 编排骨架 + 动画插件能力，落地 #12）
 - **新建 / 修改文件（后端 `Clipwright_Enigine`）**：
-  - `[修改] clipwright/schema/animation.py`：新增 `AnimationBlueprint`（构图分区、安全区、节拍动作表）与 `CompiledAnimationPrompt`（专属施工提示词 + 渲染器契约）。
-  - `[新建] clipwright/animation/planner.py`（Stage A）：消费旁白/节拍 + `visual_direction` + Type Bundle + 真实素材，由规划 LLM 产出 `AnimationBlueprint` 与 `CompiledAnimationPrompt`，落盘 `artifacts/animation/<clip_id>.plan.json` 与 `.prompt.md`。
-  - `[新建] clipwright/animation/codegen.py`（Stage B）：仅消费 Stage A 产物生成结构化 `mg_def` / `motion_spec` / `hyperframes` 代码；支持 Provider 角色配置为规划与代码绑定不同模型；过 `motion_spec_validator` / `mg/validator` + `visual_judge` 失败时仅回炉 Stage B 定向修补（不重跑 Stage A）。
-  - `[修改] clipwright/agents/animation_agent.py`：瘦身改为编排 Stage A → Stage B，保留旧单步路径开关便于 Golden Harness A/B 对比。
-- **单测**：`tests/test_animation_two_stage.py`（产物三件套落盘、双角色模型解耦、Stage B 局部修复不重跑 Stage A、严禁前端注入原始 HTML）。
+  - `[修改 · Engine] clipwright/schema/animation.py`：新增中立协议 `AnimationBlueprint`（构图分区、安全区、节拍动作表）与 `CompiledAnimationPrompt`（专属施工提示词 + 渲染器契约）。
+  - `[新建 · Engine] clipwright/animation/two_stage.py`（两阶段编排骨架）：
+    - Stage A 通过语义能力 `call_tool("animation_plan")` 产出 `AnimationBlueprint` + `CompiledAnimationPrompt` 并落盘 `artifacts/animation/<clip_id>.plan.json` 与 `.prompt.md`；
+    - Stage B 通过语义能力 `call_tool("animation_codegen")`（与 `animation_render`）仅消费 Stage A 产物生成结构化 `mg_def` / `motion_spec` / 受限后端代码；支持 Provider 双角色路由（`animation_planner` vs `animation_codegen`）；
+    - Engine 负责安全白名单校验（`motion_spec_validator` / `mg/validator`，守住不变量 #22 严禁向前端主文档注入原始 HTML）+ `visual_judge` 失败时仅回炉 Stage B 定向修补（不重跑 Stage A）。
+  - `[修改 · Plugin] plugins/mg_animations/` & `plugins/text_motion_llm/`（及 `plugins/pv_engine/`）：实现默认的 `animation_plan` / `animation_codegen` / `animation_render` 能力；第三方插件（如未来 Remotion/Manim 插件）只需声明更高 `capability_priority` 即可无侵入接管。
+  - `[修改 · Engine] clipwright/agents/animation_agent.py`：瘦身改为编排 `two_stage` 骨架，保留旧单步路径开关便于 Golden Harness A/B 对比。
+- **单测**：`tests/test_animation_two_stage.py`（产物三件套落盘、双角色模型解耦、Stage B 局部修复不重跑 Stage A、插件替换接管验证、严禁前端注入原始 HTML）。
 
 ### M4-BE-3：批量音效布点（`sfx_spotter`）& `prompts.py` 唯一源收口（落地 #6）
 - **新建 / 修改文件（后端 `Clipwright_Enigine`）**：

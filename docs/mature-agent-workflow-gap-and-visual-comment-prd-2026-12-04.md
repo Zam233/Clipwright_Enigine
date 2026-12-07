@@ -286,6 +286,24 @@ flowchart TD
 
 ---
 
+### 4.5 插件化架构边界：Engine（内核）vs Plugin（插件）
+
+严格遵循 ClipWright 插件化总纲（`docs/pluginization-plan-2026-09-10.md` §1.3）与 `AGENTS.md` 不变量 #11/#12/#19/#24/#26：
+> **判据**：被两个以上插件共同读写的数据契约、运行时调度、权限/安全门、持久化存储与计费底线归 **Engine**；一切可替换的领域判断、算法、外部服务、曲库/音效/风格包与特定业务入口归 **Plugin**；**禁用插件即能力消失（返回 `ToolStatus.NOT_FOUND` + 透明降级），严禁在 Engine 中留硬编码后门**。
+
+| 模块 / 能力 | 归属 | Engine 职责（内核接口 / 协议 / 骨架） | Plugin 职责（可插拔实现 / 语义能力） |
+|---|---|---|---|
+| **1. 通用 Subagent 复活与并发团队（M2）** | **Engine 为主，角色可插件化** | `subagent_id` vs `run_id` 双层契约、持久会话落盘（`messages.jsonl` / 无截断 `output_full.md`）、`send_message` / `get_subagent` / `list_subagents`、单会话互斥锁、归属与防提权校验、`agent_loop` 并发派发、级联取消、账单与 SSE 事件 | 特定领域子 Agent 角色定义、领域 Skill 与 Prompt 覆盖（经统一 Contribution 契约注册） |
+| **2. 幕归属 & 预览框选批注（M1）** | **Engine（预留 Slot）** | `Clip.scene_id` / `Timeline.scenes[]` 中立 Schema、`VisualComment` 契约、双帧原子落盘、`context_loader` 多模态注入；前端 `visualCommentStore`、`PreviewPanel` 框选层、`TimelineEngine` 幕色带/图钉、`ComposerBar` 胶囊 | 通过 `<Slot name="preview.toolbar" />` / `copilot.composer-action` 扩展自定义检视或批注快捷动作（写盘与撤销栈归宿主） |
+| **3. 分幕缓存渲染 & 母带混音（M2）** | **Engine 骨架 + Plugin 音乐/音效** | 分幕 `render_hash` 缓存与 `assemble_video` FFmpeg 拼接；底层混音原语（`voice_bus` 全量人声侧链闪避、二遍精确 `loudnorm`、轨道交叉淡变） | 章节情绪选曲与曲库：`plugins/bgm_library/`、`plugins/ai_music_gen/`（能力 `bgm_match`）；批量音效布点与音效库：`plugins/sfx_spotter/`（能力 `sfx_spotter`） |
+| **4. 澄清、规划书与执行前报价（M3）** | **Engine 协议 + Plugin 风格/定价** | `ask_user` 多题表单协议、`ProductionPlan` / `visual_direction` / `TypeBundle` 中立 Schema、`PATCH /plan` 持久化；报价聚合框架 `cost_estimator`（只做调用量 × 插件自报单价聚合，**不写死任何厂商定价**） | 各 Provider / Tool 插件自声明单价与速率元数据；具体视觉风格与视频类型集合：`plugins/custom_style/`、`plugins/*_category/` |
+| **5. 原声词级转写、原稿纠错与强对轴（M3）** | **Engine 薄门面 + Plugin 全量实现** | `WordTiming` / `CaptionClip` 中立契约、`STTService` 薄路由、跨幕时间戳单调递增/无重叠硬校验门禁与 `degradation_ledger` | 词级转写：`plugins/stt_providers/`、`plugins/whisper_stt/`（`subtitle_transcribe`）；原稿纠错与声学强对轴：`plugins/subtitle_align/`（`subtitle_proofread`、`subtitle_align`，支持 WhisperX/CTC/MFA 热替换） |
+| **6. 多图上传 + VLM 识图归幕路由（M3）** | **Engine 存盘 + Plugin 识图路由** | `POST /api/workspace/{id}/materials/batch` 持久化落盘与索引、`ChatRequest.attached_material_paths` 传参 | VLM 批量识图与幕语义归类：`plugins/media_router/`（或扩展 `plugins/local_material/`，提供 `media_vision_route` 能力，不沉入 `services/`） |
+| **7. 通用 VLM 看图体检（M4）** | **Engine 契约 + Plugin 实现** | `JudgeVerdict` 标准化回执结构、质检降级收据门禁；前端 `DeliverySummaryCard` 通用渲染 | 通用视觉体检：`plugins/visual_judge/`（能力 `visual_judge`，覆盖搜图/生图/MG/实拍帧 5 维体检，禁用即优雅跳过） |
+| **8. 动画两阶段：规划出词 → 生成代码（M4）** | **Engine 编排骨架 + Plugin 流派/引擎** | `AnimationBlueprint` / `CompiledAnimationPrompt` 协议、`artifacts/animation/` 落盘、两阶段编排与局部修复骨架、Provider 双角色路由协议、`mg_def`/`motion_spec` 前端安全白名单校验（不变量 #22） | 具体动效流派规划、代码生成与渲染后端：`plugins/mg_animations/`、`plugins/text_motion_llm/`、`plugins/kinetic_typography/`、`plugins/lottie_animations/`、`plugins/pv_engine/` 等（经 `animation_plan` / `animation_codegen` / `animation_render` 能力解析） |
+
+---
+
 ## 五、分阶段实施路线图（M1–M4）
 
 | 阶段 | 里程碑主题 | 核心交付范围（前 + 后） | 顺带完成的 Future Plan | 验收标准（Exit Criteria） |
@@ -299,7 +317,7 @@ flowchart TD
 
 ## 六、架构不变量与工程护栏（全阶段必守）
 
-1. **能力走插件、引擎不写死后门（不变量 #11/#12/#19）**：`visual_judge`、`subtitle_align`、`subtitle_proofread`、`sfx_spotter` 均作为语义能力注册，`capability_matrix.TIER_MAP` 保持为空；能力缺失返回 `ToolStatus.NOT_FOUND` 并走透明降级。
+1. **能力走插件、引擎不写死后门（不变量 #11/#12/#19）**：`visual_judge`、`subtitle_transcribe`、`subtitle_align`、`subtitle_proofread`、`media_vision_route`、`bgm_match`、`sfx_spotter`、`animation_plan`、`animation_codegen`、`animation_render` 均作为语义能力由插件注册，`capability_matrix.TIER_MAP` 保持为空；Engine 不写死厂商单价、不沉入领域判断，能力缺失返回 `ToolStatus.NOT_FOUND` 并走透明降级。
 2. **渲染边界与预览安全（不变量 #13/#22）**：前端所有模型/批注回执文本统一过 `asText()`；预览区批注截帧复用绝对时钟合成画布（解码池 ≤2 路）；动画两阶段生成的代码仅在后端受限渲染器出帧，**严禁将任何模型生成的 HTML/JS 注入前端主文档**。
 3. **运行身份与 SSE 生命周期（不变量 #15/#16/#17/#21）**：每个幕 Subagent 的每次重录生成独立 `run_id` 与递增 `attempt`；批注触发的续跑严格继承黑板（`seed_blackboard`）且遵守 `capped` 收口与 escrow 质量预算不双计规则；单任务单共享 SSE 流，不额外建连。
 4. **提示词唯一源（不变量 #23）**：所有新增的幕 Subagent、Visual Judge、两阶段动画 Planner/Codegen 系统提示词统一收口在 `clipwright/prompts.py`，配运行时捕获快照测试。
