@@ -224,6 +224,10 @@ class Clip(BaseModel):
     # 编组（M2：同组片段一起移动/删除）
     group_id: Optional[str] = Field(default=None, max_length=64, description="编组 ID")
 
+    # 幕/场景归属（M1-BE-1：预览框选批注、单幕增量重录与场景进度矩阵的一等映射）
+    scene_id: Optional[str] = Field(default=None, max_length=64, description="所属幕/场景 ID（如 A08）")
+    shot_id: Optional[str] = Field(default=None, max_length=64, description="所属镜头 ID")
+
     # 扩展元数据
     metadata: dict[str, Any] = Field(default_factory=dict, description="扩展元数据")
 
@@ -309,6 +313,20 @@ class TimelineMarker(BaseModel):
     name: str = Field(default="", max_length=64, description="标记名称（可选）")
 
 
+class TimelineSceneSpan(BaseModel):
+    """时间轴幕/场景分区（M1-BE-1：一等幕归属与分幕渲染缓存元数据）。"""
+    scene_id: str = Field(min_length=1, max_length=64, description="幕/场景唯一 ID（如 A01）")
+    act_index: int = Field(default=0, ge=0, description="幕顺序索引（从 0 开始）")
+    title: str = Field(default="", max_length=200, description="幕标题")
+    chapter_id: str = Field(default="", max_length=64, description="所属章节 ID（用于多章节 BGM 切换）")
+    start_sec: float = Field(ge=0, description="起始时间（秒）")
+    end_sec: float = Field(ge=0, description="结束时间（秒）")
+    shot_count: int = Field(default=0, ge=0, description="镜头数")
+    status: str = Field(default="ready", max_length=32, description="幕状态 pending|running|ready|failed")
+    render_hash: str = Field(default="", max_length=128, description="分幕缓存哈希（M2 增量合片）")
+    segment_path: str = Field(default="", max_length=512, description="工作区相对路径：分幕渲染成片")
+
+
 class Timeline(BaseModel):
     """完整时间线 — Agent 输出与编辑器加载的统一格式。"""
     id: str = Field(default="", description="时间线 ID")
@@ -318,6 +336,7 @@ class Timeline(BaseModel):
     duration_sec: float = Field(default=0, ge=0, description="总时长（秒）")
     tracks: list[Track] = Field(default_factory=list)
     markers: list[TimelineMarker] = Field(default_factory=list, description="时间轴标记列表（M8）")
+    scenes: list[TimelineSceneSpan] = Field(default_factory=list, description="一等幕/场景区间列表（M1）")
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="时间线扩展元数据（如 target_loudness_lufs → 渲染响度归一目标）")

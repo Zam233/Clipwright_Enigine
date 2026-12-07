@@ -71,12 +71,24 @@ class InitRequest(BaseModel):
     extra: dict[str, Any] = {}
 
 
+from clipwright.schema.visual_comment import (
+    VisualComment,
+    VisualCommentBatchRequest,
+    VisualCommentPatchRequest,
+)
+from clipwright.services import visual_comment_service as _vc_service
+
+
 class ChatRequest(BaseModel):
     session_id: str
     message: str
     # 发起对话所在的编辑器项目（可为空）。续跑主 agent 时用它定位工作区，
     # 否则会退回用 session_id 建一个**新的**工作区，docs/ 与成片都对不上。
     project_id: str = ""
+    # M1-BE-2：预览画布框选批注列表（可选）
+    visual_comments: list[VisualComment] = Field(default_factory=list)
+    # M1/M3：随消息附带的已持久化工作区素材相对路径（可选）
+    attached_material_paths: list[str] = Field(default_factory=list)
 
 
 class EditRequest(BaseModel):
@@ -341,8 +353,14 @@ async def chat_message(req: ChatRequest, request: Request) -> dict:
         from clipwright.services.timeouts import wait_or_run
 
         result = await wait_or_run(
-            _service.chat(req.session_id, req.message, request=request,
-                        project_id=req.project_id),
+            _service.chat(
+                req.session_id,
+                req.message,
+                request=request,
+                project_id=req.project_id,
+                visual_comments=[c.model_dump(mode="json") for c in req.visual_comments],
+                attached_material_paths=list(req.attached_material_paths),
+            ),
             CHAT_HARD_TIMEOUT,
         )
         if "error" in result:
@@ -372,14 +390,49 @@ async def stop_session_task(session_id: str, request: Request) -> dict:
 
 
 @router.post("/chat/stream/{session_id}")
-async def chat_stream(session_id: str, message: str = Form(...),
-                      project_id: str = Form(""), request: Request = None):
+async def chat_stream(
+    session_id: str,
+    message: str = Form(...),
+    project_id: str = Form(""),
+    visual_comments_json: str = Form(""),
+    attached_material_paths_json: str = Form(""),
+    request: Request = None,
+):
     _require_session_owner(request, session_id)
+    parsed_comments: list[dict[str, Any]] = []
+    if visual_comments_json.strip():
+        try:
+            raw_list = json.loads(visual_comments_json)
+            if not isinstance(raw_list, list):
+                raise ValueError("visual_comments_json must be a JSON array")
+            parsed_comments = [
+                VisualComment.model_validate(item).model_dump(mode="json")
+                for item in raw_list
+            ]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"无效的 visual_comments_json: {exc}") from exc
+
+    parsed_materials: list[str] = []
+    if attached_material_paths_json.strip():
+        try:
+            raw_paths = json.loads(attached_material_paths_json)
+            if not isinstance(raw_paths, list):
+                raise ValueError("attached_material_paths_json must be a JSON array")
+            parsed_materials = [str(p).strip() for p in raw_paths if str(p or "").strip()]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"无效的 attached_material_paths_json: {exc}") from exc
+
     """SSE 流式对话 — 逐块推送状态和结果。"""
     async def event_stream():
         try:
-            async for chunk in _service.stream_chat(session_id, message, request=request,
-                                                 project_id=project_id):
+            async for chunk in _service.stream_chat(
+                session_id,
+                message,
+                request=request,
+                project_id=project_id,
+                visual_comments=parsed_comments,
+                attached_material_paths=parsed_materials,
+            ):
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
         except Exception as e:
             logger.exception("SSE stream error: %s", e)
@@ -395,6 +448,106 @@ async def chat_stream(session_id: str, message: str = Form(...),
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# ── M1-BE-2：预览画布框选批注 CRUD & 批量提交 ──────────────────────
+
+@router.get("/{session_id}/comments")
+async def list_visual_comments(
+    session_id: str,
+    project_id: str = "",
+    request: Request = None,
+) -> dict[str, Any]:
+    _require_session_owner(request, session_id)
+    items = await asyncio.to_thread(
+        _vc_service.list_comments, session_id, project_id=project_id,
+    )
+    return {
+        "session_id": session_id,
+        "project_id": project_id,
+        "count": len(items),
+        "comments": [c.model_dump(mode="json") for c in items],
+    }
+
+
+@router.post("/{session_id}/comments")
+async def submit_visual_comments(
+    session_id: str,
+    req: VisualCommentBatchRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    _require_session_owner(request, session_id)
+    try:
+        saved = await asyncio.to_thread(
+            _vc_service.upsert_batch,
+            session_id,
+            req.comments,
+            project_id=req.project_id,
+            force_status="resolving" if req.trigger_agent else "submitted",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    saved_dicts = [c.model_dump(mode="json") for c in saved]
+    chat_result: dict[str, Any] | None = None
+    if req.trigger_agent:
+        summary_msg = (req.message or "").strip() or (
+            f"请根据以下 {len(saved)} 条预览画布框选批注定向修改对应场景与素材。"
+        )
+        chat_result = await _service.chat(
+            session_id,
+            summary_msg,
+            request=request,
+            project_id=req.project_id,
+            visual_comments=saved_dicts,
+        )
+    return {
+        "session_id": session_id,
+        "project_id": req.project_id,
+        "count": len(saved_dicts),
+        "comments": saved_dicts,
+        **({"chat_result": chat_result} if chat_result is not None else {}),
+    }
+
+
+@router.patch("/{session_id}/comments/{comment_id}")
+async def patch_visual_comment(
+    session_id: str,
+    comment_id: str,
+    req: VisualCommentPatchRequest,
+    project_id: str = "",
+    request: Request = None,
+) -> dict[str, Any]:
+    _require_session_owner(request, session_id)
+    updated = await asyncio.to_thread(
+        _vc_service.update_comment,
+        session_id,
+        comment_id,
+        req,
+        project_id=project_id or req.project_id,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"批注不存在: {comment_id}")
+    return {"session_id": session_id, "comment": updated.model_dump(mode="json")}
+
+
+@router.delete("/{session_id}/comments/{comment_id}")
+async def delete_visual_comment(
+    session_id: str,
+    comment_id: str,
+    project_id: str = "",
+    request: Request = None,
+) -> dict[str, Any]:
+    _require_session_owner(request, session_id)
+    deleted = await asyncio.to_thread(
+        _vc_service.delete_comment,
+        session_id,
+        comment_id,
+        project_id=project_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"批注不存在: {comment_id}")
+    return {"session_id": session_id, "comment_id": comment_id, "deleted": True}
 
 
 @router.post("/upload/{session_id}")
