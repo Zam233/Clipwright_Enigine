@@ -3734,20 +3734,27 @@ class RenderService:
                     parts.append(f"volume={v['volume']}")
                     chains.append(f"[{i}:a]{','.join(parts)}[a{i}]")
 
-                # 阶段 2：按角色路由（顺序无关）。D3 ducking：首个配音 asplit 出
-                # N 份侧链（每路 BGM 独占一份，asplit 输出必须全部被消费，否则
-                # ffmpeg 报 unconnected output —— 旧实现要求 BGM 排在人声之后，
-                # 常见顺序下 C11 必败静默回退单音源）。
-                voice_base = next((f"a{i}" for i, v in enumerate(voices, start=1)
-                                   if v.get("is_voice")), "")
+                # 阶段 2：按角色路由（顺序无关）。M2-BE-3 升级：
+                # 1) 所有人声/旁白 clip 先合入统一 `[voice_bus]`（修复多片段逐句配音只有第一句触发闪避）；
+                # 2) 移除原 `bgm_bases[:3]` 硬截断，对全部章节 BGM 轨执行侧链闪避。
+                voice_bases = [f"a{i}" for i, v in enumerate(voices, start=1) if v.get("is_voice")]
                 bgm_bases = [f"a{i}" for i, v in enumerate(voices, start=1) if v.get("is_bgm")]
                 ducked_bgms: set[str] = set()
-                if voice_base and bgm_bases:
-                    taps = bgm_bases[:3]  # 侧链上限 3（正常场景 1 配音 + 1 BGM）
-                    split_out = "".join(f"[sc{k}]" for k in range(1, len(taps) + 1))
-                    chains.append(f"[{voice_base}]asplit={len(taps) + 1}[mixv]{split_out}")
+                consumed_voices: set[str] = set()
+                if voice_bases and bgm_bases:
+                    if len(voice_bases) == 1:
+                        voice_bus = voice_bases[0]
+                    else:
+                        v_in = "".join(f"[{vb}]" for vb in voice_bases)
+                        chains.append(
+                            f"{v_in}amix=inputs={len(voice_bases)}:duration=longest:normalize=0[voice_bus]"
+                        )
+                        voice_bus = "voice_bus"
+                    consumed_voices.update(voice_bases)
+                    split_out = "".join(f"[sc{k}]" for k in range(1, len(bgm_bases) + 1))
+                    chains.append(f"[{voice_bus}]asplit={len(bgm_bases) + 1}[mixv]{split_out}")
                     mix_inputs.append("mixv")
-                    for k, bb in enumerate(taps, start=1):
+                    for k, bb in enumerate(bgm_bases, start=1):
                         chains.append(
                             f"[{bb}][sc{k}]sidechaincompress="
                             f"threshold=0.03:ratio=4:attack=25:release=400[mix{bb}]"
@@ -3756,11 +3763,8 @@ class RenderService:
                         ducked_bgms.add(bb)
                 for i, v in enumerate(voices, start=1):
                     base = f"a{i}"
-                    # 修复：仅当存在 BGM（mixv 侧链已建）时跳过作为侧链源的第一路
-                    # 人声；其余人声必须直接进 amix——旧实现 continue 掉所有
-                    # is_voice，逐句配音只有第一句有声
-                    if v.get("is_voice") and voice_base == base and bgm_bases:
-                        continue  # 该路已作为 mixv 混入（ducking 侧链源）
+                    if v.get("is_voice") and base in consumed_voices:
+                        continue  # 已统一汇入 voice_bus -> mixv
                     if v.get("is_bgm") and base in ducked_bgms:
                         continue  # 已走 sidechaincompress
                     mix_inputs.append(base)

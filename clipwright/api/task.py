@@ -805,6 +805,146 @@ async def task_run_message(task_id: str, run_id: str, body: RunMessageBody,
     return {"task_id": task_id, "run_id": run_id, "stage": stage, "pending": pending}
 
 
+class SubagentReviveBody(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    attachments: list[str] = Field(default_factory=list)
+    budget_delta: float | None = Field(default=None, ge=0.0)
+
+
+@router.get("/{task_id}/subagents")
+async def list_task_subagents(task_id: str, request: Request) -> dict:
+    """M2-BE-1：列出任务创建的全部持久 Subagent（含休眠 idle / 运行 running 状态）。"""
+    from clipwright.services import subagent_session as ss
+
+    _enforce_task_owner(request, task_id)
+    ws_root = _task_workspace_root(task_id)
+    items = ss.list_subagents(task_id, workspace_root=ws_root)
+    return {"task_id": task_id, "count": len(items), "subagents": items}
+
+
+@router.get("/{task_id}/subagents/{subagent_id}")
+async def get_task_subagent(
+    task_id: str,
+    subagent_id: str,
+    request: Request,
+    include_messages: bool = Query(default=False),
+    message_offset: int = Query(default=0, ge=0),
+    message_limit: int = Query(default=100, ge=1, le=500),
+) -> dict:
+    """M2-BE-1：获取指定 Subagent 的完整无截断输出、全部产物与分页对话历史。"""
+    from clipwright.services import subagent_session as ss
+
+    _enforce_task_owner(request, task_id)
+    ws_root = _task_workspace_root(task_id)
+    detail = ss.get_subagent_full(
+        task_id,
+        subagent_id,
+        include_messages=include_messages,
+        message_offset=message_offset,
+        message_limit=message_limit,
+        workspace_root=ws_root,
+    )
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"subagent 不存在或不属于该任务: {subagent_id}")
+    return {"task_id": task_id, **detail}
+
+
+@router.post("/{task_id}/subagents/{subagent_id}/message")
+async def message_task_subagent(
+    task_id: str,
+    subagent_id: str,
+    body: SubagentReviveBody,
+    request: Request,
+) -> dict:
+    """M2-BE-1：通用复活接口——向已结束/休眠的子 Agent 发送提示词继续执行。"""
+    from clipwright.services import subagent_session as ss
+    from clipwright.tool import surface
+
+    _enforce_task_owner(request, task_id)
+    ws_root = _task_workspace_root(task_id)
+    resolved = ss.resolve_subagent_id(task_id, subagent_id, workspace_root=ws_root)
+    if not resolved:
+        raise HTTPException(status_code=404, detail=f"subagent 不存在或不属于该任务: {subagent_id}")
+
+    task = _kernel().get(task_id)
+
+    async def _default_revive_executor(meta, history, cur_state, msg, atts):
+        if task is not None and meta.stage:
+            res = await surface.execute(
+                "delegate_agent",
+                {
+                    "stage": meta.stage,
+                    "brief": msg,
+                    "inputs": {
+                        "revive_history_count": len(history),
+                        "attachments": atts,
+                        **({"scene_id": meta.scene_id} if meta.scene_id else {}),
+                    },
+                    "refresh": True,
+                },
+                pipeline_id=task_id,
+                task=task,
+            )
+            out = res.get("output") if isinstance(res, dict) else {}
+            return {
+                "status": str(res.get("status") or "ok") if isinstance(res, dict) else "ok",
+                "output": str((out or {}).get("summary") or out or ""),
+                "details": out if isinstance(out, dict) else {},
+            }
+        # 任务已不在内存态或为只读调研员时，返回明确的可审计队列回执
+        return {
+            "status": "ok",
+            "output": f"已接收复活指令并保留上下文（{len(history)} 条历史消息）：{msg}",
+            "state_patch": {"last_instruction": msg, "last_attachments": atts},
+        }
+
+    result = await ss.revive_and_send(
+        task_id=task_id,
+        target_id=resolved,
+        message=body.message,
+        attachments=body.attachments,
+        budget_delta=body.budget_delta,
+        executor=_default_revive_executor,
+        workspace_root=ws_root,
+    )
+    return {"task_id": task_id, "subagent_id": resolved, "result": result}
+
+
+@router.get("/{task_id}/team")
+async def get_task_scene_team(task_id: str, request: Request) -> dict:
+    """M2-BE-2：返回按幕分组的 Subagent 团队状态与成本汇总。"""
+    from clipwright.services import subagent_session as ss
+
+    _enforce_task_owner(request, task_id)
+    ws_root = _task_workspace_root(task_id)
+    all_sa = ss.list_subagents(task_id, workspace_root=ws_root)
+    scenes = [s for s in all_sa if s.get("kind") == "scene" or s.get("scene_id")]
+    return {
+        "task_id": task_id,
+        "total": len(scenes),
+        "completed": sum(1 for s in scenes if s.get("state") == "idle"),
+        "running": sum(1 for s in scenes if s.get("state") == "running"),
+        "failed": sum(1 for s in scenes if s.get("state") == "failed"),
+        "total_cost_usd": round(sum(float(s.get("total_cost_usd") or 0.0) for s in scenes), 6),
+        "scenes": scenes,
+    }
+
+
+def _task_workspace_root(task_id: str) -> str:
+    try:
+        from clipwright.services.agent_kernel import _TASKS  # noqa: PLC2701
+
+        task = _TASKS.get(task_id)
+        if task is not None:
+            extra = getattr(getattr(task, "request", None), "extra", None) or {}
+            root = str(extra.get("workspace_root") or "")
+            if root:
+                return root
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 @router.post("/{task_id}/runs/{run_id}/replay")
 async def task_run_replay(task_id: str, run_id: str, request: Request) -> dict:
     """重放一个 run：用同样的阶段与 brief **真重跑**（跳过幂等回放）。"""

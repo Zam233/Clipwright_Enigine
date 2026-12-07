@@ -846,6 +846,8 @@ async def drive(
     is_cancelled: Any = None,
     emit_round: Any = None,
     clock: Any = None,
+    max_concurrency: int = 1,
+    can_parallelize: Any = None,
 ) -> LoopExit:
     """唯一行动循环；`decide(observations)` 返回带 `.calls` 与 `.text` 的决策。
 
@@ -896,6 +898,66 @@ async def drive(
                          "digest": str(getattr(verdict, "digest", "") or "")},
                 error=str(getattr(verdict, "reason", "") or "完成门未通过"),
             ))
+            continue
+
+        # M2-BE-2：当本轮存在多个并发安全调用（如只读工具、delegate_scene_batch 或发向不同
+        # subagent_id 的多路 send_message）且开启 max_concurrency > 1 时，使用 asyncio.gather 真并发。
+        def _default_parallel_ok(batch: list[Any]) -> bool:
+            if len(batch) <= 1:
+                return False
+            seen_send_targets: set[str] = set()
+            for c in batch:
+                cname = str(getattr(c, "name", "") or "")
+                if cname in ("get_agent_run", "list_agent_runs", "get_subagent", "list_subagents",
+                             "read_file", "list_dir", "grep_workspace", "glob_workspace", "research_agent"):
+                    continue
+                if cname == "send_message":
+                    cargs = getattr(c, "args", None) or {}
+                    tgt = str(cargs.get("subagent_id") or "") if isinstance(cargs, dict) else ""
+                    if not tgt or tgt in seen_send_targets:
+                        return False
+                    seen_send_targets.add(tgt)
+                    continue
+                return False
+            return True
+
+        allow_parallel = (
+            int(max_concurrency or 1) > 1
+            and len(calls) > 1
+            and (can_parallelize(calls) if callable(can_parallelize) else _default_parallel_ok(calls))
+        )
+        if allow_parallel:
+            import asyncio as _asyncio
+
+            if is_cancelled is not None and is_cancelled():
+                return LoopExit("cancelled", "user_cancelled", rounds, actions, observations)
+            remaining_calls = int(budget.actions) - actions
+            if remaining_calls <= 0:
+                return LoopExit("failed", "limit_calls", rounds, actions, observations)
+            batch_calls = calls[:remaining_calls]
+            sem = _asyncio.Semaphore(max(1, int(max_concurrency)))
+
+            async def _run_guarded(c: Any) -> Any:
+                async with sem:
+                    return await dispatch(c)
+
+            results = await _asyncio.gather(*(_run_guarded(c) for c in batch_calls))
+            actions += len(batch_calls)
+            for result in results:
+                observations.append(result)
+                if getattr(result, "kind", "") == "final_candidate" and gate is not None:
+                    verdict = gate(result)
+                    if getattr(verdict, "accepted", False):
+                        return LoopExit("ok", "completed", rounds, actions, observations, verdict)
+                    observations.append(LoopObservation(
+                        kind="gate_rejected",
+                        name=str(getattr(verdict, "code", "gate") or "gate"),
+                        ok=False,
+                        payload={"missing": list(getattr(verdict, "missing", None) or [])},
+                        error=str(getattr(verdict, "reason", "") or "完成门未通过"),
+                    ))
+            if len(batch_calls) < len(calls):
+                return LoopExit("failed", "limit_calls", rounds, actions, observations)
             continue
 
         for call in calls:
