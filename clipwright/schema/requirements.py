@@ -82,6 +82,61 @@ class CreativeBrief(BaseModel):
         return _shape_only_specs(value)
 
 
+class VisualDirection(BaseModel):
+    """规划书视觉与动效总纲（#10 / M3-BE-1：下游动画、字幕与剪辑共享的设计令牌）。"""
+
+    animation_style: str = Field(default="editorial_clean", max_length=64)
+    motion_intensity: str = Field(default="moderate", max_length=32)
+    transition_preference: str = Field(default="fade", max_length=64)
+    color_palette: dict[str, str] = Field(
+        default_factory=lambda: {
+            "primary": "#4F6BED",
+            "secondary": "#8B5CF6",
+            "accent": "#F59E0B",
+            "surface": "#0E101A",
+            "caption_text": "#FFFFFF",
+            "caption_stroke": "#111827",
+        }
+    )
+    typography: dict[str, str] = Field(
+        default_factory=lambda: {
+            "heading_font": "Noto Sans SC",
+            "body_font": "Noto Sans SC",
+            "caption_font": "Noto Sans SC",
+        }
+    )
+    audio_direction: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "target_loudness_lufs": -14.5,
+            "bgm_mood": "",
+            "eq_preset": "voice",
+        }
+    )
+
+
+class PlanQuote(BaseModel):
+    """执行前预估报价（M3-BE-1：由 Engine 聚合插件自声明单价，绝不写死厂商定价）。"""
+
+    scene_count: int = 0
+    shot_count: int = 0
+    estimated_duration_sec: float = 0.0
+    estimated_wall_sec_min: float = 0.0
+    estimated_wall_sec_max: float = 0.0
+    estimated_cost_usd_min: float = 0.0
+    estimated_cost_usd_max: float = 0.0
+    unknown_cost_items: list[str] = Field(default_factory=list)
+    breakdown: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PlanPatchRequest(BaseModel):
+    """M3-BE-1：字段级局部修订规划书，免整份 JSON 重写。"""
+
+    visual_direction: Optional[VisualDirection] = None
+    music_suggestion: Optional[str] = None
+    transition_style: Optional[str] = None
+    scene_patches: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class ProductionPlan(BaseModel):
     """成片规划书（轻量兼容视图）。
 
@@ -94,6 +149,9 @@ class ProductionPlan(BaseModel):
     scenes: list[dict[str, Any]] = Field(default_factory=list)
     music_suggestion: str = ""
     transition_style: str = ""
+    #: M3-BE-1：视觉/配色/字体/动效总纲与执行前预估报价
+    visual_direction: Optional[VisualDirection] = None
+    quote: Optional[PlanQuote] = None
     #: v1.2：结构化规划（存在时优先于 scenes 的即席结构）
     plan: Optional[dict[str, Any]] = None
     #: 展示 spec 容器（只做展示，确认与执行仍以 plan / markdown 为准）
@@ -191,9 +249,12 @@ def brief_prompt_template() -> str:
 __all__ = [
     "CreativeBrief",
     "MessageRole",
+    "PlanPatchRequest",
+    "PlanQuote",
     "ProductionPlan",
     "RequirementsMessage",
     "SessionStatus",
+    "VisualDirection",
     "brief_field_names",
     "brief_prompt_template",
 ]

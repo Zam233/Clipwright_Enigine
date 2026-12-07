@@ -2945,6 +2945,67 @@ class RequirementsService:
                 "production_plan": plan,
             })
 
+    def patch_production_plan(
+        self,
+        session_id: str,
+        patch: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """M3-BE-1：对规划书做字段级局部修订并落库，免整份重写。"""
+        session = self.get_session(session_id)
+        if not session:
+            return None
+        plan = dict(session.get("production_plan") or {})
+        if not plan:
+            return None
+
+        if patch.get("visual_direction") is not None:
+            vd = patch["visual_direction"]
+            plan["visual_direction"] = vd if isinstance(vd, dict) else {}
+        if patch.get("music_suggestion") is not None:
+            plan["music_suggestion"] = str(patch["music_suggestion"])
+        if patch.get("transition_style") is not None:
+            plan["transition_style"] = str(patch["transition_style"])
+
+        scene_patches = patch.get("scene_patches") or []
+        if scene_patches and isinstance(plan.get("scenes"), list):
+            scenes = [dict(s) if isinstance(s, dict) else s for s in plan["scenes"]]
+            by_id: dict[str, int] = {}
+            for idx, sc in enumerate(scenes):
+                if isinstance(sc, dict):
+                    sid = str(sc.get("scene_id") or sc.get("id") or idx)
+                    by_id[sid] = idx
+            for sp in scene_patches:
+                if not isinstance(sp, dict):
+                    continue
+                target_id = str(sp.get("scene_id") or sp.get("id") or "")
+                idx = by_id.get(target_id)
+                if idx is None and isinstance(sp.get("index"), int):
+                    cand = int(sp["index"])
+                    if 0 <= cand < len(scenes):
+                        idx = cand
+                if idx is not None and isinstance(scenes[idx], dict):
+                    for k, v in sp.items():
+                        if k in ("index",):
+                            continue
+                        scenes[idx][k] = v
+            plan["scenes"] = scenes
+            plan["scene_count"] = len(scenes)
+
+        from clipwright.services.cost_estimator import collect_plugin_unit_prices, estimate_plan_quote
+
+        quote = estimate_plan_quote(plan, plugin_unit_prices=collect_plugin_unit_prices())
+        plan["quote"] = quote.model_dump(mode="json")
+
+        self._persist(
+            session_id=session_id,
+            status=str(session.get("status") or "plan_ready"),
+            messages=list(session.get("messages") or []),
+            brief=session.get("creative_brief"),
+            plan=plan,
+            user_inputs=dict(session.get("user_inputs") or {}),
+        )
+        return plan
+
     # ── 文件处理 ──────────────────────────────
 
     async def process_upload(

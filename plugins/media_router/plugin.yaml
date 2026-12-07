@@ -1,0 +1,11 @@
+id: "media_router"
+name: "多图识图归幕路由"
+version: "1.0.0"
+kind: "capability"
+description: "识别用户批量上传的本地素材并路由至对应幕，输出变更归属与未采用说明（media_vision_route）"
+author: "Clipwright Team"
+entry_point: "media_router.main"
+
+api_version: "2"
+contributions:
+  - { kind: tool, id: media_vision_route }

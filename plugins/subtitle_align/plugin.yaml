@@ -1,0 +1,12 @@
+id: "subtitle_align"
+name: "字幕原稿纠错与声学强对轴"
+version: "1.0.0"
+kind: "capability"
+description: "提供原稿差异纠错（subtitle_proofread）与词级声学强对轴（subtitle_align），支持按能力优先级热替换"
+author: "Clipwright Team"
+entry_point: "subtitle_align.main"
+
+api_version: "2"
+contributions:
+  - { kind: tool, id: subtitle_proofread }
+  - { kind: tool, id: subtitle_align }

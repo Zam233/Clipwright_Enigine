@@ -1152,6 +1152,51 @@ async def proceed_to_pipeline(req: ProceedRequest, request: Request) -> dict:
     )
 
 
+@router.get("/{session_id}/plan/quote")
+async def get_plan_quote(session_id: str, request: Request) -> dict[str, Any]:
+    """M3-BE-1：基于当前规划书与插件自声明单价表产出执行前预估报价。"""
+    _require_session_owner(request, session_id)
+    session = await asyncio.to_thread(_service.get_session, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    plan_data = session.get("production_plan")
+    if not isinstance(plan_data, dict):
+        raise HTTPException(status_code=400, detail="Plan not ready")
+    from clipwright.services.cost_estimator import collect_plugin_unit_prices, estimate_plan_quote
+
+    quote = estimate_plan_quote(plan_data, plugin_unit_prices=collect_plugin_unit_prices())
+    return {"session_id": session_id, "quote": quote.model_dump(mode="json")}
+
+
+@router.patch("/{session_id}/plan")
+async def patch_plan(
+    session_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    """M3-BE-1：对规划书做字段级局部修订（视觉总纲/转场/配乐/分幕补丁），免整份重写。"""
+    _require_session_owner(request, session_id)
+    from clipwright.schema.requirements import PlanPatchRequest
+
+    try:
+        validated = PlanPatchRequest.model_validate(body)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"无效的规划书修订请求: {exc}") from exc
+
+    updated = await asyncio.to_thread(
+        _service.patch_production_plan,
+        session_id,
+        validated.model_dump(mode="json", exclude_none=True),
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Session or production plan not found")
+    return {
+        "session_id": session_id,
+        "production_plan": updated,
+        "quote": updated.get("quote"),
+    }
+
+
 
 
 

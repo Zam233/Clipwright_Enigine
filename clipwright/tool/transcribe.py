@@ -35,8 +35,12 @@ class WhisperTranscribeTool(BaseTool):
             from clipwright.services.stt import STTService
             svc = STTService()
             result = await svc.transcribe(audio_path, language=language)
-            segments = result.get("segments", [])
-            text = result.get("text", "")
+            if isinstance(result, dict):
+                segments = result.get("segments", [])
+                text = result.get("text", "")
+            else:
+                segments = list(getattr(result, "segments", None) or [])
+                text = str(getattr(result, "text", "") or "")
 
             output = {
                 "text": text,
