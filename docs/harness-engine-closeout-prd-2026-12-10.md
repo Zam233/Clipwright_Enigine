@@ -70,11 +70,12 @@
 2. **WCAG 2.1 对比度校验纯函数（`clipwright/schema/requirements.py`）**：
    - 计算 `caption_text` 对 `surface`（以及 `primary` 对 `surface`）的相对亮度比值 `contrast_ratio`；
    - 在 `VisualDirection` 校验/返回元数据中附 `contrast_warnings: list[dict]`（普通字 < 4.5:1 或大字 < 3.0:1 时输出可读告警，**不阻断保存但显式警示**）。
-3. **单幕风格覆盖（`scene.style_override`）**：
+3. **多层视觉令牌继承链与单幕覆盖（`scene.style_override`）**：
+   - 打通统一继承解析函数 `resolve_visual_direction(category, persona, brief_prefs, plan, scene_id=None)`，优先级明确为：**内置默认 < Category 默认风格（预留 `#11` Type Bundle 接入口） < Persona 风格偏好 < 需求对话提取偏好 < 规划书 `visual_direction` < 单幕 `scene.style_override`**；
    - `ProductionPlan.scenes[]` 每项支持可选 `style_override: dict[str, Any]`（字段为 `VisualDirection` 的子集，如仅覆盖 `accent` 色或 `motion_intensity`）；
-   - `PATCH /api/requirements/{session_id}/plan` 的 `scene_patches` 支持读写 `style_override`，并提供 `resolve_scene_visual_direction(plan, scene_id)` 工具函数（深合并全局令牌 + 单幕覆盖）。
+   - `PATCH /api/requirements/{session_id}/plan` 的 `scene_patches` 支持读写 `style_override`，下游统一通过 `resolve_visual_direction()` 取最终有效令牌。
 4. **下游全链路强制消费**：
-   - `animation_agent.py`（两阶段与单步路径）、`subtitle` 样式装配（#1）与 `render.py` 烧录/背景/标题默认参数均通过 `resolve_scene_visual_direction()` 读取配色、字体、描边与响度目标；老规划书无 `visual_direction` 时保持原默认值完全兼容。
+   - `animation_agent.py`（两阶段与单步路径）、`subtitle` 样式装配（#1）与 `render.py` 烧录/背景/标题默认参数均通过 `resolve_visual_direction()` 读取配色、字体、描边与响度目标；老规划书无 `visual_direction` 时保持原默认值完全兼容。
 
 #### 1.3 前端规格
 1. **增强 `ReviewPanel.tsx` 的视觉总纲卡片**：
@@ -246,7 +247,10 @@ M3 已完成词级时间戳与 `plugins/subtitle_align/`，但现有的 SRT/VTT/
 1. **能力驱动的字幕入口（`EditorToolbar.tsx`、`SubtitleToolsPage.tsx`、`CreatePage.tsx`）**：
    - 复用后端既有 `GET /api/plugin/capabilities`，封装轻量 hook `useSubtitleCapabilities()`（带缓存并监听插件启停失效广播）；
    - 转写（`subtitle_transcribe`）、纠错对轴（`subtitle_align`）、翻译（`subtitle_translate`）、导入导出（`subtitle_import/export`）、样式烧录（`subtitle_style`）均按能力动态呈现；能力缺失时按钮展示禁用态与「前往插件管理启用」引导，杜绝死按钮 404/500。
-2. **收口 `CreatePage` / `DubStep` 过渡期兜底块（不变量 #25）**：
+2. **字幕操作区插件插槽接入（不变量 #25）**：
+   - 在 `TextStyleSection.tsx`（复用既有 `props.section` 按 `clipKind === 'caption'` 过滤）与 `EditorToolbar.tsx`（`FileMediaMenu` 字幕分区复用 `editor.toolbar` 字幕分组）开放声明式插件动作渲染，允许第三方字幕插件挂载「一键双语翻译」「花字模板」等受控动作（宿主统一执行时间线写回与撤销栈记录）；
+   - 注：`SubtitleBatchPanel` 专属插槽随未开始的 `#8` 字幕批量工作台一并落地，不在此重复造空壳。
+3. **收口 `CreatePage` / `DubStep` 过渡期兜底块（不变量 #25）**：
    - 当 `create.dub` 槽位已有插件贡献时完全由插件承载；无插件贡献时展示清晰的「配音与字幕插件未启用 → 前往插件管理」引导卡，清理原硬编码过渡期配音表单（保留测试验证门禁）。
 
 #### 7.4 验收标准
