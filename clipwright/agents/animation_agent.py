@@ -3156,13 +3156,38 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         duration_sec: float = 3.0,
         shot_type: str = "title_reveal",
         visual_direction: dict[str, Any] | None = None,
+        plan: dict[str, Any] | None = None,
         max_stage_b_repairs: int = 2,
     ) -> dict[str, Any]:
-        """M4-BE-2：两阶段动画生成入口（经语义能力 animation_plan / animation_codegen / visual_judge 编排）。"""
+        """M4-BE-2 + R3-BE-1：两阶段动画生成入口（经语义能力 animation_plan / animation_codegen / visual_judge 编排）。
+
+        - 视觉令牌强制经 `resolve_visual_direction(plan=plan, scene_id=scene_id)` 解析（消费单幕 `style_override`）；
+        - Stage A 绑定 `animation_planner` 角色（未绑定自动回落 `main`）；
+        - Stage B 绑定 `animation_codegen` 角色（未绑定自动回落 `main`）。
+        """
         from clipwright.animation.two_stage import run_two_stage_animation
+        from clipwright.schema.requirements import resolve_visual_direction
+        from clipwright.services import provider_sources as _ps
+
+        effective_vd = visual_direction
+        if plan is not None or not effective_vd:
+            resolved = resolve_visual_direction(
+                brief_prefs=visual_direction if isinstance(visual_direction, dict) else None,
+                plan=plan,
+                scene_id=scene_id or None,
+            )
+            effective_vd = resolved["visual_direction"]
+
+        planner_role = _ps.resolve("animation_planner") or {}
+        codegen_role = _ps.resolve("animation_codegen") or {}
 
         async def _plan_cap(**kw: Any) -> dict[str, Any]:
-            r = await self.call_tool("animation_plan", **kw)
+            r = await self.call_tool(
+                "animation_plan",
+                model_role="animation_planner",
+                model_hint=str(planner_role.get("model") or ""),
+                **kw,
+            )
             if str(getattr(r, "status", "")).lower().endswith("success") and isinstance(r.output, dict):
                 return r.output
             from clipwright.animation.two_stage import _default_stage_a_plan
@@ -3172,6 +3197,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         async def _codegen_cap(*, compiled: Any, repair_feedback: list[str]) -> dict[str, Any]:
             r = await self.call_tool(
                 "animation_codegen",
+                model_role="animation_codegen",
+                model_hint=str(codegen_role.get("model") or ""),
                 blueprint=compiled.blueprint.model_dump(mode="json"),
                 prompt_markdown=compiled.prompt_markdown,
                 repair_feedback=repair_feedback,
@@ -3195,11 +3222,92 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             text_segments=text_segments,
             duration_sec=duration_sec,
             shot_type=shot_type,
-            visual_direction=visual_direction,
+            visual_direction=effective_vd,
             stage_a_planner=_plan_cap,
             stage_b_generator=_codegen_cap,
             judge_callable=_judge_cap,
             max_stage_b_repairs=max_stage_b_repairs,
         )
-        return result.model_dump(mode="json")
+        out = result.model_dump(mode="json")
+        out["mode"] = "two_stage"
+        out["roles_used"] = {
+            "planner": planner_role.get("resolved_role") or "main",
+            "planner_model": planner_role.get("model") or "",
+            "codegen": codegen_role.get("resolved_role") or "main",
+            "codegen_model": codegen_role.get("model") or "",
+        }
+        return out
+
+    async def generate_animation_clip(
+        self,
+        *,
+        workspace_root: Path,
+        clip_id: str,
+        scene_id: str = "",
+        text_segments: list[str] | None = None,
+        duration_sec: float = 3.0,
+        shot_type: str = "title_reveal",
+        visual_direction: dict[str, Any] | None = None,
+        plan: dict[str, Any] | None = None,
+        two_stage: bool | None = None,
+    ) -> dict[str, Any]:
+        """R3-BE-1（#12）：统一动画生成主路由。
+
+        默认按 `settings.animation_two_stage_enabled`（默认 `True`）走两阶段主路径；
+        传 `two_stage=False` 或关闭开关时回落单步路径供 Golden Harness A/B 对比。
+        """
+        from clipwright.config import settings as _settings
+
+        use_two_stage = (
+            bool(two_stage)
+            if two_stage is not None
+            else bool(getattr(_settings, "animation_two_stage_enabled", True))
+        )
+        if use_two_stage:
+            return await self.generate_two_stage_clip(
+                workspace_root=workspace_root,
+                clip_id=clip_id,
+                scene_id=scene_id,
+                text_segments=text_segments,
+                duration_sec=duration_sec,
+                shot_type=shot_type,
+                visual_direction=visual_direction,
+                plan=plan,
+            )
+
+        # 单步回退路径（A/B 对比保留，仍强制消费 resolve_visual_direction 与安全校验）
+        from clipwright.animation.two_stage import (
+            _default_stage_a_plan,
+            _default_stage_b_codegen,
+            validate_mg_def_safety,
+        )
+        from clipwright.schema.animation import CompiledAnimationPrompt
+        from clipwright.schema.requirements import resolve_visual_direction
+
+        resolved = resolve_visual_direction(
+            brief_prefs=visual_direction if isinstance(visual_direction, dict) else None,
+            plan=plan,
+            scene_id=scene_id or None,
+        )
+        bp = _default_stage_a_plan(
+            clip_id=clip_id,
+            scene_id=scene_id,
+            text_segments=list(text_segments or ["标题"]),
+            duration_sec=duration_sec,
+            shot_type=shot_type,
+            visual_direction=resolved["visual_direction"],
+        )
+        compiled = CompiledAnimationPrompt(clip_id=clip_id, blueprint=bp, prompt_markdown="")
+        mg_def = _default_stage_b_codegen(compiled)
+        safety_errors = validate_mg_def_safety(mg_def)
+        return {
+            "mode": "single_step",
+            "clip_id": clip_id,
+            "scene_id": scene_id,
+            "mg_def": mg_def,
+            "safety_errors": safety_errors,
+            "passed": len(safety_errors) == 0,
+            "plan_artifact_path": "",
+            "prompt_artifact_path": "",
+        }
 

@@ -14,12 +14,168 @@ Plan 只作为**初始假设**（`initial_hypothesis`）放进提示词，不做
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import random
+import re
 import time
-from typing import Any
+from typing import Any, Literal, Optional
 
 from clipwright.config import logger, settings
 from clipwright.services.task_events import emit
+
+ErrorTrack = Literal["transient", "schema", "hard_blocker"]
+
+_TRANSIENT_PATTERNS = re.compile(
+    r"\b(429|502|503|504|rate[\s_-]?limit|too many requests|timed?\s*out|connection\s*(reset|refused|aborted|error)|temporarily unavailable|bad gateway|service unavailable)\b",
+    re.IGNORECASE,
+)
+_SCHEMA_PATTERNS = re.compile(
+    r"(jsondecodeerror|unterminated string|expecting value|validation\s*error|validationerror|schema|invalid\s+(json|arguments?|params?|parameters?)|missing\s+required\s+(field|param|argument))",
+    re.IGNORECASE,
+)
+
+
+def classify_loop_error(exc_or_err: Any) -> ErrorTrack:
+    """R1-BE-2 三轨错误分类器：
+    - `transient`: HTTP 429/502/503/504、连接/读取超时、限流 → 指数退避重试，不计入 blocker_streak；
+    - `schema`: JSON 断裂、Pydantic ValidationError、工具入参校验错 → 最多 1 次就地纠偏；
+    - `hard_blocker`: 权限拒签、缺上游必选资产、不可恢复工具故障 → 稳定指纹，连续 3 轮转 blocked。
+    """
+    if isinstance(exc_or_err, (json.JSONDecodeError,)):
+        return "schema"
+    if isinstance(exc_or_err, (TimeoutError, ConnectionError)):
+        return "transient"
+    cls_name = type(exc_or_err).__name__.lower() if not isinstance(exc_or_err, (str, dict)) else ""
+    if "validationerror" in cls_name or "jsondecode" in cls_name:
+        return "schema"
+    if "ratelimit" in cls_name or "timeout" in cls_name or "apiconnection" in cls_name:
+        return "transient"
+    status_code = getattr(exc_or_err, "status_code", None)
+    if status_code in (429, 502, 503, 504):
+        return "transient"
+    if isinstance(exc_or_err, dict):
+        cat = str(exc_or_err.get("category") or "").lower()
+        if cat in ("rate_limited", "transient", "timeout"):
+            return "transient"
+        if cat in ("schema_error", "validation_error", "invalid_args"):
+            return "schema"
+        text = str(exc_or_err.get("error") or exc_or_err.get("message") or "")
+    else:
+        text = str(exc_or_err or "")
+    if _TRANSIENT_PATTERNS.search(text):
+        return "transient"
+    if _SCHEMA_PATTERNS.search(text):
+        return "schema"
+    return "hard_blocker"
+
+
+def blocker_fingerprint(tool_name: str, err: Any, args: Optional[dict[str, Any]] = None) -> str:
+    """为轨道 C 硬阻断生成稳定短指纹（忽略易变时间戳/行号/内存地址）。"""
+    raw_err = str(err.get("error") if isinstance(err, dict) else err or "")
+    norm_err = re.sub(r"\b\d{4,}\b", "#", raw_err.strip().lower())[:160]
+    norm_tool = str(tool_name or "llm").strip().lower()
+    arg_keys = ",".join(sorted(str(k) for k in (args or {}).keys()))
+    digest = hashlib.sha256(f"{norm_tool}|{arg_keys}|{norm_err}".encode("utf-8")).hexdigest()[:12]
+    return f"{norm_tool}:{digest}"
+
+
+class ThreeTrackErrorRouter:
+    """R1-BE-2 三轨错误状态机（供 `run_loop` 与单测直接复用）。"""
+
+    def __init__(
+        self,
+        *,
+        max_transient_retries: int = 3,
+        base_backoff_sec: float = 0.25,
+        max_schema_self_heals: int = 1,
+        hard_blocker_threshold: int = 3,
+    ) -> None:
+        self.max_transient_retries = max(0, int(max_transient_retries))
+        self.base_backoff_sec = max(0.0, float(base_backoff_sec))
+        self.max_schema_self_heals = max(0, int(max_schema_self_heals))
+        self.hard_blocker_threshold = max(1, int(hard_blocker_threshold))
+        self.blocker_streak: dict[str, int] = {}
+        self.schema_heals_used: int = 0
+        self.transient_retries_used: int = 0
+        self.invalid_turns: int = 0
+        self.blocked: bool = False
+        self.blocked_reason: str = ""
+        self.last_blocker_fingerprint: str = ""
+
+    def record_success(self, fingerprint: str = "") -> None:
+        if fingerprint:
+            self.blocker_streak.pop(fingerprint, None)
+        else:
+            self.blocker_streak.clear()
+
+    def compute_backoff_sec(self, attempt_index: int) -> float:
+        base = self.base_backoff_sec * (2 ** max(0, int(attempt_index)))
+        jitter = random.uniform(0.0, base * 0.25) if base > 0 else 0.0
+        return round(base + jitter, 4)
+
+    def handle_error(
+        self,
+        *,
+        tool_name: str,
+        err: Any,
+        args: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """根据三轨策略决定下一步动作：`retry_transient` / `self_heal_schema` / `record_blocker` / `blocked`。"""
+        track = classify_loop_error(err)
+        if track == "transient":
+            if self.transient_retries_used < self.max_transient_retries:
+                delay = self.compute_backoff_sec(self.transient_retries_used)
+                self.transient_retries_used += 1
+                return {
+                    "track": "transient",
+                    "action": "retry_transient",
+                    "delay_sec": delay,
+                    "attempt": self.transient_retries_used,
+                    "blocker_streak": 0,
+                }
+            # 重试耗尽才落入硬阻断统计
+            track = "hard_blocker"
+
+        if track == "schema":
+            self.invalid_turns += 1
+            if self.schema_heals_used < self.max_schema_self_heals:
+                self.schema_heals_used += 1
+                hint = (
+                    f"参数/JSON 校验失败（{str(err)[:180]}）。"
+                    "请修正字段类型或改用 artifact/input_refs 引用后重试一次。"
+                )
+                return {
+                    "track": "schema",
+                    "action": "self_heal_schema",
+                    "hint": hint,
+                    "attempt": self.schema_heals_used,
+                }
+            track = "hard_blocker"
+
+        fp = blocker_fingerprint(tool_name, err, args)
+        self.last_blocker_fingerprint = fp
+        streak = self.blocker_streak.get(fp, 0) + 1
+        self.blocker_streak[fp] = streak
+        if streak >= self.hard_blocker_threshold:
+            self.blocked = True
+            self.blocked_reason = (
+                f"同一硬阻断连续 {streak} 轮未解决 [{fp}]：{str(err)[:180]}"
+            )
+            return {
+                "track": "hard_blocker",
+                "action": "blocked",
+                "fingerprint": fp,
+                "streak": streak,
+                "blocked_reason": self.blocked_reason,
+            }
+        return {
+            "track": "hard_blocker",
+            "action": "record_blocker",
+            "fingerprint": fp,
+            "streak": streak,
+        }
 
 #: 派发类工具名（唯一定义在工具面，这里只是可读别名，避免两处 schema 漂移）
 DELEGATE_TOOL = "delegate_agent"
@@ -653,62 +809,97 @@ async def run_loop(task: Any, *, context_text: str = "",
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
     except Exception as exc:  # noqa: BLE001 — provider 不支持工具/网络问题
-        # 工具参数 JSON 断裂（模型把大对象内联进 delegate_agent 时最常发生）不该
-        # 直接判任务死刑：给模型**一次**纠错机会，明确要求改用 artifact/input_refs。
-        # 现代 harness（Claude Code / opencode）都是"回报格式错误让模型重试"，
-        # 而不是把一次格式失误升级成整任务失败（E2E 2026-10-29 真实事故）。
-        import json as _json
-
-        recoverable = isinstance(exc, _json.JSONDecodeError)
-        if recoverable and not locals().get("_json_retry_used"):
-            emit(task_id, "narration",
-                 "工具调用参数不是合法 JSON（多为大对象内联被截断），已要求主 agent 重发",
-                 {"kind": "tool_args_json_retry", "error": str(exc)[:200]}, span="kernel")
-            logger.warning("tool-use loop 参数 JSON 断裂，带纠错提示重试一次: %s", exc)
-            _json_retry_used = True
-            retry_hint = (
-                "\n\n## 上一轮失败（必须修正）\n"
-                f"你上一次工具调用的参数不是合法 JSON：`{str(exc)[:160]}`。\n"
-                "原因几乎总是**把大对象内联进了 `inputs`**（报告全文/场景数组/候选片段）。\n"
-                "请重新发起同一次调用，并且：\n"
-                "1. `inputs` 只放小值或 `{\"artifact\": \"art_xxx\", \"path\": \"...\"}` 引用；\n"
-                "2. 报告/数组/长文案一律用 `input_refs`（工作区相对路径）传，不要复制正文；\n"
-                "3. 参数必须是单个合法 JSON 对象，不要省略引号或括号。"
-            )
-            try:
-                resp = await LLMService().with_tools(
-                    system_prompt=_system_prompt(task),
-                    user_prompt=_user_prompt(task, context_text + retry_hint),
-                    tool_executor=_executor,
-                    tools=tools,
-                    max_tool_rounds=max(1, min(_rounds_cap, STRUCTURAL_TOOL_ROUNDS)),
-                    on_preamble=_on_preamble,
-                    on_reasoning=_reasoning_cb,
-                    pipeline_id=task_id,
-                    max_tokens=MAX_OUTPUT_TOKENS,
-                    **reasoning_kwargs,
+        # R1-BE-2 三轨错误分流：
+        # Track A (transient): 429/502/503/timeout 指数退避重试（不计入 blocker_streak）；
+        # Track B (schema): JSON/ValidationError 最多 1 次就地纠偏；
+        # Track C (hard_blocker): 不可恢复错误按指纹记录并返回结构化 failure。
+        router = ThreeTrackErrorRouter(max_transient_retries=3, base_backoff_sec=0.2, max_schema_self_heals=1)
+        last_exc: Exception = exc
+        resp = None
+        while True:
+            decision = router.handle_error(tool_name="llm_with_tools", err=last_exc)
+            action = decision["action"]
+            if action == "retry_transient":
+                delay = float(decision.get("delay_sec") or 0.0)
+                emit(
+                    task_id,
+                    "narration",
+                    f"上游瞬态故障（{type(last_exc).__name__}），{delay:.2f}s 后执行第 {decision['attempt']} 次退避重试",
+                    {"kind": "transient_backoff_retry", "attempt": decision["attempt"], "delay_sec": delay},
+                    span="kernel",
                 )
-            except Exception as exc2:  # noqa: BLE001 — 重试仍失败才判失败
-                logger.warning("tool-use loop 重试后仍失败: %s", exc2)
-                return {
-                    "status": "error",
-                    "error": f"{type(exc2).__name__}: {exc2}",
-                    "tool_calls": calls,
-                    "stopped_reason": "loop_error",
-                    "duration_ms": int((time.monotonic() - started) * 1000),
-                    "failure": {"category": "external_unavailable", "retryable": "retry_same",
-                                "blocking_point": str(exc2)[:200], "evidence": []},
-                }
-        else:
-            logger.warning("tool-use loop 失败: %s", exc)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                try:
+                    resp = await LLMService().with_tools(
+                        system_prompt=_system_prompt(task),
+                        user_prompt=_user_prompt(task, context_text),
+                        tool_executor=_executor,
+                        tools=tools,
+                        max_tool_rounds=max(1, min(_rounds_cap, STRUCTURAL_TOOL_ROUNDS)),
+                        on_preamble=_on_preamble,
+                        on_reasoning=_reasoning_cb,
+                        pipeline_id=task_id,
+                        max_tokens=MAX_OUTPUT_TOKENS,
+                        **reasoning_kwargs,
+                    )
+                    break
+                except Exception as retry_exc:  # noqa: BLE001
+                    last_exc = retry_exc
+                    continue
+            if action == "self_heal_schema":
+                emit(
+                    task_id,
+                    "narration",
+                    "工具调用参数校验失败或 JSON 断裂，已附带 schema 错因就地纠偏一次",
+                    {"kind": "tool_args_json_retry", "error": str(last_exc)[:200]},
+                    span="kernel",
+                )
+                logger.warning("tool-use loop 参数 Schema/JSON 异常，就地纠偏一次: %s", last_exc)
+                retry_hint = (
+                    "\n\n## 上一轮失败（必须修正）\n"
+                    f"你上一次工具调用的参数未通过校验：`{str(last_exc)[:160]}`。\n"
+                    "原因通常是把大对象内联进了 `inputs` 或参数类型不匹配。\n"
+                    "请重新发起同一次调用，并且：\n"
+                    "1. `inputs` 只放小值或 `{\"artifact\": \"art_xxx\", \"path\": \"...\"}` 引用；\n"
+                    "2. 报告/数组/长文案一律用 `input_refs`（工作区相对路径）传，不要复制正文；\n"
+                    "3. 参数必须是单个合法 JSON 对象，字段名与类型严格匹配工具 schema。"
+                )
+                try:
+                    resp = await LLMService().with_tools(
+                        system_prompt=_system_prompt(task),
+                        user_prompt=_user_prompt(task, context_text + retry_hint),
+                        tool_executor=_executor,
+                        tools=tools,
+                        max_tool_rounds=max(1, min(_rounds_cap, STRUCTURAL_TOOL_ROUNDS)),
+                        on_preamble=_on_preamble,
+                        on_reasoning=_reasoning_cb,
+                        pipeline_id=task_id,
+                        max_tokens=MAX_OUTPUT_TOKENS,
+                        **reasoning_kwargs,
+                    )
+                    break
+                except Exception as retry_exc:  # noqa: BLE001
+                    last_exc = retry_exc
+                    continue
+            logger.warning("tool-use loop 失败 (%s): %s", decision.get("track"), last_exc)
+            failed_calls = sum(1 for c in calls if not c.get("ok"))
             return {
                 "status": "error",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": f"{type(last_exc).__name__}: {last_exc}",
                 "tool_calls": calls,
-                "stopped_reason": "loop_error",
+                "invalid_turns": router.invalid_turns,
+                "tool_failure_rate": round(failed_calls / len(calls), 4) if calls else 0.0,
+                "stopped_reason": "blocked" if router.blocked else "loop_error",
+                "blocked_reason": router.blocked_reason,
+                "blocker_fingerprint": router.last_blocker_fingerprint,
                 "duration_ms": int((time.monotonic() - started) * 1000),
-                "failure": {"category": "external_unavailable", "retryable": "retry_same",
-                            "blocking_point": str(exc)[:200], "evidence": []},
+                "failure": {
+                    "category": "external_unavailable" if decision.get("track") == "transient" else "hard_blocker",
+                    "retryable": "retry_same",
+                    "blocking_point": str(last_exc)[:200],
+                    "evidence": [],
+                },
             }
 
     text = str(getattr(resp, "content", "") or "").strip()
@@ -720,11 +911,14 @@ async def run_loop(task: Any, *, context_text: str = "",
     emit(task_id, "report", "主 agent 本轮结论",
          {"stage": "kernel", "status": "ok", "bullets": [text[:300]] if text else [],
           "tool_calls": len(calls)}, span="kernel")
+    failed_calls = sum(1 for c in calls if not c.get("ok"))
     return {
         "status": "ok",
         "finish": {"conclusion": text[:800], "completed": [], "unfinished": [],
                    "reason": "tool_loop_finished"},
         "tool_calls": calls,
+        "invalid_turns": 0,
+        "tool_failure_rate": round(failed_calls / len(calls), 4) if calls else 0.0,
         # 模型往返次数（≈ 每次工具调用前一轮 + 最后一轮）：Kernel 用它在**多轮之间**
         # 判回合闸；单轮内的闸由 tool_calls 计数负责。
         "rounds": len(calls) + 1,

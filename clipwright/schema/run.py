@@ -61,6 +61,8 @@ class RunSpec(BaseModel):
     depth: int = 1
     idem_key: str = ""
     parent_run_id: str = ""
+    team_id: str = ""
+    quota: dict[str, Any] = Field(default_factory=dict)
     trace_id: str = ""
     #: M2-BE-1：长生命周期子 Agent 会话 ID 与幕 ID（支持 send_message 复活）
     subagent_id: str = ""
@@ -79,6 +81,9 @@ class SubagentSessionMeta(BaseModel):
     role: str = ""
     stage: str = ""
     scene_id: str = ""
+    parent_run_id: str = ""
+    team_id: str = ""
+    quota: dict[str, Any] = Field(default_factory=dict)
     aliases: list[str] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=list)
     provider: str = ""
@@ -111,6 +116,9 @@ class AgentResult(BaseModel):
     attempt: int = 1
     #: M2-BE-1：通用 Subagent 持久会话身份 & 无截断输出引用
     subagent_id: str = ""
+    parent_run_id: str = ""
+    team_id: str = ""
+    quota: dict[str, Any] = Field(default_factory=dict)
     prev_run_id: str = ""
     scene_id: str = ""
     output_full_path: str = ""

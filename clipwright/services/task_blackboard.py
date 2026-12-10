@@ -219,6 +219,83 @@ def reset(task_id: str = "") -> None:
         _REV.clear()
 
 
+def claim_asset(
+    task_id: str,
+    scene_id: str,
+    asset_key: str,
+    *,
+    allow_reuse: bool = False,
+) -> tuple[bool, str]:
+    """R2-BE-2（#2）：线程/协程安全的跨幕素材去重原子认领。
+
+    - 若 `asset_key`（asset_id / sha256）尚未被认领，登记 `used_asset_pool[asset_key] = scene_id` 返回 `(True, scene_id)`；
+    - 若已被同一幕认领，幂等返回 `(True, scene_id)`；
+    - 若已被其他幕认领，默认返回 `(False, existing_scene_id)`；仅当 `allow_reuse=True` 时放行并记告警日志。
+    """
+    tid = str(task_id or "").strip()
+    sid = str(scene_id or "").strip()
+    key = str(asset_key or "").strip()
+    if not tid or not sid or not key:
+        return False, ""
+    with _LOCK:
+        board = _BOARDS.setdefault(tid, {})
+        pool = board.get("used_asset_pool")
+        if not isinstance(pool, dict):
+            pool = {}
+            board["used_asset_pool"] = pool
+        existing = str(pool.get(key) or "")
+        if not existing:
+            pool[key] = sid
+            _OWNERS.setdefault(tid, {})["used_asset_pool"] = {
+                "by": "scene_team",
+                "ts": time.time(),
+                "bytes": _size_of(pool),
+            }
+            _bump(tid)
+            return True, sid
+        if existing == sid:
+            return True, sid
+        if allow_reuse:
+            logger.warning(
+                "跨幕素材复用告警：task=%s scene=%s 复用已被 %s 认领的素材 %s",
+                tid, sid, existing, key,
+            )
+            return True, existing
+        return False, existing
+
+
+def list_claimed_assets(task_id: str) -> dict[str, str]:
+    """返回某任务当前跨幕已认领素材池的只读副本。"""
+    with _LOCK:
+        pool = _BOARDS.get(str(task_id), {}).get("used_asset_pool")
+        return dict(pool) if isinstance(pool, dict) else {}
+
+
+def select_deduped_asset(
+    task_id: str,
+    scene_id: str,
+    candidates: list[dict[str, Any]],
+    *,
+    key_field: str = "sha256",
+    fallback_key_field: str = "asset_id",
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """按候选优先级原子认领首个未被其他幕占用的素材；全被占用时降级复用首项并带 warning。"""
+    if not candidates:
+        return None, None
+    for cand in candidates:
+        akey = str(cand.get(key_field) or cand.get(fallback_key_field) or cand.get("id") or "").strip()
+        if not akey:
+            continue
+        ok, _owner = claim_asset(task_id, scene_id, akey, allow_reuse=False)
+        if ok:
+            return cand, None
+    # 全局无替代素材，允许降级复用首项并显式返回 warning
+    first = candidates[0]
+    first_key = str(first.get(key_field) or first.get(fallback_key_field) or first.get("id") or "")
+    _, owner = claim_asset(task_id, scene_id, first_key, allow_reuse=True)
+    return first, f"素材 {first_key} 已被幕 {owner} 使用，无替代候选故降级复用"
+
+
 def stages_that_can_write(stage: str) -> tuple[str, ...]:
     return STAGE_WRITES.get(str(stage or ""), ())
 
@@ -231,13 +308,16 @@ __all__ = [
     "STAGE_WRITES",
     "TIMELINE_STAGE_ORDER",
     "BlackboardError",
+    "claim_asset",
     "describe",
     "get",
+    "list_claimed_assets",
     "merge",
     "owner_of",
     "put",
     "reset_timeline",
     "reset",
+    "select_deduped_asset",
     "snapshot",
     "stages_that_can_write",
 ]

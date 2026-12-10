@@ -122,6 +122,75 @@ class FontConfig:
         return cls.get_font_path()
 
     @classmethod
+    def resolve_with_fallback(cls, font_name: str) -> dict[str, object]:
+        """R2-BE-1（#10）：检测字体本机是否可用，缺失时明确返回回退字体与标志位。"""
+        requested = str(font_name or "").strip()
+        if not requested:
+            default_path = cls.get_default_font_path()
+            resolved_name = Path(default_path).stem if default_path else ""
+            return {
+                "requested": "",
+                "available": bool(default_path),
+                "resolved_name": resolved_name,
+                "resolved_path": default_path,
+                "fallback_used": False,
+            }
+
+        # 1. 绝对路径命中
+        if Path(requested).is_file():
+            p = str(Path(requested).resolve())
+            return {
+                "requested": requested,
+                "available": True,
+                "resolved_name": Path(p).stem,
+                "resolved_path": p,
+                "fallback_used": False,
+            }
+
+        # 2. 精确文件名命中系统字体目录
+        exact = cls._search_in_system_dirs(requested)
+        if exact:
+            return {
+                "requested": requested,
+                "available": True,
+                "resolved_name": Path(exact).stem,
+                "resolved_path": exact,
+                "fallback_used": False,
+            }
+
+        # 3. 家族名/stem 大小写不敏感匹配（如 "Noto Sans SC" / "Microsoft YaHei"）
+        req_norm = "".join(ch for ch in requested.lower() if ch.isalnum())
+        if req_norm:
+            for item in cls.list_fonts():
+                fname_norm = "".join(ch for ch in Path(item["file"]).stem.lower() if ch.isalnum())
+                dname_norm = "".join(ch for ch in item["name"].lower() if ch.isalnum())
+                if req_norm == fname_norm or req_norm == dname_norm or (len(req_norm) >= 4 and req_norm in fname_norm):
+                    return {
+                        "requested": requested,
+                        "available": True,
+                        "resolved_name": item["name"],
+                        "resolved_path": item["path"],
+                        "fallback_used": False,
+                    }
+
+        # 4. 本机未安装 → 显式回退到默认字体
+        fallback_path = cls.get_default_font_path()
+        fallback_name = Path(fallback_path).stem if fallback_path else "Sans"
+        return {
+            "requested": requested,
+            "available": False,
+            "resolved_name": fallback_name,
+            "resolved_path": fallback_path,
+            "fallback_used": True,
+        }
+
+    @classmethod
+    def check_fonts(cls, names: list[str]) -> list[dict[str, object]]:
+        """批量检测字体可用性（单次上限 20 个，防止扫描放大）。"""
+        cleaned = [str(n or "").strip() for n in (names or []) if str(n or "").strip()][:20]
+        return [cls.resolve_with_fallback(name) for name in cleaned]
+
+    @classmethod
     def clear_cache(cls) -> None:
         cls._cache.clear()
 

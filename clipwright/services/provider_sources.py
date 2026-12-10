@@ -23,8 +23,12 @@ from clipwright.config import logger
 from clipwright.paths import anchor
 from clipwright.services.webhook_crypto import decrypt_secret, encrypt_secret, has_key
 
-#: 角色名单（与前端 tabs/角色徽标一致）；`image` 为 AI 生图（image-provider-plugin PRD M2）
-ROLES: tuple[str, ...] = ("main", "flash", "vision", "embed", "rerank", "tts", "image")
+#: 角色名单（与前端 tabs/角色徽标一致）；`image` 为 AI 生图；`animation_planner`/`animation_codegen` 为两阶段动画双角色（R3-BE-1 · #12）
+ROLES: tuple[str, ...] = (
+    "main", "flash", "vision",
+    "animation_planner", "animation_codegen",
+    "embed", "rerank", "tts", "image",
+)
 
 #: 源的类型（对应前端顶部 tab）
 SOURCE_KINDS: tuple[str, ...] = ("llm", "embedding", "rerank", "tts", "image")
@@ -35,10 +39,18 @@ ROLE_EXPECTED_KINDS: dict[str, tuple[str, ...]] = {
     "main": ("llm",),
     "flash": ("llm",),
     "vision": ("llm",),
+    "animation_planner": ("llm",),
+    "animation_codegen": ("llm",),
     "embed": ("embedding",),
     "rerank": ("rerank",),
     "tts": ("tts",),
     "image": ("image",),
+}
+
+#: 未显式绑定专用角色时的回退目标（存量用户零配置无缝回落 main）
+ROLE_FALLBACKS: dict[str, str] = {
+    "animation_planner": "main",
+    "animation_codegen": "main",
 }
 
 _STORE_PATH: Optional[Path] = None
@@ -593,21 +605,30 @@ def _unbind_stale_roles(data: dict[str, Any], source_id: str) -> list[str]:
 
 # ── 运行时解析 ──────────────────────────────────────────
 
-def resolve(role: str) -> Optional[dict[str, Any]]:
+def resolve(role: str, *, allow_fallback: bool = True) -> Optional[dict[str, Any]]:
     """按角色解析运行时凭据（明文）。
 
     返回 ``{provider, api_key, base_url, model, timeout_sec, proxy, headers,
-    source_id, source_name}``；未绑定或源缺失时返回 None（调用方回退旧字段）。
+    source_id, source_name}``；未绑定或源缺失时：若该角色配置了 `ROLE_FALLBACKS`
+    且 `allow_fallback=True`，无缝回退至对应角色（如 `animation_planner` → `main`），
+    否则返回 None（调用方回退旧字段）。
     """
     if role not in ROLES:
         return None
     with _LOCK:
         data = _read()
         binding = (data.get("roles") or {}).get(role)
-        if not isinstance(binding, dict):
-            return None
-        src = next((s for s in data["sources"] if s.get("id") == binding.get("source_id")), None)
-        if src is None:
+        src = (
+            next((s for s in data["sources"] if s.get("id") == binding.get("source_id")), None)
+            if isinstance(binding, dict)
+            else None
+        )
+        if not isinstance(binding, dict) or src is None:
+            fb_role = ROLE_FALLBACKS.get(role) if allow_fallback else None
+            if fb_role and fb_role != role:
+                fb_res = resolve(fb_role, allow_fallback=False)
+                if fb_res is not None:
+                    return {**fb_res, "resolved_role": fb_role, "fallback_from": role}
             return None
         keys = [k for k in _plain_keys(src) if k]
         model = str(binding.get("model") or "")
@@ -624,6 +645,7 @@ def resolve(role: str) -> Optional[dict[str, Any]]:
         "headers": dict(src.get("headers") or {}),
         "source_id": src.get("id"),
         "source_name": src.get("name"),
+        "resolved_role": role,
     }
 
 

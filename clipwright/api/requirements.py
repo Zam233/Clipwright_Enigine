@@ -89,6 +89,8 @@ class ChatRequest(BaseModel):
     visual_comments: list[VisualComment] = Field(default_factory=list)
     # M1/M3：随消息附带的已持久化工作区素材相对路径（可选）
     attached_material_paths: list[str] = Field(default_factory=list)
+    # R4-BE-1（#5）：用户在 Copilot 输入栏通过 @幕/@片段/@轨道 显式引用的上下文实体
+    context_refs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class EditRequest(BaseModel):
@@ -360,6 +362,7 @@ async def chat_message(req: ChatRequest, request: Request) -> dict:
                 project_id=req.project_id,
                 visual_comments=[c.model_dump(mode="json") for c in req.visual_comments],
                 attached_material_paths=list(req.attached_material_paths),
+                context_refs=list(req.context_refs),
             ),
             CHAT_HARD_TIMEOUT,
         )
@@ -396,6 +399,7 @@ async def chat_stream(
     project_id: str = Form(""),
     visual_comments_json: str = Form(""),
     attached_material_paths_json: str = Form(""),
+    context_refs_json: str = Form(""),
     request: Request = None,
 ):
     _require_session_owner(request, session_id)
@@ -422,6 +426,15 @@ async def chat_stream(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"无效的 attached_material_paths_json: {exc}") from exc
 
+    parsed_context_refs: list[dict[str, Any]] = []
+    if context_refs_json.strip():
+        try:
+            raw_refs = json.loads(context_refs_json)
+            if isinstance(raw_refs, list):
+                parsed_context_refs = [dict(x) for x in raw_refs if isinstance(x, dict)]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"无效的 context_refs_json: {exc}") from exc
+
     """SSE 流式对话 — 逐块推送状态和结果。"""
     async def event_stream():
         try:
@@ -432,6 +445,7 @@ async def chat_stream(
                 project_id=project_id,
                 visual_comments=parsed_comments,
                 attached_material_paths=parsed_materials,
+                context_refs=parsed_context_refs,
             ):
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
         except Exception as e:

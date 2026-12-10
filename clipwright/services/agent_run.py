@@ -42,19 +42,29 @@ class RunRefused(Exception):
 
 
 def enforce_tool_policy(spec: RunSpec) -> list[str]:
-    """调研 worker 的工具策略：只读子集，禁止 shell/python。
+    """调研 worker 的工具策略：只读子集，禁止 shell/python 与越权工具。
 
-    阶段子 agent 用自身能力集，不走这条（它们有自己的工具白名单）。
+    同时过 `subagent_capability.assert_tool_permitted` 集中策略矩阵。
     """
-    requested = {str(t) for t in (spec.tools or ["read_file", "list_dir"])}
-    forbidden = requested & EXEC_TOOLS
-    if forbidden:
-        raise RunRefused(
-            f"子 agent 不能由 Kernel 直接授予执行权限（{sorted(forbidden)}）："
-            "带 shell/python 的子 agent 必须经 supervisor 派发，"
-            "由独立风险判定 + 人工审核把关"
-        )
-    allowed = sorted(requested & READONLY_TOOLS)
+    from clipwright.services.subagent_policy import (
+        SubagentPermissionError,
+        assert_tool_permitted,
+    )
+
+    requested = [str(t) for t in (spec.tools or ["read_file", "list_dir"])]
+    role = spec.stage or spec.role or spec.kind or "research"
+    for tname in requested:
+        if tname in EXEC_TOOLS:
+            raise RunRefused(
+                f"子 agent 不能由 Kernel 直接授予执行权限（{[tname]}）："
+                "带 shell/python 的子 agent 必须经 supervisor 派发，"
+                "由独立风险判定 + 人工审核把关"
+            )
+        try:
+            assert_tool_permitted(role, tname)
+        except SubagentPermissionError as exc:
+            raise RunRefused(str(exc), category=exc.category) from exc
+    allowed = sorted(set(requested) & READONLY_TOOLS)
     if not allowed:
         raise RunRefused("子 agent 工具集必须是非空的只读子集")
     return allowed
@@ -72,9 +82,58 @@ _MAX_IDEM = 200
 #: 不注册进去（阶段执行走 `stage_adapter.run_stage`，不经过 tracker）。用 run_id 去查那个表只会永远
 #: 返回"不可取消"——取消契约看着有、实际是空的。
 _LIVE: dict[str, dict[str, Any]] = {}
+#: R1-BE-1：统一活跃子协程注册表（覆盖 stage / scene / 复活会话全部 asyncio.Task），
+#: 确保父任务 cancel() 时 100% 级联终止并把会话状态落盘为 cancelled。
+_ACTIVE_CHILD_TASKS: dict[str, dict[int, dict[str, Any]]] = {}
 #: 别名索引：subagent_id / idem_key / stage 名 → run_id（让旧调用方也能取消）
 _ALIAS: dict[str, str] = {}
 _MAX_ALIAS = 800
+
+
+def register_child_task(
+    task_id: str,
+    handle: asyncio.Task[Any],
+    *,
+    run_id: str = "",
+    subagent_id: str = "",
+    kind: str = "stage",
+    scene_id: str = "",
+    workspace_root: str = "",
+) -> None:
+    """登记属于某父任务的活跃子协程（供父中止级联取消）。"""
+    tid = str(task_id or "").strip()
+    if not tid or handle is None:
+        return
+    bucket = _ACTIVE_CHILD_TASKS.setdefault(tid, {})
+    bucket[id(handle)] = {
+        "task": handle,
+        "run_id": str(run_id or ""),
+        "subagent_id": str(subagent_id or ""),
+        "kind": str(kind or "stage"),
+        "scene_id": str(scene_id or ""),
+        "workspace_root": str(workspace_root or ""),
+    }
+
+
+def unregister_child_task(task_id: str, handle: asyncio.Task[Any]) -> None:
+    """子协程结束（含正常/异常/取消）后移除登记。"""
+    tid = str(task_id or "").strip()
+    bucket = _ACTIVE_CHILD_TASKS.get(tid)
+    if not bucket:
+        return
+    bucket.pop(id(handle), None)
+    if not bucket:
+        _ACTIVE_CHILD_TASKS.pop(tid, None)
+
+
+def active_child_count(task_id: str) -> int:
+    """返回某父任务当前仍在运行的已登记子协程数。"""
+    tid = str(task_id or "").strip()
+    bucket = _ACTIVE_CHILD_TASKS.get(tid) or {}
+    return sum(
+        1 for entry in bucket.values()
+        if entry.get("task") is not None and not entry["task"].done()
+    )
 
 
 def _bind_alias(alias: str, run_id: str) -> None:
@@ -173,6 +232,10 @@ def list_runs(task_id: str = "") -> list[dict[str, Any]]:
                 "run_id": run_id,
                 "kind": str(live.get("kind") or "stage"),
                 "task_id": key,
+                "parent_run_id": str(live.get("parent_run_id") or ""),
+                "team_id": str(live.get("team_id") or ""),
+                "scene_id": str(live.get("scene_id") or ""),
+                "quota": dict(live.get("quota") or {}),
                 "stage": str(live.get("stage") or ""),
                 "role": str(live.get("role") or ""),
                 "status": "running",
@@ -279,15 +342,54 @@ def cancel(run_id: str, *, task_id: str = "") -> tuple[bool, dict[str, Any]]:
     return False, {"error": f"子 agent 不可取消或不存在: {key}"}
 
 
+def _mark_session_cancelled(
+    task_id: str,
+    subagent_id: str,
+    *,
+    run_id: str = "",
+    kind: str = "stage",
+    scene_id: str = "",
+    workspace_root: str = "",
+) -> None:
+    """将子会话落盘为 cancelled 并广播 subagent_state_change。"""
+    if not subagent_id:
+        return
+    try:
+        from clipwright.services import subagent_session as _ss
+
+        _ss.record_turn(
+            task_id=task_id,
+            subagent_id=subagent_id,
+            run_id=run_id or f"run_{subagent_id}_cancelled",
+            state="cancelled",
+            workspace_root=workspace_root,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("写回子会话 cancelled 状态失败 %s/%s: %s", task_id, subagent_id, exc)
+    try:
+        from clipwright.services.task_events import emit
+
+        emit(
+            task_id,
+            "subagent_state_change",
+            f"父任务中止，级联取消子 Agent {subagent_id}",
+            {
+                "subagent_id": subagent_id,
+                "run_id": run_id,
+                "state": "cancelled",
+                "kind": kind,
+                "scene_id": scene_id,
+            },
+            span="subagent",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def cancel_for_task(task_id: str) -> list[str]:
-    """KK-03（审计 PRD §5F P1）：取消某任务**所有仍在飞**的阶段子 run。
+    """KK-03 + R1-BE-1：同步取消某任务**所有仍在飞**的子协程（stage + scene + 复活会话）。
 
-    为什么必须有：`kernel.cancel()` 只取消外层 run-loop 句柄，而阶段子 agent
-    登记在 `_LIVE`（另一个 asyncio.Task）。旧实现在点「停止」后，子 agent 仍独立
-    跑完并把产物 merge 进黑板/时间线——用户以为停了，实际上还在烧钱、还在写结果。
-
-    返回被发出取消信号的 run_id 列表。已实际发生的费用仍据实记账（取消协程
-    不能撤销 provider 已开始的计费），这里只保证不再产生**新的**派发与合并。
+    返回被发出取消信号的 run_id / subagent_id 列表。
     """
     tid = str(task_id or "").strip()
     if not tid:
@@ -302,10 +404,63 @@ def cancel_for_task(task_id: str) -> list[str]:
                 handle.cancel()
             live["cancelled"] = True
             cancelled.append(run_id)
+            if live.get("subagent_id"):
+                _mark_session_cancelled(
+                    tid,
+                    str(live["subagent_id"]),
+                    run_id=run_id,
+                    kind=str(live.get("kind") or "stage"),
+                    scene_id=str(live.get("scene_id") or ""),
+                    workspace_root=str(live.get("workspace_root") or ""),
+                )
         except Exception as exc:  # noqa: BLE001 — 单个失败不影响其它子 run
             logger.warning("取消子 run 失败 %s/%s: %s", tid, run_id, exc)
+
+    for entry in list((_ACTIVE_CHILD_TASKS.get(tid) or {}).values()):
+        handle = entry.get("task")
+        label = str(entry.get("run_id") or entry.get("subagent_id") or id(handle))
+        try:
+            if handle is not None and not handle.done():
+                handle.cancel()
+            if label not in cancelled:
+                cancelled.append(label)
+            if entry.get("subagent_id"):
+                _mark_session_cancelled(
+                    tid,
+                    str(entry["subagent_id"]),
+                    run_id=str(entry.get("run_id") or ""),
+                    kind=str(entry.get("kind") or "scene"),
+                    scene_id=str(entry.get("scene_id") or ""),
+                    workspace_root=str(entry.get("workspace_root") or ""),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("级联取消子协程失败 %s/%s: %s", tid, label, exc)
+
     if cancelled:
-        logger.info("任务 %s 取消 %d 个在飞子 run: %s", tid, len(cancelled), cancelled)
+        logger.info("任务 %s 级联取消 %d 个在飞子协程: %s", tid, len(cancelled), cancelled)
+    return cancelled
+
+
+async def cancel_children(task_id: str, *, timeout_sec: float = 1.0) -> list[str]:
+    """异步等待所有已登记子协程完成收敛（R1-BE-1 级联取消强一致保证）。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return []
+    handles: list[asyncio.Task[Any]] = []
+    for live in list(_LIVE.values()):
+        if str(live.get("task_id") or "") == tid and live.get("task") is not None:
+            handles.append(live["task"])
+    for entry in list((_ACTIVE_CHILD_TASKS.get(tid) or {}).values()):
+        if entry.get("task") is not None:
+            handles.append(entry["task"])
+
+    cancelled = cancel_for_task(tid)
+    pending = [h for h in handles if not h.done()]
+    if pending:
+        done, still_pending = await asyncio.wait(pending, timeout=max(0.05, float(timeout_sec or 1.0)))
+        for h in still_pending:
+            if not h.done():
+                h.cancel()
     return cancelled
 
 
@@ -317,7 +472,16 @@ def reset() -> None:
                 task.cancel()
         except Exception:  # noqa: BLE001
             pass
+    for bucket in list(_ACTIVE_CHILD_TASKS.values()):
+        for entry in list(bucket.values()):
+            task = entry.get("task")
+            try:
+                if task is not None and not task.done():
+                    task.cancel()
+            except Exception:  # noqa: BLE001
+                pass
     _LIVE.clear()
+    _ACTIVE_CHILD_TASKS.clear()
     _ALIAS.clear()
     _RUNS.clear()
     _IDEM.clear()
@@ -427,10 +591,25 @@ async def run(spec: RunSpec, task: Any) -> AgentResult:
         # 旧实现只把 run_id 交给 supervisor tracker，而阶段 run 不在那张表里
         # ——"取消契约"于是写着有、实际永远返回不可取消。
         handle = asyncio.ensure_future(_dispatch(spec, task, run_id, trace_id))
-        _LIVE[run_id] = {"task": handle, "kind": spec.kind,
-                         "task_id": str(getattr(task, "id", "") or ""),
-                         "stage": spec.stage, "role": spec.role,
-                         "attempt": attempt}
+        _LIVE[run_id] = {
+            "task": handle, "kind": spec.kind,
+            "task_id": str(getattr(task, "id", "") or ""),
+            "parent_run_id": str(spec.parent_run_id or ""),
+            "team_id": str(spec.team_id or ""),
+            "scene_id": str(spec.scene_id or ""),
+            "subagent_id": str(spec.subagent_id or ""),
+            "quota": dict(spec.quota or {}),
+            "stage": spec.stage, "role": spec.role,
+            "attempt": attempt,
+        }
+        register_child_task(
+            str(getattr(task, "id", "") or ""),
+            handle,
+            run_id=run_id,
+            subagent_id=str(spec.subagent_id or ""),
+            kind=spec.kind,
+            scene_id=str(spec.scene_id or ""),
+        )
         _bind_alias(spec.idem_key, run_id)
         try:
             result = await handle
@@ -452,6 +631,7 @@ async def run(spec: RunSpec, task: Any) -> AgentResult:
                       run_id=run_id, span="agent", trace_id=trace_id)
         finally:
             _LIVE.pop(run_id, None)
+            unregister_child_task(str(getattr(task, "id", "") or ""), handle)
         # 上游真实 subagent_id 也登记成别名，旧的 cancel_subagent(subagent_id=…) 才能取消
         if result.outputs.get("subagent_id"):
             _bind_alias(str(result.outputs["subagent_id"]), run_id)
@@ -470,6 +650,14 @@ async def run(spec: RunSpec, task: Any) -> AgentResult:
     # 这里是真实执行的收敛点：attempt 由运行时统一编号，
     # 各 adapter 的默认值（恒为 1）不能覆盖它。
     result.attempt = int(attempt)
+    if spec.parent_run_id and not result.parent_run_id:
+        result.parent_run_id = spec.parent_run_id
+    if spec.team_id and not result.team_id:
+        result.team_id = spec.team_id
+    if spec.scene_id and not result.scene_id:
+        result.scene_id = spec.scene_id
+    if spec.quota and not result.quota:
+        result.quota = dict(spec.quota)
     # B10：落一份派发快照，显式重放按原 stage/brief/inputs/路由重跑
     try:
         result.details.setdefault("spec", spec.model_dump(mode="json"))

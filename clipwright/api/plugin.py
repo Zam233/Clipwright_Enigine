@@ -887,8 +887,17 @@ async def get_capabilities() -> dict:
     from clipwright.skill import SkillRegistry
     from clipwright.tool import ToolRegistry
 
+    from clipwright.tool import capabilities as _caps
+
+    tools_list = ToolRegistry.list()
+    sem_caps = sorted({
+        str(getattr(t, "capability", "") or "").strip()
+        for t in getattr(ToolRegistry, "_tools", {}).values()
+        if str(getattr(t, "capability", "") or "").strip() and _caps.is_usable(t)
+    })
     return {
-        "tools": ToolRegistry.list(),
+        "tools": tools_list,
+        "semantic_capabilities": sem_caps,
         "skills": SkillRegistry.list(),
         "material_sources": MaterialRegistry.list(),
         "plugins": _loader.list_loaded() if _loader else [],
