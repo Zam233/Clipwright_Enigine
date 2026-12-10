@@ -21,6 +21,7 @@ class SubtitleImportTool(BaseTool):
     capability = "subtitle_import"
     capability_priority = 10
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "edit", "audio", "scene")
 
     async def execute(self, *, content: str = "", format: str = "auto", **_kwargs: Any) -> ToolExecResult:
         segs = parse_subtitles(content, fmt=format)
@@ -33,6 +34,7 @@ class SubtitleExportTool(BaseTool):
     capability = "subtitle_export"
     capability_priority = 10
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "edit", "audio", "scene")
 
     async def execute(
         self,
@@ -52,6 +54,7 @@ class SubtitleSegmentTool(BaseTool):
     capability = "subtitle_segment"
     capability_priority = 10
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "edit", "audio", "scene")
 
     async def execute(
         self,
@@ -77,6 +80,7 @@ class SubtitleStyleTool(BaseTool):
     capability = "subtitle_style"
     capability_priority = 10
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "edit", "animation", "scene")
 
     async def execute(
         self,

@@ -317,12 +317,8 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
     agent_name = "edit_agent"
     #: 能力 → 优先实现（插件可用 capability 声明接管）
     capability_prefer: dict[str, tuple[str, ...]] = {}
-    #: 允许本 Agent 用 LLM 主动调用的工具（空=不开启工具循环）。
-    #: 每次调用实时解析：插件卸载后名字自然消失，不需要改代码。
-    tool_whitelist: tuple[str, ...] = (
-        "pv_engine_doctor", "pv_engine_timeline_to_project",
-        "pv_engine_stills", "pv_engine_audit",
-    )
+    #: 仅列引擎层内置工具；插件工具（如 pv_engine / subtitle_*）由插件侧声明 `supported_agents` 动态并入 `effective_tool_whitelist()`。
+    tool_whitelist: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         super().__init__()
@@ -1042,7 +1038,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                     system_prompt=PV_ENGINE_ORCHESTRATOR_SYSTEM,
                     user_prompt=(f"项目文件：{_pv_project}\n"
                                  "请运行审计并汇报 verdict、FAIL 规则与修复建议。"),
-                    tools=self.tool_whitelist,
+                    tools=self.effective_tool_whitelist(),
                     max_rounds=2, max_calls=4, pipeline_id=context.pipeline_id,
                 )
                 notes.append(f"PV 自检：{_loop.get('status')}"

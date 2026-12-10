@@ -71,51 +71,48 @@ class ToolFilterResult:
 
 
 ROLE_POLICIES: dict[str, RoleCapabilityPolicy] = {
+    # 注意：这里仅声明**引擎层基线**权限档位、硬禁止工具与内置基础能力；
+    # 插件工具的可用角色由插件侧 `BaseTool.supported_agents` 主动声明，
+    # 运行期经 `effective_optional_capabilities(role)` 与 `ToolRegistry.list_for_agent(role)` 动态聚合。
     "structure": RoleCapabilityPolicy(
         role="structure",
         required_capabilities=(),
-        optional_capabilities=("workspace_read", "web_search", "fact_need"),
+        optional_capabilities=("workspace_read", "web_search"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS | frozenset({"render_export", "video_render"}),
         max_permission_tier="write_local",
     ),
     "material": RoleCapabilityPolicy(
         role="material",
         required_capabilities=(),
-        optional_capabilities=(
-            "media_search", "web_images", "media_router", "media_probe", "workspace_read",
-            "image_generate", "image_generate_batch",
-        ),
+        optional_capabilities=("media_search", "media_probe", "workspace_read"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS | frozenset({"render_export"}),
         max_permission_tier="costly",
     ),
     "edit": RoleCapabilityPolicy(
         role="edit",
         required_capabilities=(),
-        optional_capabilities=("video_trim", "media_probe", "subtitle_import", "subtitle_export", "subtitle_segment"),
+        optional_capabilities=("video_trim", "media_probe"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS,
         max_permission_tier="write_local",
     ),
     "animation": RoleCapabilityPolicy(
         role="animation",
         required_capabilities=(),
-        optional_capabilities=(
-            "animation_plan", "animation_codegen", "visual_judge", "fact_need", "web_images",
-            "image_generate", "image_generate_batch",
-        ),
+        optional_capabilities=("list_animations", "describe_mg"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS,
         max_permission_tier="costly",
     ),
     "audio": RoleCapabilityPolicy(
         role="audio",
         required_capabilities=(),
-        optional_capabilities=("tts_synthesize", "bgm_search", "sfx_spotter", "subtitle_align", "audio_mix"),
+        optional_capabilities=("tts_synthesize", "bgm_search", "audio_mix"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS,
         max_permission_tier="costly",
     ),
     "quality": RoleCapabilityPolicy(
         role="quality",
         required_capabilities=(),
-        optional_capabilities=("frame_check", "visual_judge", "pv_audit", "media_probe"),
+        optional_capabilities=("frame_check", "media_probe"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS | frozenset({"write_file", "delete_file"}),
         max_permission_tier="costly",
     ),
@@ -129,12 +126,7 @@ ROLE_POLICIES: dict[str, RoleCapabilityPolicy] = {
     "scene": RoleCapabilityPolicy(
         role="scene",
         required_capabilities=(),
-        optional_capabilities=(
-            "workspace_read", "media_probe", "media_search", "media_router",
-            "video_trim", "animation_plan", "animation_codegen",
-            "image_generate", "image_generate_batch",
-            "subtitle_align", "subtitle_style", "sfx_spotter", "visual_judge",
-        ),
+        optional_capabilities=("workspace_read", "media_probe", "media_search", "video_trim"),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS | frozenset({"delegate_agent", "delegate_scene_batch"}),
         max_permission_tier="costly",
     ),
@@ -230,6 +222,74 @@ def assert_tool_permitted(
                 tool=name,
                 reason="tier_exceeded",
             )
+        declared_agents = getattr(tool_obj, "supported_agents", None) or ()
+        if declared_agents:
+            supports = getattr(tool_obj, "supports_agent", None)
+            if callable(supports):
+                ok_agent = bool(supports(norm_role))
+            else:
+                from clipwright.tool.base import normalize_agent_target
+
+                norm_declared = {normalize_agent_target(a) for a in declared_agents if str(a or "").strip()}
+                ok_agent = "*" in norm_declared or normalize_agent_target(norm_role) in norm_declared
+            if not ok_agent:
+                logger.warning(
+                    "Subagent 插件声明不匹配拦截 role=%s tool=%s supported=%s",
+                    norm_role, name, tuple(declared_agents),
+                )
+                raise SubagentPermissionError(
+                    f"工具 `{name}` 未在 `supported_agents` 中声明支持角色 `{norm_role}`",
+                    role=norm_role,
+                    tool=name,
+                    reason="unsupported_agent",
+                )
+
+
+def effective_optional_capabilities(
+    role: str,
+    tool_registry: Any = None,
+    *,
+    usable_only: bool = True,
+) -> tuple[str, ...]:
+    """合并角色的引擎基线能力 + 插件工具通过 `supported_agents` 主动声明的能力。"""
+    norm_role = normalize_role(role)
+    policy = get_policy(norm_role)
+    seen: set[str] = set()
+    caps: list[str] = []
+    for c in policy.optional_capabilities:
+        if c and c not in seen:
+            seen.add(c)
+            caps.append(c)
+
+    if tool_registry is None:
+        from clipwright.tool.registry import ToolRegistry
+
+        tools = ToolRegistry.list_for_agent(norm_role, usable_only=usable_only)
+    elif isinstance(tool_registry, dict):
+        tools = list(tool_registry.values())
+    elif hasattr(tool_registry, "list_for_agent"):
+        tools = tool_registry.list_for_agent(norm_role, usable_only=usable_only)
+    elif hasattr(tool_registry, "_tools") and isinstance(tool_registry._tools, dict):
+        tools = list(tool_registry._tools.values())
+    else:
+        tools = []
+
+    for tool in tools:
+        tname = str(getattr(tool, "name", "") or "").strip()
+        if not tname:
+            continue
+        declared = getattr(tool, "supported_agents", None) or ()
+        if not declared:
+            continue
+        try:
+            assert_tool_permitted(norm_role, tname, tool_obj=tool)
+        except SubagentPermissionError:
+            continue
+        cap = _tool_capability(tool)
+        if cap and cap not in seen:
+            seen.add(cap)
+            caps.append(cap)
+    return tuple(caps)
 
 
 def resolve_allowed_tools(
@@ -334,6 +394,7 @@ __all__ = [
     "ToolFilterResult",
     "allocate_child_quotas",
     "assert_tool_permitted",
+    "effective_optional_capabilities",
     "get_policy",
     "normalize_role",
     "resolve_allowed_tools",

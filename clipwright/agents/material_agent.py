@@ -648,13 +648,11 @@ def orientation_from_brief(
 
 
 class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
-    """素材 Agent：根据脚本骨架语义检索匹配素材，必要时通过插件语义能力调用 AI 生图。"""
+    """素材 Agent：根据脚本骨架语义检索匹配素材，插件工具由插件侧 `supported_agents` 反向声明接入。"""
 
     agent_name = "material_agent"
-    tool_whitelist: tuple[str, ...] = (
-        "image_generate",
-        "image_generate_batch",
-    )
+    #: 仅列引擎层内置工具；插件工具（如 image_generate / web_images / media_router）由插件侧声明 `supported_agents` 动态并入。
+    tool_whitelist: tuple[str, ...] = ()
 
     @staticmethod
     def _extract_persona_style(persona_config: dict) -> str:

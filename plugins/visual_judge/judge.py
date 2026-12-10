@@ -163,6 +163,7 @@ class VisualJudgeTool(BaseTool):
     capability = "visual_judge"
     permission_tier = "costly"
     dry_run_capable = True
+    supported_agents: tuple[str, ...] = ("master", "material", "animation", "quality", "scene")
     description = "对渲染帧或结构化动画执行 5 维度视觉体检并产出可执行修复定位（JudgeVerdict）"
 
     def __init__(

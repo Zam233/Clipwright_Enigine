@@ -125,6 +125,7 @@ class BgmMatchTool(BaseTool):
     capability = "bgm_match"
     permission_tier = "read"
     dry_run_capable = True
+    supported_agents: tuple[str, ...] = ("master", "audio", "scene")
     description = "根据章节标题、情绪标签与视频进度为各幕匹配最合适的 BGM 槽位与候选曲目"
 
     async def execute(

@@ -141,6 +141,7 @@ class FactNeedTool(BaseTool):
     permission_tier = "costly"       # 一次 flash 调用 → 花钱
     dry_run_capable = False
     agent_callable = True
+    supported_agents: tuple[str, ...] = ("master", "requirements", "structure", "animation", "scene")
     dependencies: list[str] = []
     description = (
         "判断一批场景里**哪些需要外部实时/事实数据**（数字、统计、年份事件、排名、金额、"

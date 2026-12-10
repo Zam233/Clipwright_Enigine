@@ -19,6 +19,7 @@ class TextMotionAnimationPlanTool(BaseTool):
     capability = "animation_plan"
     capability_priority = 5
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
 
     async def execute(
         self,
@@ -73,6 +74,7 @@ class TextMotionAnimationCodegenTool(BaseTool):
     capability = "animation_codegen"
     capability_priority = 5
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
 
     async def execute(
         self,

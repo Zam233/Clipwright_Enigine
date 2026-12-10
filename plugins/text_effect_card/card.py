@@ -45,6 +45,7 @@ class TextEffectCardTool(BaseTool):
     capability = "text_effect"
     permission_tier = "write_local"
     agent_callable = True
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
     description = (
         "生成透明文字卡 PNG，支持渐变填充、圆角/撕纸底板、描边、阴影、发光/霓虹、"
         "RGB 故障偏移。用于图片式文字效果；不负责逐字/位移动画。"

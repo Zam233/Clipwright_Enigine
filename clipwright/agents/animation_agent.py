@@ -62,13 +62,12 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
     agent_name = "animation_agent"
 
-    #: 能力 → 优先工具（插件可用 capability 声明接管；白名单随注册表实时变化）
+    #: 能力 → 优先工具（插件可用 capability 声明接管；插件工具通过 `BaseTool.supported_agents` 反向注入）
     capability_prefer: dict[str, tuple[str, ...]] = {}
+    #: 仅列引擎层内置工具；插件工具（如 image_generate / pv_engine / text_*）由插件侧声明 `supported_agents` 动态并入。
     tool_whitelist: tuple[str, ...] = (
         "list_animations", "describe_llm_mg",
-        "pv_engine_doctor", "pv_engine_stills",
         "preview_animation_clip",
-        "image_generate", "image_generate_batch",
     )
 
     def _text_anim_defs(self) -> list[Any]:

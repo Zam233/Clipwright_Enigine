@@ -1,4 +1,4 @@
-"""验证 MaterialAgent 与 AnimationAgent 可经语义能力调用 image_generate / image_generate_batch。"""
+"""验证插件工具反向声明 `supported_agents` 机制、引擎 Agent 白名单纯净性，以及 Material/Animation 的生图调用。"""
 
 from __future__ import annotations
 
@@ -9,32 +9,99 @@ from unittest.mock import AsyncMock
 import pytest
 
 from clipwright.agents.animation_agent import AnimationAgent
+from clipwright.agents.edit_agent import EditAgent
 from clipwright.agents.material_agent import MaterialAgent
+from clipwright.agents.quality_agent import QualityAgent
 from clipwright.schema.agent import AgentContext, MaterialInput
 from clipwright.schema.tool import ToolExecResult, ToolStatus
 from clipwright.services import subagent_policy
 from clipwright.services.capability_matrix import TIER_MAP
+from clipwright.tool.base import BaseTool, normalize_agent_target
+from clipwright.tool.registry import ToolRegistry
 
 
-def test_subagent_policy_grants_image_generate_to_material_animation_scene() -> None:
+def test_engine_agent_whitelists_contain_no_plugin_tools() -> None:
+    """引擎层 Agent 的静态 tool_whitelist 严禁写死任何插件工具名。"""
     assert TIER_MAP == {}
-    for role in ("material", "animation", "scene"):
-        policy = subagent_policy.get_policy(role)
-        assert "image_generate" in policy.optional_capabilities
-        assert "image_generate_batch" in policy.optional_capabilities
-        assert policy.max_permission_tier == "costly"
+    forbidden_plugin_prefixes = ("pv_engine_", "image_generate", "web_images", "visual_judge", "sfx_spotter")
+    for cls in (MaterialAgent, AnimationAgent, EditAgent, QualityAgent):
+        for name in cls.tool_whitelist:
+            assert not name.startswith(forbidden_plugin_prefixes), (
+                f"{cls.__name__}.tool_whitelist 不得硬编码插件工具 {name}"
+            )
+    assert MaterialAgent.tool_whitelist == ()
+    assert EditAgent.tool_whitelist == ()
+    assert QualityAgent.tool_whitelist == ()
+    assert set(AnimationAgent.tool_whitelist) == {"list_animations", "describe_llm_mg", "preview_animation_clip"}
 
-    # 只读调研角色不允许越权调用 costly 生图
-    research_policy = subagent_policy.get_policy("research")
-    assert "image_generate" not in research_policy.optional_capabilities
-    assert research_policy.max_permission_tier == "read"
+
+def test_plugin_tools_declare_supported_agents_and_engine_discovers_dynamically() -> None:
+    """插件端通过 BaseTool.supported_agents 主动声明支持哪些 Agent，引擎实时聚合与卸载。"""
+    assert normalize_agent_target("material_agent") == "material"
+    assert normalize_agent_target("stage:animation") == "animation"
+    assert normalize_agent_target("scene:A01") == "scene"
+    assert normalize_agent_target("main") == "master"
+
+    class _DummyPluginImageTool(BaseTool):
+        name = "_test_plugin_image_gen"
+        description = "测试插件生图工具"
+        capability = "image_generate"
+        capability_priority = 99
+        permission_tier = "costly"
+        agent_callable = True
+        supported_agents = ("master", "material", "animation", "scene")
+
+        async def execute(self, **kwargs):
+            return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output={"ok": True})
+
+    tool = _DummyPluginImageTool()
+    ToolRegistry.register(tool, plugin_id="_test_plugin_img")
+    try:
+        # 1. ToolRegistry 引擎接口按插件声明返回
+        assert "_test_plugin_image_gen" in ToolRegistry.tool_names_for_agent("material_agent")
+        assert "_test_plugin_image_gen" in ToolRegistry.tool_names_for_agent("animation_agent")
+        assert "_test_plugin_image_gen" in ToolRegistry.tool_names_for_agent("scene:A01")
+        assert "_test_plugin_image_gen" not in ToolRegistry.tool_names_for_agent("edit_agent")
+        assert "_test_plugin_image_gen" not in ToolRegistry.tool_names_for_agent("audio_agent")
+        assert "image_generate" in ToolRegistry.capabilities_for_agent("material")
+
+        # 2. BaseAgent.effective_tool_whitelist 动态合并引擎内置 + 插件反向声明
+        assert "_test_plugin_image_gen" in MaterialAgent().effective_tool_whitelist()
+        assert "_test_plugin_image_gen" in AnimationAgent().effective_tool_whitelist()
+        assert "_test_plugin_image_gen" not in EditAgent().effective_tool_whitelist()
+        assert "_test_plugin_image_gen" not in QualityAgent().effective_tool_whitelist()
+
+        # 3. subagent_policy 动态聚合可选能力，同时反向校验未声明角色
+        assert "image_generate" in subagent_policy.effective_optional_capabilities("material")
+        assert "image_generate" in subagent_policy.effective_optional_capabilities("animation")
+        assert "image_generate" not in subagent_policy.effective_optional_capabilities("research")
+
+        subagent_policy.assert_tool_permitted("material", tool.name, tool_obj=tool)
+        subagent_policy.assert_tool_permitted("animation", tool.name, tool_obj=tool)
+        with pytest.raises(subagent_policy.SubagentPermissionError) as exc:
+            subagent_policy.assert_tool_permitted("audio", tool.name, tool_obj=tool)
+        assert exc.value.reason == "unsupported_agent"
+    finally:
+        ToolRegistry.unregister_by_plugin("_test_plugin_img")
+
+    # 卸载后立即从有效白名单消失
+    assert "_test_plugin_image_gen" not in MaterialAgent().effective_tool_whitelist()
+    assert "_test_plugin_image_gen" not in AnimationAgent().effective_tool_whitelist()
 
 
-def test_agent_whitelists_include_image_generate_tools() -> None:
-    assert "image_generate" in MaterialAgent.tool_whitelist
-    assert "image_generate_batch" in MaterialAgent.tool_whitelist
-    assert "image_generate" in AnimationAgent.tool_whitelist
-    assert "image_generate_batch" in AnimationAgent.tool_whitelist
+def test_real_image_generate_plugin_declares_supported_agents() -> None:
+    """内置插件 plugins/image_generate 工具在插件端声明支持 master/material/animation/scene。"""
+    import importlib
+
+    mod = importlib.import_module("plugins.image_generate.tool")
+    for cls in (mod.ImageGenerateTool, mod.ImageGenerateBatchTool):
+        tool = cls()
+        assert tool.supports_agent("master")
+        assert tool.supports_agent("material_agent")
+        assert tool.supports_agent("animation_agent")
+        assert tool.supports_agent("scene:A01")
+        assert not tool.supports_agent("audio_agent")
+        assert not tool.supports_agent("research")
 
 
 @pytest.mark.asyncio
@@ -91,7 +158,6 @@ async def test_material_agent_fills_missing_scene_via_image_generate(tmp_path: P
     assert gen_asset["source"] == "image_generate"
     assert gen_asset["rel_path"] == "materials/image/mc_launcher.png"
     assert str(tmp_path) in gen_asset["local_path"]
-    # 已有本地素材的场景不重复生图
     assert len(candidate_clips[1]["suggested_assets"]) == 1
 
 
@@ -123,7 +189,6 @@ async def test_material_agent_respects_forbid_ai_image_and_not_found(tmp_path: P
     assert notes == []
     assert agent.call_tool.await_count == 0
 
-    # 能力缺失时 generate_image_asset 返回 None 且不抛异常
     res = await agent.generate_image_asset("测试画面", context=ctx)
     assert res is None
     assert agent.call_tool.await_count == 1
@@ -188,7 +253,6 @@ async def test_animation_agent_ingest_and_batch_image_generate(tmp_path: Path) -
     assert len(batch_entries) == 2
     assert len(agent._image_index) == 3
 
-    # 显式禁止生图时不调用
     agent.call_tool.reset_mock()
     forbid_ctx = AgentContext(
         pipeline_id="task_anim_2",

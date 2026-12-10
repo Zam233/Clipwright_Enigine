@@ -212,6 +212,78 @@ class ToolRegistry:
 
         return resolve(capability, prefer=prefer or ())
 
+    @classmethod
+    def list_for_agent(
+        cls,
+        agent_name: str,
+        *,
+        usable_only: bool = True,
+    ) -> list[BaseTool]:
+        """列出所有通过 `supported_agents` 主动声明支持 `agent_name` 的工具。
+
+        这是引擎提供给各 Agent 与策略层的统一查询接口：插件工具在插件侧声明
+        ``supported_agents = ("material", "animation", ...)``，引擎按需实时聚合，
+        插件装卸/禁用下一次调用立即生效。
+        """
+        from clipwright.tool.capabilities import is_usable
+
+        out: list[BaseTool] = []
+        for tool in cls._tools.values():
+            owner = str(getattr(tool, "_plugin_id", "") or "")
+            if owner and not _plugin_owner_alive(owner):
+                continue
+            supports = getattr(tool, "supports_agent", None)
+            if callable(supports):
+                if not supports(agent_name):
+                    continue
+            else:
+                from clipwright.tool.base import normalize_agent_target
+
+                declared = getattr(tool, "supported_agents", ()) or ()
+                target = normalize_agent_target(agent_name)
+                norm_declared = {normalize_agent_target(a) for a in declared if str(a or "").strip()}
+                if not target or ("*" not in norm_declared and target not in norm_declared):
+                    continue
+            if usable_only and not is_usable(tool):
+                continue
+            out.append(tool)
+        out.sort(key=lambda t: -int(getattr(t, "capability_priority", 0) or 0))
+        return out
+
+    @classmethod
+    def tool_names_for_agent(
+        cls,
+        agent_name: str,
+        *,
+        usable_only: bool = True,
+    ) -> list[str]:
+        """返回所有声明支持 `agent_name` 的工具名（去重保序）。"""
+        seen: set[str] = set()
+        names: list[str] = []
+        for tool in cls.list_for_agent(agent_name, usable_only=usable_only):
+            name = str(getattr(tool, "name", "") or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        return names
+
+    @classmethod
+    def capabilities_for_agent(
+        cls,
+        agent_name: str,
+        *,
+        usable_only: bool = True,
+    ) -> list[str]:
+        """返回所有声明支持 `agent_name` 的工具所承载的语义能力名（去重保序）。"""
+        seen: set[str] = set()
+        caps: list[str] = []
+        for tool in cls.list_for_agent(agent_name, usable_only=usable_only):
+            cap = str(getattr(tool, "capability", "") or "").strip()
+            if cap and cap not in seen:
+                seen.add(cap)
+                caps.append(cap)
+        return caps
+
     # 工具回退链：主工具失败时尝试的替代工具
     _FALLBACK_CHAINS: dict[str, list[str]] = {
         "video_trim": [],  # 签名不兼容 video_concat，不设 fallback

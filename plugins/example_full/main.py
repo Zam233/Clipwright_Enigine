@@ -27,6 +27,7 @@ class ExampleEchoTool(BaseTool):
     name = "example_echo"
 
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master",)
     description = "示例插件工具：回显输入文本"
     required_tools: list[str] = []
 

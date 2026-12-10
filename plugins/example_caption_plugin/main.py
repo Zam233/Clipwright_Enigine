@@ -49,8 +49,10 @@ class ExampleCaptionPlugin(CapabilityPlugin):
 class CaptionSegmentTool(BaseTool):
     """字幕片段切分工具。"""
     name = "caption_segment"
+    capability = "subtitle_segment"
     permission_tier = "read"
     agent_callable = True
+    supported_agents: tuple[str, ...] = ("master", "edit", "audio")
     description = "将文本切分为带时间戳的字幕片段"
     dependencies = []  # 纯逻辑，无外部依赖
 

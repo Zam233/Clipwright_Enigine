@@ -115,6 +115,7 @@ class SubtitleProofreadTool(BaseTool):
     name = "subtitle_proofread"
     capability = "subtitle_proofread"
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "audio", "edit", "scene")
     description = "对照用户原始文稿修正 ASR 转写错字并输出修正清单"
 
     async def execute(
@@ -135,6 +136,7 @@ class SubtitleAlignTool(BaseTool):
     name = "subtitle_align"
     capability = "subtitle_align"
     permission_tier = "read"
+    supported_agents: tuple[str, ...] = ("master", "audio", "edit", "scene")
     description = "基于词级声学时间戳执行字幕强对轴与单调无重叠硬校验"
 
     async def execute(
