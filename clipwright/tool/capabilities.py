@@ -71,6 +71,9 @@ CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
     # （于是既没有轨迹、也没有 subagent_tool 事件、未配置时还静默跳过）。
     "web_search": ("web_search",),
     "web_fetch": ("web_fetch",),
+    # AI 生图（由 image_generate 插件提供；缺插件/未配图像源时自动解析为空并降级）
+    "image_generate": ("image_generate",),
+    "image_generate_batch": ("image_generate_batch",),
 }
 
 #: 技能名本身就是稳定的（内置 4 个 + 插件技能），这里只声明"能力 → 技能名候选"。

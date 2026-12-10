@@ -62,11 +62,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
     agent_name = "animation_agent"
 
-    #: 能力 → 优先工具（插件可用 capability 声明接管；白名单随注册表实时变化）
+    #: 能力 → 优先工具（插件可用 capability 声明接管；插件工具通过 `BaseTool.supported_agents` 反向注入）
     capability_prefer: dict[str, tuple[str, ...]] = {}
+    #: 仅列引擎层内置工具；插件工具（如 image_generate / pv_engine / text_*）由插件侧声明 `supported_agents` 动态并入。
     tool_whitelist: tuple[str, ...] = (
         "list_animations", "describe_llm_mg",
-        "pv_engine_doctor", "pv_engine_stills",
         "preview_animation_clip",
     )
 
@@ -280,6 +280,229 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             logger.warning("AnimationAgent: _ingest_web_media 失败: %s", exc)
             return added
 
+    @staticmethod
+    def _ai_image_forbidden(input_data: Any, context: Any) -> bool:
+        """检查用户/简报/配置是否明确禁止 AI 生图。"""
+        extra = dict(getattr(context, "extra_params", None) or {})
+        if extra.get("allow_ai_image") is False or extra.get("forbid_ai_image") is True:
+            return True
+        brief = getattr(input_data, "creative_brief", None) or {}
+        if isinstance(brief, dict):
+            mat_req = brief.get("material_requirements") or {}
+            text_blob = " ".join(
+                str(v or "")
+                for v in (
+                    mat_req.get("preference") if isinstance(mat_req, dict) else "",
+                    mat_req.get("source") if isinstance(mat_req, dict) else "",
+                    brief.get("notes") or "",
+                    brief.get("constraints") or "",
+                )
+            ).lower()
+            for marker in ("禁止生图", "禁止ai生图", "不生图", "不用ai生图", "不做ai生图", "no ai image"):
+                if marker in text_blob:
+                    return True
+        return False
+
+    def _resolve_image_gen_kwargs(self, context: Any = None) -> dict[str, str]:
+        extra = dict(getattr(context, "extra_params", None) or {}) if context is not None else {}
+        ws_root = str(extra.get("workspace_root") or getattr(self, "_ws_root", "") or "").strip()
+        project_id = str(
+            (getattr(context, "project_id", "") if context is not None else "")
+            or extra.get("project_id")
+            or ""
+        ).strip()
+        task_id = str(
+            extra.get("task_id")
+            or (getattr(context, "pipeline_id", "") if context is not None else "")
+            or ""
+        ).strip()
+        out: dict[str, str] = {}
+        if ws_root:
+            out["workspace_root"] = ws_root
+        if project_id:
+            out["project_id"] = project_id
+        if task_id:
+            out["task_id"] = task_id
+        return out
+
+    def _record_generated_image_entry(
+        self,
+        item: dict[str, Any],
+        *,
+        prompt: str,
+        workspace_root: str = "",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        from pathlib import Path
+
+        if not isinstance(item, dict) or not item.get("ok"):
+            return None
+        rel_path = str(item.get("rel_path") or "").strip()
+        abs_path = str(item.get("abs_path") or "").strip()
+        ws = str(item.get("workspace") or workspace_root or "").strip()
+        if not abs_path and rel_path and ws:
+            abs_path = str((Path(ws) / rel_path).resolve())
+        local_path = abs_path or rel_path
+        if not local_path:
+            return None
+
+        entry = {
+            "path": local_path,
+            "rel_path": rel_path,
+            "tags": list(tags or [prompt[:60], "ai_generated"]),
+            "description": (prompt or "AI 生成配图")[:120],
+            "source": "image_generate",
+            "provider": str(item.get("provider") or ""),
+            "model": str(item.get("model") or ""),
+            "license": "generated",
+        }
+        if not hasattr(self, "_image_index") or self._image_index is None:
+            self._image_index = []
+        if not any(str(x.get("path") or "") == local_path for x in self._image_index):
+            self._image_index.append(entry)
+        return entry
+
+    async def generate_image_asset(
+        self,
+        prompt: str,
+        *,
+        context: Any = None,
+        size: str = "",
+        model: str = "",
+        source_id: str = "",
+        seed: int | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """通过语义能力 `image_generate` 为动画生成单张插画/背景图并并入 `_image_index`。"""
+        clean_prompt = str(prompt or "").strip()
+        if not clean_prompt:
+            return None
+        kwargs: dict[str, Any] = {"prompt": clean_prompt}
+        if size:
+            kwargs["size"] = size
+        if model:
+            kwargs["model"] = model
+        if source_id:
+            kwargs["source_id"] = source_id
+        if seed is not None:
+            kwargs["seed"] = seed
+        ws_kwargs = self._resolve_image_gen_kwargs(context)
+        kwargs.update(ws_kwargs)
+
+        res = await self.call_tool("image_generate", **kwargs)
+        status = str(getattr(res, "status", "")).lower()
+        if status.endswith("not_found"):
+            logger.debug("AnimationAgent: image_generate 能力不可用，跳过 AI 生图")
+            return None
+        if not status.endswith("success") or not isinstance(getattr(res, "output", None), dict):
+            logger.warning("AnimationAgent: image_generate 调用失败: %s", getattr(res, "error", ""))
+            return None
+        return self._record_generated_image_entry(
+            res.output,
+            prompt=clean_prompt,
+            workspace_root=ws_kwargs.get("workspace_root", ""),
+            tags=tags,
+        )
+
+    async def generate_image_assets_batch(
+        self,
+        prompts: list[str],
+        *,
+        context: Any = None,
+        size: str = "",
+        model: str = "",
+        source_id: str = "",
+        concurrency: int = 2,
+    ) -> list[dict[str, Any]]:
+        """通过语义能力 `image_generate_batch` 批量为动画生成插画并并入 `_image_index`。"""
+        clean_prompts = [str(p or "").strip() for p in (prompts or []) if str(p or "").strip()]
+        if not clean_prompts:
+            return []
+        kwargs: dict[str, Any] = {"prompts": clean_prompts[:20], "concurrency": max(1, min(int(concurrency), 4))}
+        if size:
+            kwargs["size"] = size
+        if model:
+            kwargs["model"] = model
+        if source_id:
+            kwargs["source_id"] = source_id
+        ws_kwargs = self._resolve_image_gen_kwargs(context)
+        kwargs.update(ws_kwargs)
+
+        res = await self.call_tool("image_generate_batch", **kwargs)
+        status = str(getattr(res, "status", "")).lower()
+        if status.endswith("not_found"):
+            logger.debug("AnimationAgent: image_generate_batch 能力不可用，跳过批量 AI 生图")
+            return []
+        out = getattr(res, "output", None)
+        if not status.endswith("success") or not isinstance(out, dict):
+            logger.warning("AnimationAgent: image_generate_batch 调用失败: %s", getattr(res, "error", ""))
+            return []
+        ws_root = str(out.get("workspace") or ws_kwargs.get("workspace_root") or "")
+        entries: list[dict[str, Any]] = []
+        for idx, item in enumerate(out.get("items") or []):
+            p_text = clean_prompts[idx] if idx < len(clean_prompts) else ""
+            entry = self._record_generated_image_entry(item, prompt=p_text, workspace_root=ws_root)
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    async def _ingest_ai_images(
+        self,
+        context: Any,
+        input_data: Any,
+        *,
+        topic: str,
+        budget: int = 2,
+    ) -> int:
+        """动画阶段 AI 生图补齐（仅走能力 `image_generate`，遵守不变量 #11/#19）。
+
+        仅在满足以下条件之一时触发：
+        1. 场景/骨架显式指定了 `ai_image_prompt` / `image_prompt`；或
+        2. 素材库检索与联网素材入库后 `_image_index` 仍为空且存在有效主题。
+        预算上限默认 2 张；缺插件/未配图像源/被用户禁止生图时优雅跳过。
+        """
+        if budget <= 0 or self._ai_image_forbidden(input_data, context):
+            return 0
+        ws_kwargs = self._resolve_image_gen_kwargs(context)
+        if not ws_kwargs.get("workspace_root") and not ws_kwargs.get("project_id"):
+            return 0
+        if self.resolve_tool("image_generate") is None:
+            return 0
+
+        prompts: list[tuple[str, list[str]]] = []
+        skeleton = getattr(input_data, "script_skeleton", None) or {}
+        scenes = skeleton.get("scenes") if isinstance(skeleton, dict) else []
+        for sc in (scenes or []):
+            if not isinstance(sc, dict):
+                continue
+            explicit = str(sc.get("ai_image_prompt") or sc.get("image_prompt") or "").strip()
+            if explicit:
+                title = str(sc.get("title") or topic or "").strip()
+                prompts.append((explicit, [title[:60], "ai_generated"] if title else ["ai_generated"]))
+                if len(prompts) >= budget:
+                    break
+
+        if not prompts and not getattr(self, "_image_index", None) and topic.strip():
+            style_hint = ""
+            if getattr(self, "_visual_ctx", None) is not None:
+                try:
+                    style_hint = str(self._visual_ctx.animation_style_hint() or "").strip()
+                except Exception:  # noqa: BLE001
+                    style_hint = ""
+            prompt = f"{topic.strip()[:120]}，适合动态信息图与视频动画背景的无文字高清视觉插图"
+            if style_hint:
+                prompt += f"，视觉风格：{style_hint[:100]}"
+            prompts.append((prompt, [topic[:60], "ai_generated"]))
+
+        added = 0
+        for prompt_text, tags in prompts[:budget]:
+            entry = await self.generate_image_asset(prompt_text, context=context, tags=tags)
+            if entry is not None:
+                added += 1
+            elif self.resolve_tool("image_generate") is None:
+                break
+        return added
+
     def _is_typewriter_like(self, anim_id: str) -> bool:
         """是否逐字出现：按关键帧属性 ``char_progress`` 判定，不再写死 id 白名单。"""
         return "char_progress" in self._anim_properties(anim_id)
@@ -433,6 +656,17 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                                   f"联网素材入库 {added} 项（已并入图片语义索引）")
                 except Exception as exc:  # noqa: BLE001 — 联网素材化失败不影响动画
                     logger.warning("AnimationAgent: 联网素材入库失败（跳过）: %s", exc)
+
+                # AI 生图补齐（仅经语义能力 `image_generate`，缺插件/禁生图静默跳过）
+                try:
+                    ai_added = await self._ingest_ai_images(
+                        context, input_data, topic=str(context.topic or ""),
+                    )
+                    if ai_added:
+                        add_event(context.pipeline_id, "animation", "ai_images",
+                                  f"AI 生图入库 {ai_added} 项（已并入图片语义索引）")
+                except Exception as exc:  # noqa: BLE001 — AI 生图失败不影响动画
+                    logger.warning("AnimationAgent: AI 生图补齐失败（跳过）: %s", exc)
             except Exception:
                 logger.exception("AnimationAgent: 图片语义索引构建失败，忽略图片素材库")
                 self._image_index = []
@@ -3156,13 +3390,38 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         duration_sec: float = 3.0,
         shot_type: str = "title_reveal",
         visual_direction: dict[str, Any] | None = None,
+        plan: dict[str, Any] | None = None,
         max_stage_b_repairs: int = 2,
     ) -> dict[str, Any]:
-        """M4-BE-2：两阶段动画生成入口（经语义能力 animation_plan / animation_codegen / visual_judge 编排）。"""
+        """M4-BE-2 + R3-BE-1：两阶段动画生成入口（经语义能力 animation_plan / animation_codegen / visual_judge 编排）。
+
+        - 视觉令牌强制经 `resolve_visual_direction(plan=plan, scene_id=scene_id)` 解析（消费单幕 `style_override`）；
+        - Stage A 绑定 `animation_planner` 角色（未绑定自动回落 `main`）；
+        - Stage B 绑定 `animation_codegen` 角色（未绑定自动回落 `main`）。
+        """
         from clipwright.animation.two_stage import run_two_stage_animation
+        from clipwright.schema.requirements import resolve_visual_direction
+        from clipwright.services import provider_sources as _ps
+
+        effective_vd = visual_direction
+        if plan is not None or not effective_vd:
+            resolved = resolve_visual_direction(
+                brief_prefs=visual_direction if isinstance(visual_direction, dict) else None,
+                plan=plan,
+                scene_id=scene_id or None,
+            )
+            effective_vd = resolved["visual_direction"]
+
+        planner_role = _ps.resolve("animation_planner") or {}
+        codegen_role = _ps.resolve("animation_codegen") or {}
 
         async def _plan_cap(**kw: Any) -> dict[str, Any]:
-            r = await self.call_tool("animation_plan", **kw)
+            r = await self.call_tool(
+                "animation_plan",
+                model_role="animation_planner",
+                model_hint=str(planner_role.get("model") or ""),
+                **kw,
+            )
             if str(getattr(r, "status", "")).lower().endswith("success") and isinstance(r.output, dict):
                 return r.output
             from clipwright.animation.two_stage import _default_stage_a_plan
@@ -3172,6 +3431,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         async def _codegen_cap(*, compiled: Any, repair_feedback: list[str]) -> dict[str, Any]:
             r = await self.call_tool(
                 "animation_codegen",
+                model_role="animation_codegen",
+                model_hint=str(codegen_role.get("model") or ""),
                 blueprint=compiled.blueprint.model_dump(mode="json"),
                 prompt_markdown=compiled.prompt_markdown,
                 repair_feedback=repair_feedback,
@@ -3195,11 +3456,92 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             text_segments=text_segments,
             duration_sec=duration_sec,
             shot_type=shot_type,
-            visual_direction=visual_direction,
+            visual_direction=effective_vd,
             stage_a_planner=_plan_cap,
             stage_b_generator=_codegen_cap,
             judge_callable=_judge_cap,
             max_stage_b_repairs=max_stage_b_repairs,
         )
-        return result.model_dump(mode="json")
+        out = result.model_dump(mode="json")
+        out["mode"] = "two_stage"
+        out["roles_used"] = {
+            "planner": planner_role.get("resolved_role") or "main",
+            "planner_model": planner_role.get("model") or "",
+            "codegen": codegen_role.get("resolved_role") or "main",
+            "codegen_model": codegen_role.get("model") or "",
+        }
+        return out
+
+    async def generate_animation_clip(
+        self,
+        *,
+        workspace_root: Path,
+        clip_id: str,
+        scene_id: str = "",
+        text_segments: list[str] | None = None,
+        duration_sec: float = 3.0,
+        shot_type: str = "title_reveal",
+        visual_direction: dict[str, Any] | None = None,
+        plan: dict[str, Any] | None = None,
+        two_stage: bool | None = None,
+    ) -> dict[str, Any]:
+        """R3-BE-1（#12）：统一动画生成主路由。
+
+        默认按 `settings.animation_two_stage_enabled`（默认 `True`）走两阶段主路径；
+        传 `two_stage=False` 或关闭开关时回落单步路径供 Golden Harness A/B 对比。
+        """
+        from clipwright.config import settings as _settings
+
+        use_two_stage = (
+            bool(two_stage)
+            if two_stage is not None
+            else bool(getattr(_settings, "animation_two_stage_enabled", True))
+        )
+        if use_two_stage:
+            return await self.generate_two_stage_clip(
+                workspace_root=workspace_root,
+                clip_id=clip_id,
+                scene_id=scene_id,
+                text_segments=text_segments,
+                duration_sec=duration_sec,
+                shot_type=shot_type,
+                visual_direction=visual_direction,
+                plan=plan,
+            )
+
+        # 单步回退路径（A/B 对比保留，仍强制消费 resolve_visual_direction 与安全校验）
+        from clipwright.animation.two_stage import (
+            _default_stage_a_plan,
+            _default_stage_b_codegen,
+            validate_mg_def_safety,
+        )
+        from clipwright.schema.animation import CompiledAnimationPrompt
+        from clipwright.schema.requirements import resolve_visual_direction
+
+        resolved = resolve_visual_direction(
+            brief_prefs=visual_direction if isinstance(visual_direction, dict) else None,
+            plan=plan,
+            scene_id=scene_id or None,
+        )
+        bp = _default_stage_a_plan(
+            clip_id=clip_id,
+            scene_id=scene_id,
+            text_segments=list(text_segments or ["标题"]),
+            duration_sec=duration_sec,
+            shot_type=shot_type,
+            visual_direction=resolved["visual_direction"],
+        )
+        compiled = CompiledAnimationPrompt(clip_id=clip_id, blueprint=bp, prompt_markdown="")
+        mg_def = _default_stage_b_codegen(compiled)
+        safety_errors = validate_mg_def_safety(mg_def)
+        return {
+            "mode": "single_step",
+            "clip_id": clip_id,
+            "scene_id": scene_id,
+            "mg_def": mg_def,
+            "safety_errors": safety_errors,
+            "passed": len(safety_errors) == 0,
+            "plan_artifact_path": "",
+            "prompt_artifact_path": "",
+        }
 

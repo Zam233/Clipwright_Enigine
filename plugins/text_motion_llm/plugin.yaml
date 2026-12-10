@@ -1,9 +1,11 @@
 id: "text_motion_llm"
 name: "LLM MotionSpec Author"
-version: "1.0.0"
+version: "1.1.0"
 kind: "capability"
-description: "在 animation agent 阶段用 LLM 生成 MotionSpec；render 不调用"
+description: "在 animation agent 阶段用 LLM 生成 MotionSpec，并对齐两阶段 animation_plan / animation_codegen 语义能力"
 entry_point: "text_motion_llm.main"
 api_version: "2"
 contributions:
   - { kind: text_motion, id: llm_motion }
+  - { kind: tool, id: text_motion_animation_plan }
+  - { kind: tool, id: text_motion_animation_codegen }

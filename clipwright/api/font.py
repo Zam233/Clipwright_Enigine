@@ -31,9 +31,24 @@ async def resolve_font(name: str = "") -> dict:
     Args:
         name: 字体文件名（如 msyh.ttc）或空字符串（返回默认）
     """
-    path = FontConfig.get_font_path(name)
+    info = FontConfig.resolve_with_fallback(name)
+    path = str(info.get("resolved_path") or "")
     fontspec = FontConfig.ffmpeg_fontspec(path)
-    return {"name": name or "(default)", "path": path, "fontspec": fontspec, "found": bool(path)}
+    return {
+        "name": name or "(default)",
+        "path": path,
+        "fontspec": fontspec,
+        "found": bool(path),
+        **info,
+    }
+
+
+@router.get("/check")
+async def check_fonts(names: str = "") -> dict:
+    """R2-BE-1（#10）：批量检测字体本机可用性与回退字体（逗号分隔，最多 20 个）。"""
+    parsed = [part.strip() for part in str(names or "").split(",") if part.strip()][:20]
+    results = FontConfig.check_fonts(parsed)
+    return {"results": results, "count": len(results)}
 
 
 @router.post("/clear-cache")

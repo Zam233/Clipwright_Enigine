@@ -52,6 +52,7 @@ class ImageGenerateTool(BaseTool):
     permission_tier = "costly"
     agent_callable = True
     dry_run_capable = True
+    supported_agents: tuple[str, ...] = ("master", "material", "animation", "scene")
     dependencies: list[str] = []
     parameters_schema = {
         "type": "object",
@@ -176,6 +177,7 @@ class ImageGenerateBatchTool(BaseTool):
     permission_tier = "costly"
     agent_callable = True
     dry_run_capable = False
+    supported_agents: tuple[str, ...] = ("master", "material", "animation", "scene")
     dependencies: list[str] = []
     parameters_schema = {
         "type": "object",

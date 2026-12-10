@@ -118,6 +118,17 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
             "missing": False,
         })
 
+    # ①0a3 用户在 Copilot 输入栏通过 @幕/@片段/@轨道 显式引用的上下文实体（R4-BE-1 · #5）
+    ref_txt, ref_count = _context_refs_digest(task)
+    if ref_txt:
+        parts.append(("context_refs", "## Explicit User Mentions (@Refs)\n" + ref_txt, 0))
+        sources.append({
+            "name": "context_refs",
+            "bytes": len(ref_txt),
+            "count": ref_count,
+            "missing": False,
+        })
+
     # ①0b 会话对话 + 上一轮执行轨迹（工具 / 技能 / 子 agent）
     conv_txt, run_txt, sess_sources = _session_digest(task)
     for entry in sess_sources:
@@ -324,6 +335,74 @@ def _attached_materials_digest(task: Any) -> tuple[str, list[dict[str, Any]]]:
     lines = [f"- `{p}`" for p in paths]
     attachments = [{"kind": "material", "role": "user_upload", "path": p} for p in paths]
     return "\n".join(lines), attachments
+
+
+def _context_refs_digest(task: Any) -> tuple[str, int]:
+    """R4-BE-1（#5）：将用户显式 `@幕/@片段/@轨道` 引用解析为高优先级上下文区块。"""
+    try:
+        request = getattr(task, "request", task)
+        extra = dict(getattr(request, "extra", {}) or {})
+    except Exception:  # noqa: BLE001
+        return "", 0
+    raw_refs = extra.get("context_refs")
+    if not isinstance(raw_refs, list) or not raw_refs:
+        return "", 0
+
+    timeline: dict[str, Any] | None = None
+    try:
+        from clipwright.services import task_blackboard as bb
+
+        board = bb.get(str(getattr(task, "id", "") or ""))
+        if isinstance(board, dict):
+            tl = board.get("timeline") or board.get("final_timeline")
+            if isinstance(tl, dict):
+                timeline = tl
+    except Exception:  # noqa: BLE001
+        timeline = None
+    if timeline is None and isinstance(extra.get("timeline"), dict):
+        timeline = extra["timeline"]
+
+    scenes_by_id = {
+        str(s.get("scene_id") or s.get("id") or ""): s
+        for s in ((timeline or {}).get("scenes") or [])
+        if isinstance(s, dict)
+    }
+    tracks_by_id: dict[str, dict[str, Any]] = {}
+    clips_by_id: dict[str, dict[str, Any]] = {}
+    for tr in ((timeline or {}).get("tracks") or []):
+        if not isinstance(tr, dict):
+            continue
+        tid = str(tr.get("id") or "")
+        if tid:
+            tracks_by_id[tid] = tr
+        for c in (tr.get("clips") or []):
+            if isinstance(c, dict) and c.get("id"):
+                clips_by_id[str(c["id"])] = c
+
+    lines: list[str] = []
+    valid_count = 0
+    for item in raw_refs[:20]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        ref_id = str(item.get("id") or "").strip()
+        label = str(item.get("label") or ref_id).strip()
+        if kind not in ("scene", "clip", "track") or not ref_id:
+            continue
+        valid_count += 1
+        detail = ""
+        if kind == "scene" and ref_id in scenes_by_id:
+            sc = scenes_by_id[ref_id]
+            detail = f"（范围 {sc.get('start_sec', 0)}s–{sc.get('end_sec', 0)}s，状态 {sc.get('status', 'unknown')}）"
+        elif kind == "clip" and ref_id in clips_by_id:
+            cl = clips_by_id[ref_id]
+            snippet = str(cl.get("text") or cl.get("asset_id") or "")[:60]
+            detail = f"（类型 {cl.get('kind', '')}，起点 {cl.get('start_sec', 0)}s，时长 {cl.get('duration_sec', 0)}s{f'，内容 {snippet}' if snippet else ''}）"
+        elif kind == "track" and ref_id in tracks_by_id:
+            tr = tracks_by_id[ref_id]
+            detail = f"（轨道类型 {tr.get('kind', '')}，含 {len(tr.get('clips') or [])} 个片段）"
+        lines.append(f"- **@{kind}:{ref_id}** `{label}`{detail}")
+    return "\n".join(lines), valid_count
 
 
 def _script_digest(task: Any, root: Path | None) -> tuple[str, dict[str, Any] | None]:

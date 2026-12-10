@@ -129,6 +129,7 @@ class MGAnimationPlanTool(BaseTool):
     capability = "animation_plan"
     permission_tier = "read"
     dry_run_capable = True
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
     description = "生成结构化 AnimationBlueprint 蓝图，供两阶段动画 Stage B 消费"
 
     async def execute(
@@ -165,6 +166,7 @@ class MGAnimationCodegenTool(BaseTool):
     capability = "animation_codegen"
     permission_tier = "read"
     dry_run_capable = True
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
     description = "基于 Stage A 编译产物生成白名单结构化 mg_def JSON（绝不输出原始 HTML）"
 
     async def execute(

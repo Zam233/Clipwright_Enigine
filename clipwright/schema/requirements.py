@@ -11,7 +11,9 @@ special_requirements`` 被静默丢弃，``key_points / references`` 永远为�
 
 from __future__ import annotations
 
+import copy
 import json
+import re
 from enum import Enum
 from typing import Any, Optional
 
@@ -137,6 +139,209 @@ class PlanPatchRequest(BaseModel):
     scene_patches: list[dict[str, Any]] = Field(default_factory=list)
 
 
+# ── R2-BE-1（#10）：WCAG 2.1 对比度校验、单幕覆盖清洗与 6 层视觉令牌继承链 ────────
+
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+VISUAL_DIRECTION_OVERRIDE_KEYS: frozenset[str] = frozenset({
+    "animation_style",
+    "motion_intensity",
+    "transition_preference",
+    "color_palette",
+    "typography",
+    "audio_direction",
+})
+
+
+def hex_to_rgb(hex_color: str) -> Optional[tuple[int, int, int]]:
+    m = _HEX_COLOR_RE.match(str(hex_color or "").strip())
+    if not m:
+        return None
+    raw = m.group(1)
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+
+
+def relative_luminance(hex_color: str) -> Optional[float]:
+    """WCAG 2.1 相对亮度计算 L ∈ [0, 1]。"""
+    rgb = hex_to_rgb(hex_color)
+    if rgb is None:
+        return None
+
+    def _lin(channel: int) -> float:
+        s = channel / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = rgb
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def contrast_ratio(fg_hex: str, bg_hex: str) -> Optional[float]:
+    """WCAG 2.1 对比度比值 (L1 + 0.05) / (L2 + 0.05) ∈ [1.0, 21.0]。"""
+    l1 = relative_luminance(fg_hex)
+    l2 = relative_luminance(bg_hex)
+    if l1 is None or l2 is None:
+        return None
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return round((hi + 0.05) / (lo + 0.05), 2)
+
+
+def evaluate_visual_contrast(vd: VisualDirection | dict[str, Any]) -> list[dict[str, Any]]:
+    """校验字幕字色/主色对背景底色的 WCAG AA 可读性（仅警示，不阻断保存）。"""
+    palette = (
+        vd.color_palette if isinstance(vd, VisualDirection)
+        else (vd.get("color_palette") if isinstance(vd, dict) else {})
+    ) or {}
+    surface = str(palette.get("surface") or "#0E101A")
+    checks = [
+        ("caption_text", "surface", 4.5, "字幕文字与背景对比度偏低（建议 ≥ 4.5:1）"),
+        ("primary", "surface", 3.0, "主强调色与背景对比度偏低（大字/图形建议 ≥ 3.0:1）"),
+    ]
+    warnings: list[dict[str, Any]] = []
+    for fg_key, bg_key, threshold, hint in checks:
+        fg = str(palette.get(fg_key) or "")
+        if not fg:
+            continue
+        ratio = contrast_ratio(fg, surface)
+        if ratio is not None and ratio < threshold:
+            warnings.append({
+                "pair": f"{fg_key}/{bg_key}",
+                "foreground": fg,
+                "background": surface,
+                "ratio": ratio,
+                "threshold": threshold,
+                "level": "AA",
+                "message": f"{hint}：当前 {ratio:.2f}:1（{fg} on {surface}）",
+            })
+    return warnings
+
+
+def sanitize_style_override(raw: Any) -> tuple[dict[str, Any], list[str]]:
+    """清洗单幕 `style_override`：仅保留 VisualDirection 合法子集字段，未知键忽略并告警。"""
+    if not isinstance(raw, dict):
+        return {}, []
+    cleaned: dict[str, Any] = {}
+    ignored: list[str] = []
+    for k, v in raw.items():
+        if k not in VISUAL_DIRECTION_OVERRIDE_KEYS:
+            ignored.append(str(k))
+            continue
+        if k in ("color_palette", "typography", "audio_direction"):
+            if isinstance(v, dict):
+                cleaned[k] = {str(sk): sv for sk, sv in v.items() if sv is not None and sv != ""}
+        elif v is not None and str(v).strip():
+            cleaned[k] = str(v).strip()
+    return cleaned, ignored
+
+
+def _deep_merge_visual(base: dict[str, Any], override: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(override, dict) or not override:
+        return base
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if k not in VISUAL_DIRECTION_OVERRIDE_KEYS or v is None:
+            continue
+        if k in ("color_palette", "typography", "audio_direction") and isinstance(v, dict):
+            target = dict(out.get(k) or {})
+            for sk, sv in v.items():
+                if sv is not None and sv != "":
+                    target[sk] = sv
+            out[k] = target
+        elif isinstance(v, str) and v.strip():
+            out[k] = v.strip()
+    return out
+
+
+def resolve_visual_direction(
+    *,
+    category: Optional[dict[str, Any]] = None,
+    persona: Optional[dict[str, Any]] = None,
+    brief_prefs: Optional[dict[str, Any]] = None,
+    plan: Optional[dict[str, Any] | ProductionPlan] = None,
+    scene_id: Optional[str] = None,
+    check_fonts: bool = False,
+) -> dict[str, Any]:
+    """R2-BE-1 统一 6 层视觉令牌继承解析器。
+
+    优先级（由低到高）：
+    1. 内置默认（`VisualDirection()`）
+    2. Category 默认风格（预留 `#11` Type Bundle 接入口）
+    3. Persona 风格偏好
+    4. 需求对话提取偏好（`brief_prefs`）
+    5. 规划书 `plan.visual_direction`
+    6. 单幕 `scene.style_override`（仅当 `scene_id` 命中时生效）
+    """
+    merged = VisualDirection().model_dump(mode="json")
+    applied_layers: list[str] = ["builtin"]
+
+    def _extract_vd(src: Any) -> Optional[dict[str, Any]]:
+        if src is None:
+            return None
+        if isinstance(src, VisualDirection):
+            return src.model_dump(mode="json")
+        if isinstance(src, dict):
+            if isinstance(src.get("visual_direction"), dict):
+                return src["visual_direction"]
+            return src
+        return None
+
+    for layer_name, raw_src in (
+        ("category", category),
+        ("persona", persona),
+        ("brief_prefs", brief_prefs),
+    ):
+        vd_part = _extract_vd(raw_src)
+        if vd_part:
+            merged = _deep_merge_visual(merged, vd_part)
+            applied_layers.append(layer_name)
+
+    plan_dict: dict[str, Any] = {}
+    if isinstance(plan, ProductionPlan):
+        plan_dict = plan.model_dump(mode="json")
+    elif isinstance(plan, dict):
+        plan_dict = plan
+
+    plan_vd = _extract_vd(plan_dict.get("visual_direction"))
+    if plan_vd:
+        merged = _deep_merge_visual(merged, plan_vd)
+        applied_layers.append("plan")
+
+    scene_override_applied = False
+    if scene_id and isinstance(plan_dict.get("scenes"), list):
+        target = str(scene_id).strip()
+        for sc in plan_dict["scenes"]:
+            if not isinstance(sc, dict):
+                continue
+            sid = str(sc.get("scene_id") or sc.get("id") or "").strip()
+            if sid == target and isinstance(sc.get("style_override"), dict) and sc["style_override"]:
+                clean_ov, _ = sanitize_style_override(sc["style_override"])
+                if clean_ov:
+                    merged = _deep_merge_visual(merged, clean_ov)
+                    applied_layers.append(f"scene:{target}")
+                    scene_override_applied = True
+                break
+
+    vd_obj = VisualDirection.model_validate(merged)
+    warnings = evaluate_visual_contrast(vd_obj)
+
+    fonts_status: dict[str, Any] = {}
+    if check_fonts:
+        from clipwright.services.fontconfig import FontConfig
+
+        for fkey, fname in vd_obj.typography.items():
+            if fname:
+                fonts_status[fkey] = FontConfig.resolve_with_fallback(fname)
+
+    return {
+        "visual_direction": vd_obj.model_dump(mode="json"),
+        "contrast_warnings": warnings,
+        "fonts": fonts_status,
+        "applied_layers": applied_layers,
+        "scene_id": str(scene_id or ""),
+        "scene_override_applied": scene_override_applied,
+    }
+
+
 class ProductionPlan(BaseModel):
     """成片规划书（轻量兼容视图）。
 
@@ -254,7 +459,14 @@ __all__ = [
     "ProductionPlan",
     "RequirementsMessage",
     "SessionStatus",
+    "VISUAL_DIRECTION_OVERRIDE_KEYS",
     "VisualDirection",
     "brief_field_names",
     "brief_prompt_template",
+    "contrast_ratio",
+    "evaluate_visual_contrast",
+    "hex_to_rgb",
+    "relative_luminance",
+    "resolve_visual_direction",
+    "sanitize_style_override",
 ]

@@ -90,6 +90,7 @@ async def available_providers(request: Request = None) -> dict[str, Any]:
     # 角色 ←→ 期望的 provider 类型（前端把「角色分配」渲染到对应 tab）
     out["role_kinds"] = {
         "main": "llm", "flash": "llm", "vision": "llm",
+        "animation_planner": "llm", "animation_codegen": "llm",
         "embed": "embedding", "rerank": "rerank", "tts": "tts",
         "image": "image",
     }

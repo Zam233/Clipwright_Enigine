@@ -1029,6 +1029,7 @@ class RequirementsService:
         project_id: str = "",
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
+        context_refs: list[dict[str, Any]] | None = None,
     ) -> dict:
         """处理需求对话。on_delta 非空时 gathering 态通过流式回调增量推送
         reply 文本片段（token 级真流式），由 stream_chat 的 SSE 生成器消费。
@@ -1077,6 +1078,7 @@ class RequirementsService:
                 on_delta=on_delta, on_reasoning=on_reasoning, on_event=on_event,
                 live=live, request=request, project_id=project_id,
                 visual_comments=vc_list, attached_material_paths=mat_paths,
+                context_refs=list(context_refs or []),
             )
         except Exception:
             if live is not None:
@@ -1098,6 +1100,7 @@ class RequirementsService:
         project_id: str = "",
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
+        context_refs: list[dict[str, Any]] | None = None,
     ) -> dict:
         """状态路由本体（写库/生成方案/规划书）；时间线由 `chat` 与 `_close_turn` 负责。"""
         await self._ensure_cleanup()
@@ -1212,6 +1215,7 @@ class RequirementsService:
             project_id=project_id,
             visual_comments=visual_comments,
             attached_material_paths=attached_material_paths,
+            context_refs=context_refs,
         )
         if _cont is not None:
             note = str(_cont.get("note") or "")
@@ -2993,14 +2997,24 @@ class RequirementsService:
                     if 0 <= cand < len(scenes):
                         idx = cand
                 if idx is not None and isinstance(scenes[idx], dict):
+                    from clipwright.schema.requirements import sanitize_style_override
+
                     for k, v in sp.items():
                         if k in ("index",):
                             continue
-                        scenes[idx][k] = v
+                        if k == "style_override":
+                            clean_ov, _ = sanitize_style_override(v)
+                            scenes[idx]["style_override"] = clean_ov
+                        else:
+                            scenes[idx][k] = v
             plan["scenes"] = scenes
             plan["scene_count"] = len(scenes)
 
+        from clipwright.schema.requirements import resolve_visual_direction
         from clipwright.services.cost_estimator import collect_plugin_unit_prices, estimate_plan_quote
+
+        resolved_vd = resolve_visual_direction(plan=plan, check_fonts=False)
+        plan["contrast_warnings"] = resolved_vd["contrast_warnings"]
 
         quote = estimate_plan_quote(plan, plugin_unit_prices=collect_plugin_unit_prices())
         plan["quote"] = quote.model_dump(mode="json")
@@ -3143,6 +3157,7 @@ class RequirementsService:
         project_id: str = "",
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
+        context_refs: list[dict[str, Any]] | None = None,
     ):
         """SSE 流式推送对话结果。
 
@@ -3202,6 +3217,7 @@ class RequirementsService:
                         request=request, project_id=project_id,
                         visual_comments=visual_comments,
                         attached_material_paths=attached_material_paths,
+                        context_refs=context_refs,
                     )
                     # PRD §15.5：agent 提问 → 单独的 question 帧（前端据此立刻出问题卡），
                     # 再补 result 帧（含同一 question，刷新后从事件流也能重建）
@@ -3276,6 +3292,7 @@ class RequirementsService:
                     request=request, project_id=project_id,
                     visual_comments=visual_comments,
                     attached_material_paths=attached_material_paths,
+                    context_refs=context_refs,
                 )
                 queue_b.put_nowait({"type": "result", "data": res})
             except asyncio.CancelledError:
@@ -3381,6 +3398,7 @@ class RequirementsService:
         request: Any = None, status: str = "", project_id: str = "",
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
+        context_refs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """判断这条消息该不该当成"续跑指令"；该就把主 agent 拉起来。"""
         text = (user_message or "").strip()
@@ -3425,6 +3443,7 @@ class RequirementsService:
             request=request, project_id=project_id,
             visual_comments=visual_comments,
             attached_material_paths=attached_material_paths,
+            context_refs=context_refs,
         )
 
     async def _continue_as_task(
@@ -3432,6 +3451,7 @@ class RequirementsService:
         request: Any = None, project_id: str = "",
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
+        context_refs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """把用户这句新指令当成新任务目标，重新拉起主 agent（带上一轮上下文）。"""
         from clipwright.schema.task import TaskLimits, TaskRequest
@@ -3542,6 +3562,7 @@ class RequirementsService:
             # M1-BE-3 / M3-BE-3：预览画布框选批注与本轮随消息持久化素材
             **({"visual_comments": list(visual_comments)} if visual_comments else {}),
             **({"attached_material_paths": list(attached_material_paths)} if attached_material_paths else {}),
+            **({"context_refs": list(context_refs)} if context_refs else {}),
         }
         topic = str(plan.get("title") or user_inputs.get("topic") or "").strip()
         try:
@@ -4202,4 +4223,90 @@ def _brief_system_prompt(context: str = "") -> str:
     if plugin_prompts:
         prompt += _hdr("PROMPT_PLUGIN_EXT_HEADER") + "\n\n".join(plugin_prompts)
     return prompt
+
+
+# ── R2-BE-2（#2）：需求阶段前置只读探测（严禁调用非 read 档工具）────────────────
+
+_MEDIA_EXT_KINDS: dict[str, str] = {
+    ".mp4": "video", ".mov": "video", ".mkv": "video", ".webm": "video",
+    ".jpg": "image", ".jpeg": "image", ".png": "image", ".webp": "image", ".gif": "image",
+    ".mp3": "audio", ".wav": "audio", ".m4a": "audio", ".flac": "audio", ".ogg": "audio",
+    ".srt": "subtitle", ".vtt": "subtitle", ".ass": "subtitle",
+}
+
+
+def run_readonly_preprobe(
+    *,
+    workspace_root: str = "",
+    topic: str = "",
+    required_kinds: Optional[list[str]] = None,
+    candidate_tools: Optional[list[Any]] = None,
+) -> dict[str, Any]:
+    """生成正式 ProductionPlan 前的受限只读素材探测（#2）。
+
+    安全不变量：
+    1. 只扫描工作区 `materials/` 目录（只读 `os.walk`），绝不写盘或修改任何文件；
+    2. 若传入外部辅助探测工具（`candidate_tools`），严格校验 `permission_tier == "read"`，
+       任何 `write_local` / `costly` / `dangerous` 工具直接拒绝并记入 `blocked_tools`。
+    """
+    available: list[dict[str, Any]] = []
+    by_kind: dict[str, int] = {"video": 0, "image": 0, "audio": 0, "subtitle": 0, "other": 0}
+    blocked_tools: list[dict[str, str]] = []
+    allowed_probe_tools: list[str] = []
+
+    for tool_obj in (candidate_tools or []):
+        tname = str(getattr(tool_obj, "name", "") or "").strip()
+        tier = str(getattr(tool_obj, "permission_tier", "") or "").strip().lower()
+        if tier != "read":
+            blocked_tools.append({
+                "tool": tname or "unknown",
+                "tier": tier or "unspecified",
+                "reason": "preprobe_readonly_only",
+            })
+            continue
+        if tname:
+            allowed_probe_tools.append(tname)
+
+    from pathlib import Path
+
+    ws_path = Path(workspace_root) if workspace_root else None
+    materials_dir = (ws_path / "materials") if (ws_path and ws_path.is_dir()) else None
+    if materials_dir is not None and materials_dir.is_dir():
+        for f in sorted(materials_dir.rglob("*")):
+            if not f.is_file() or f.name.endswith(".part"):
+                continue
+            ext = f.suffix.lower()
+            kind = _MEDIA_EXT_KINDS.get(ext, "other")
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+            rel = str(f.relative_to(ws_path)).replace("\\", "/")
+            available.append({
+                "path": rel,
+                "name": f.name,
+                "kind": kind,
+                "bytes": f.stat().st_size,
+            })
+
+    needed = list(required_kinds or ["video", "audio"])
+    gaps: list[str] = []
+    for k in needed:
+        if by_kind.get(k, 0) == 0:
+            gaps.append(f"缺少本地 {k} 素材（工作区 materials/ 中为 0）")
+
+    summary_parts = [f"工作区已有素材 {len(available)} 份（视频 {by_kind['video']} / 图片 {by_kind['image']} / 音频 {by_kind['audio']} / 字幕 {by_kind['subtitle']}）"]
+    if gaps:
+        summary_parts.append("素材缺口：" + "；".join(gaps))
+    elif available:
+        sample = ", ".join(item["name"] for item in available[:5])
+        summary_parts.append(f"代表素材：{sample}")
+
+    return {
+        "topic": str(topic or ""),
+        "available_materials": available[:100],
+        "counts_by_kind": by_kind,
+        "gaps": gaps,
+        "allowed_probe_tools": allowed_probe_tools,
+        "blocked_tools": blocked_tools,
+        "summary": "；".join(summary_parts),
+    }
+
 

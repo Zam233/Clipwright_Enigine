@@ -32,6 +32,37 @@ def _json_type(py_type: str) -> str:
     return mapping.get(py_type.lower(), "string") if isinstance(py_type, str) else "string"
 
 
+def normalize_agent_target(agent_name: str) -> str:
+    """将 Agent 名称/角色变体归一化为统一标识（供插件 `supported_agents` 声明匹配）。
+
+    示例：
+    - ``"material_agent"`` / ``"stage:material"`` / ``"material"`` → ``"material"``
+    - ``"scene:A01"`` / ``"scene_subagent"`` → ``"scene"``
+    - ``"master_agent"`` / ``"main"`` / ``"master"`` → ``"master"``
+    - ``"*"`` / ``"all"`` → ``"*"``
+    """
+    raw = str(agent_name or "").strip().lower()
+    if not raw:
+        return ""
+    if raw in ("*", "all"):
+        return "*"
+    if ":" in raw:
+        prefix, rest = raw.split(":", 1)
+        if prefix == "scene":
+            return "scene"
+        if prefix == "stage" and rest:
+            raw = rest
+        elif prefix:
+            raw = prefix
+    if raw.endswith("_agent"):
+        raw = raw[: -len("_agent")]
+    if raw in ("main", "coordinator"):
+        return "master"
+    if raw.startswith("scene"):
+        return "scene"
+    return raw
+
+
 class BaseTool(ABC):
     """原子能力工具基类。"""
 
@@ -60,6 +91,24 @@ class BaseTool(ABC):
     permission_tier: str = ""
     #: 该工具支持 `dry_run` 结构预检（预览模式下降级为只读校验）。
     dry_run_capable: bool = False
+    #: **插件工具主动声明支持的 Agent 列表**（反向控制白名单，取代在 Agent 源码写死插件工具名）。
+    #:
+    #: 约定：标准 Agent/角色名，如 ``("master", "material", "animation", "scene")``
+    #: （兼容 ``*_agent`` 后缀；``"*"`` 表示全部满足权限档位的 Agent）。
+    #: Engine 层 Agent 的 ``tool_whitelist`` 只写内置引擎工具，插件工具通过本字段在插件端
+    #: 主动宣告「我服务哪些 Agent」，装卸即时生效。
+    supported_agents: tuple[str, ...] = ()
+
+    def supports_agent(self, agent_name: str) -> bool:
+        """判断本工具是否声明支持指定 Agent（按归一化角色名匹配）。"""
+        declared = getattr(self, "supported_agents", ()) or ()
+        if not declared:
+            return False
+        target = normalize_agent_target(agent_name)
+        if not target:
+            return False
+        norm_declared = {normalize_agent_target(a) for a in declared if str(a or "").strip()}
+        return "*" in norm_declared or target in norm_declared
 
     @abstractmethod
     async def execute(self, **kwargs: Any) -> Any:

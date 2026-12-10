@@ -133,10 +133,8 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
     agent_name = "quality_agent"
     #: 能力 → 优先实现（插件可按 capability 声明接管）
     capability_prefer: dict[str, tuple[str, ...]] = {}
-    #: 本 Agent 需要的能力白名单（实时解析；引擎缺失时退化为"跳过"并如实记录）
-    tool_whitelist: tuple[str, ...] = (
-        "pv_engine_doctor", "pv_engine_timeline_to_project", "pv_engine_audit",
-    )
+    #: 仅列引擎层内置工具；插件工具（如 visual_judge / pv_engine）由插件侧声明 `supported_agents` 动态并入 `effective_tool_whitelist()`。
+    tool_whitelist: tuple[str, ...] = ()
 
     async def execute(
         self, input_data: QualityInput, context: AgentContext

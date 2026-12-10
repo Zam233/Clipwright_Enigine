@@ -120,9 +120,27 @@ class BaseAgent(ABC, Generic[I, O]):
 
     #: 能力名 → 优先工具名（Agent 可以在子类里覆盖，或由 Persona 配置注入）
     capability_prefer: dict[str, tuple[str, ...]] = {}
-    #: 允许进入本 Agent 的 LLM tool-use 的工具白名单（空 = 不开启工具循环）。
-    #: 白名单是**名字集合**，每次调用时重新解析，因此插件新增/卸载即时生效。
+    #: 允许进入本 Agent 的 LLM tool-use 的**引擎内置**工具白名单（空 = 不强制预置引擎工具）。
+    #: 严禁在此写死插件工具名：插件工具通过在插件端声明 `BaseTool.supported_agents`
+    #: 经 `ToolRegistry.tool_names_for_agent(self.agent_name)` 动态并入 `effective_tool_whitelist()`。
     tool_whitelist: tuple[str, ...] = ()
+
+    def effective_tool_whitelist(self, *, usable_only: bool = True) -> tuple[str, ...]:
+        """合并本 Agent 的引擎内置白名单 + 插件工具主动声明支持本 Agent 的工具列表。"""
+        from clipwright.tool.registry import ToolRegistry
+
+        seen: set[str] = set()
+        merged: list[str] = []
+        for name in self.tool_whitelist:
+            n = str(name or "").strip()
+            if n and n not in seen:
+                seen.add(n)
+                merged.append(n)
+        for name in ToolRegistry.tool_names_for_agent(self.agent_name, usable_only=usable_only):
+            if name not in seen:
+                seen.add(name)
+                merged.append(name)
+        return tuple(merged)
 
     def resolve_tool(self, capability: str):
         """按能力名解析到当前可用的工具实例（None = 该能力当前无人实现）。"""
@@ -233,7 +251,7 @@ class BaseAgent(ABC, Generic[I, O]):
         """
         from clipwright.tool.capabilities import explain
 
-        caps = sorted(set(self.capability_prefer) | set(self.tool_whitelist))
+        caps = sorted(set(self.capability_prefer) | set(self.effective_tool_whitelist()))
         return {
             "agent": self.agent_name,
             "tools": [explain(c) for c in caps],
@@ -435,7 +453,7 @@ class BaseAgent(ABC, Generic[I, O]):
         """
         from clipwright.tool.registry import ToolRegistry
 
-        wanted = list(names) if names is not None else list(self.tool_whitelist)
+        wanted = list(names) if names is not None else list(self.effective_tool_whitelist())
         # 所有 Agent 都能直接读图：这是跨阶段共享的观察能力，不要求各 Agent 重复声明。
         for _common in ("read_image", "read_image_batch"):
             if _common not in wanted:

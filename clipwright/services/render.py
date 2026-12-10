@@ -3901,3 +3901,55 @@ class RenderService:
         if self._work_dir.exists():
             shutil.rmtree(self._work_dir, ignore_errors=True)
         self._work_dir.mkdir(parents=True, exist_ok=True)
+
+
+async def resolve_subtitle_burn_style(
+    segments: list[dict[str, Any]],
+    *,
+    visual_direction: Optional[dict[str, Any]] = None,
+    plan: Optional[dict[str, Any]] = None,
+    scene_id: Optional[str] = None,
+    style_overrides: Optional[dict[str, Any]] = None,
+    degradations: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """R3-BE-2（#1）：渲染期字幕烧录插件钩子。
+
+    通过语义能力 `subtitle_style` 解析当前最高优先级插件（默认 `subtitle_builtin`，
+    可被第三方高优先级插件热接管）；当能力缺失时如实记入 `degradations` 并跳过字幕烧录，
+    保证核心无字幕视频轨正常导出不崩溃（不变量 #12/#19）。
+    """
+    from clipwright.schema.tool import ToolStatus
+    from clipwright.tool import capabilities
+
+    tool = capabilities.resolve("subtitle_style")
+    if tool is None:
+        entry = {
+            "capability": "subtitle_style",
+            "action": "skipped_burn_in",
+            "reason": "capability_missing",
+            "status": ToolStatus.NOT_FOUND.value,
+        }
+        if isinstance(degradations, list):
+            degradations.append(entry)
+        return {"available": False, "skipped": True, "ass_content": "", "degradation": entry}
+
+    res = await tool.execute(
+        segments=list(segments or []),
+        visual_direction=visual_direction,
+        plan=plan,
+        scene_id=scene_id,
+        style_overrides=style_overrides,
+    )
+    if getattr(res, "status", None) != ToolStatus.SUCCESS:
+        entry = {
+            "capability": "subtitle_style",
+            "action": "skipped_burn_in",
+            "reason": str(getattr(res, "error", "") or "subtitle_style_error"),
+        }
+        if isinstance(degradations, list):
+            degradations.append(entry)
+        return {"available": False, "skipped": True, "ass_content": "", "degradation": entry}
+
+    out = dict(res.output or {})
+    return {"available": True, "skipped": False, "tool_name": getattr(tool, "name", ""), **out}
+

@@ -240,6 +240,8 @@ class Settings(BaseSettings):
     # 逻辑动画主路径：按「动画类型提示词 + 视频类型 + persona」由 LLM 生成（M2/M3）。
     # 关闭后退回旧路径（mg_* 内置模板 / diagram_svg 图解），用于灰度与回滚。
     animation_llm_generation: bool = True
+    # R3-BE-1（#12）：两阶段动画默认主路径开关（设为 False 可切回单步路径供 Golden A/B 对比）
+    animation_two_stage_enabled: bool = True
     # 文字动画 LLM 化（PRD text-animation-llm-2026-10-30）：True = prompt+LLM 生成；
     # False = 回退 AnimationCatalog 固定关键帧表（回滚开关）。
     text_animation_llm: bool = True

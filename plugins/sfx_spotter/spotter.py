@@ -121,6 +121,7 @@ class SfxSpotterTool(BaseTool):
     capability = "sfx_spotter"
     permission_tier = "read"
     dry_run_capable = True
+    supported_agents: tuple[str, ...] = ("master", "audio", "scene")
     description = "分析分幕与镜头结构，输出去抖防拥挤的转场/弹出/强调音效语义点位清单"
 
     async def execute(

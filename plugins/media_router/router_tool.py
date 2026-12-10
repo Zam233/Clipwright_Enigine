@@ -89,6 +89,7 @@ class MediaVisionRouteTool(BaseTool):
     name = "media_vision_route"
     capability = "media_vision_route"
     permission_tier = "costly"
+    supported_agents: tuple[str, ...] = ("master", "material", "scene")
     description = "识别用户批量上传的素材语义并分配到受影响幕，输出归属表与未采用说明"
 
     async def execute(

@@ -165,23 +165,76 @@ def _builder_names() -> list[str]:
     )
 
 
-def all_symbols() -> dict[str, Any]:
-    """可覆盖符号清单（供诊断接口与前端展示）。
+def _build_layers(
+    symbol: str,
+    *,
+    builtin_chars: int,
+    override_desc: dict[str, Any] | None,
+    effective_preview: str = "",
+) -> tuple[list[dict[str, Any]], str]:
+    """R4-BE-1（#6）：构建四层提示词覆盖链（builtin < category < persona < skill < plugin）。"""
+    has_plugin = override_desc is not None
+    plugin_id = str((override_desc or {}).get("plugin_id") or "")
+    plugin_chars = len(effective_preview) if has_plugin else 0
+    layers: list[dict[str, Any]] = [
+        {
+            "layer": "builtin",
+            "source_id": "clipwright.prompts",
+            "active": not has_plugin,
+            "chars": int(builtin_chars),
+        },
+        {
+            "layer": "category",
+            "source_id": "",
+            "active": False,
+            "chars": 0,
+        },
+        {
+            "layer": "persona",
+            "source_id": "",
+            "active": False,
+            "chars": 0,
+        },
+        {
+            "layer": "skill",
+            "source_id": "",
+            "active": False,
+            "chars": 0,
+        },
+        {
+            "layer": "plugin",
+            "source_id": plugin_id,
+            "active": has_plugin,
+            "chars": int(plugin_chars),
+        },
+    ]
+    active_layer = "plugin" if has_plugin else "builtin"
+    return layers, active_layer
 
-    `wired` 表示该符号**当前是否真的会被调用方解析**：
-    - 8 个 builder：已接到 `resolve_builder()`，`wired=True`；
-    - 26 个常量：消费方仍是 `from clipwright.prompts import X` 的直接导入，
-      **尚未**改造成 `resolve_constant()`，因此 `wired=False`（如实标注，
-      避免「能注册却没人用」的假象）。
-    """
+
+def all_symbols() -> dict[str, Any]:
+    """可覆盖符号清单（供诊断接口与前端四层来源可视化面板展示）。"""
     mod = _prompts_module()
     out: dict[str, Any] = {"constants": [], "builders": []}
     for name in _constant_names():
+        builtin_val = str(getattr(mod, name, "") or "")
+        effective_val = resolve_constant(name)
+        ov = _describe(name)
+        layers, active_layer = _build_layers(
+            name,
+            builtin_chars=len(builtin_val),
+            override_desc=ov,
+            effective_preview=effective_val,
+        )
         out["constants"].append({
             "name": name,
-            "chars": len(getattr(mod, name)),
+            "chars": len(effective_val),
+            "builtin_chars": len(builtin_val),
             "wired": name in WIRED_CONSTANTS,
-            "override": _describe(name),
+            "override": ov,
+            "active_layer": active_layer,
+            "layers": layers,
+            "preview": effective_val[:4000],
         })
     for name in _builder_names():
         fn = getattr(mod, name)
@@ -189,11 +242,22 @@ def all_symbols() -> dict[str, Any]:
             sig = str(inspect.signature(fn))
         except (TypeError, ValueError):
             sig = ""
+        doc = str(inspect.getdoc(fn) or "")
+        ov = _describe(name)
+        layers, active_layer = _build_layers(
+            name,
+            builtin_chars=len(doc) or len(sig),
+            override_desc=ov,
+            effective_preview=doc or f"{name}{sig}",
+        )
         out["builders"].append({
             "name": name,
             "signature": sig,
             "wired": True,
-            "override": _describe(name),
+            "override": ov,
+            "active_layer": active_layer,
+            "layers": layers,
+            "preview": (doc or f"{name}{sig}")[:4000],
         })
     return out
 

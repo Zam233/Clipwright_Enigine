@@ -149,6 +149,9 @@ def create_or_get_session(
     role: str = "",
     stage: str = "",
     scene_id: str = "",
+    parent_run_id: str = "",
+    team_id: str = "",
+    quota: Optional[dict[str, Any]] = None,
     subagent_id: str = "",
     aliases: Optional[list[str]] = None,
     tools: Optional[list[str]] = None,
@@ -189,6 +192,9 @@ def create_or_get_session(
             role=str(role or stage or scene_id or kind)[:80],
             stage=str(stage or ""),
             scene_id=str(scene_id or ""),
+            parent_run_id=str(parent_run_id or ""),
+            team_id=str(team_id or ""),
+            quota=dict(quota or {}),
             aliases=alias_list,
             tools=list(dict.fromkeys(str(t).strip() for t in (tools or []) if str(t).strip())),
             provider=str(provider or ""),
@@ -413,13 +419,14 @@ async def revive_and_send(
     message: str,
     attachments: Optional[list[str]] = None,
     budget_delta: Optional[float] = None,
+    requested_tools: Optional[list[str]] = None,
     executor: Optional[ReviveExecutor] = None,
     workspace_root: str = "",
 ) -> dict[str, Any]:
-    """通用 Subagent 复活主入口（M2-BE-1）。
+    """通用 Subagent 复活主入口（M2-BE-1 + R1-BE-1 权限硬约束与级联取消登记）。
 
-    校验归属 → 单会话互斥锁 → 加载完整历史与权限边界 → 分配独立 `run_id` 与递增 `attempt`
-    → 唤醒执行 → 无截断落盘并回到 `idle` 休眠态。
+    校验归属 → 单会话互斥锁 → 加载完整历史与权限边界（禁止复活提权）→ 分配独立 `run_id` 与递增 `attempt`
+    → 唤醒执行（登记父级联取消）→ 无截断落盘并回到 `idle` 休眠态。
     """
     tid = str(task_id or "").strip()
     body = str(message or "").strip()
@@ -436,6 +443,18 @@ async def revive_and_send(
         meta = _read_meta(sdir)
         if meta is None or meta.task_id != tid:
             raise PermissionError(f"无权访问子 Agent {target_id}（归属不匹配）")
+
+        # R1-BE-1：复活期硬校验工具白名单，禁止扩大初始 tools 或越权调用 forbidden_tools
+        if requested_tools:
+            from clipwright.services.subagent_policy import assert_tool_permitted
+
+            role_key = meta.stage or meta.role or meta.kind
+            for tname in requested_tools:
+                assert_tool_permitted(
+                    role_key,
+                    str(tname),
+                    initial_whitelist=meta.tools if meta.tools else None,
+                )
 
         prev_run_id = meta.latest_run_id
         new_run_id = f"run_{uuid.uuid4().hex[:12]}"
@@ -480,6 +499,22 @@ async def revive_and_send(
                 cur_state = {}
 
         att_list = [str(a).strip() for a in (attachments or []) if str(a or "").strip()]
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            try:
+                from clipwright.services import agent_run as _agent_run
+
+                _agent_run.register_child_task(
+                    tid,
+                    cur_task,
+                    run_id=new_run_id,
+                    subagent_id=sid,
+                    kind=meta.kind,
+                    scene_id=meta.scene_id,
+                    workspace_root=workspace_root,
+                )
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if executor is None:
                 raise RuntimeError("未提供子 Agent 复活执行器")
@@ -548,6 +583,26 @@ async def revive_and_send(
                 state="cancelled",
                 workspace_root=workspace_root,
             )
+            try:
+                from clipwright.services.task_events import emit
+
+                emit(
+                    tid,
+                    "subagent_state_change",
+                    f"子 Agent {meta.role or sid} 已被取消",
+                    {
+                        "subagent_id": sid,
+                        "run_id": new_run_id,
+                        "prev_run_id": prev_run_id,
+                        "attempt": next_attempt,
+                        "state": "cancelled",
+                        "kind": meta.kind,
+                        "scene_id": meta.scene_id,
+                    },
+                    span="subagent",
+                )
+            except Exception:  # noqa: BLE001
+                pass
             raise
         except Exception as exc:
             err_msg = f"复活执行失败: {exc}"
@@ -562,3 +617,11 @@ async def revive_and_send(
                 workspace_root=workspace_root,
             )
             raise
+        finally:
+            if cur_task is not None:
+                try:
+                    from clipwright.services import agent_run as _agent_run
+
+                    _agent_run.unregister_child_task(tid, cur_task)
+                except Exception:  # noqa: BLE001
+                    pass

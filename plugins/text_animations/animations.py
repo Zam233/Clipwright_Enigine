@@ -46,6 +46,7 @@ class BaseTextAnimTool(BaseTool):
     """文字动画工具基类。"""
     dependencies = ["ffmpeg"]
     anim_filter = ""  # 子类覆盖
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
 
     async def execute(
         self,
@@ -422,6 +423,7 @@ class CustomJsonAnimationTool(BaseTool):
     """自定义动画工具 — LLM 生成 JSON 定义文字动画，校验后执行。"""
     name = "text_custom_json"
     permission_tier = "write_local"
+    supported_agents: tuple[str, ...] = ("master", "animation", "scene")
     description = "通过 JSON 自定义文字动画，支持 drawtext/move/scale/rotate/fade/color_shift/path 类型"
     dependencies = ["ffmpeg"]
 

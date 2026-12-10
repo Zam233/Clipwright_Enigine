@@ -50,6 +50,7 @@ class WebImagesTool(BaseTool):
     permission_tier = "costly"
     dry_run_capable = True
     agent_callable = True
+    supported_agents: tuple[str, ...] = ("master", "material", "animation", "scene")
     dependencies: list[str] = []
     description = (
         "从一个网页里抓取真实图片并落到工作区素材库。参数：`url`（页面地址）；"

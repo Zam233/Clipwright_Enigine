@@ -42,6 +42,34 @@ def write_scene_patch(
     return target
 
 
+def _load_previous_completed_scenes(
+    workspace_root: str = "",
+    previous_scene_status: Optional[list[dict[str, Any]]] = None,
+) -> set[str]:
+    """从显式传入的 `scene_status` 或工作区 `reports/agent-closeout.json` 收集上一轮已完成幕。"""
+    entries: list[dict[str, Any]] = []
+    if isinstance(previous_scene_status, list):
+        entries = [e for e in previous_scene_status if isinstance(e, dict)]
+    elif workspace_root:
+        closeout_file = Path(workspace_root) / "reports" / "agent-closeout.json"
+        if closeout_file.is_file():
+            try:
+                raw = json.loads(closeout_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("scene_status"), list):
+                    entries = [e for e in raw["scene_status"] if isinstance(e, dict)]
+            except Exception:  # noqa: BLE001
+                entries = []
+    done_ids: set[str] = set()
+    for e in entries:
+        sid = str(e.get("scene_id") or "").strip()
+        if not sid:
+            continue
+        is_done = bool(e.get("done")) or str(e.get("state") or e.get("status") or "").lower() in ("done", "idle", "ok", "ready")
+        if is_done:
+            done_ids.add(sid)
+    return done_ids
+
+
 async def run_scene_batch(
     *,
     task_id: str,
@@ -51,12 +79,50 @@ async def run_scene_batch(
     max_concurrency: int = 6,
     policy: Literal["best_effort", "fail_fast"] = "best_effort",
     workspace_root: str = "",
+    parent_run_id: str = "",
+    team_id: str = "",
+    quotas: Optional[list[dict[str, Any]]] = None,
+    parent_remaining_budget: Optional[float] = None,
+    escrow_reserved: float = 0.0,
+    skip_completed_scenes: bool = True,
+    previous_scene_status: Optional[list[dict[str, Any]]] = None,
+    dirty_scene_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """并发运行 N 个幕 Subagent，每幕独立持久化会话与黑板分片。"""
+    """并发运行 N 个幕 Subagent，每幕独立持久化会话与黑板分片。
+
+    R1-BE-1 / R1-BE-2：
+    - 自动登记全部子协程至 `agent_run._ACTIVE_CHILD_TASKS`，父任务 cancel 时 100% 级联终止；
+    - 支持 `parent_run_id` / `team_id` / 按剩余预算扣除 escrow 切分 `quota`；
+    - 支持 `skip_completed_scenes=True`：续跑时自动跳过上一轮已 `done` 且未标脏的幕。
+    """
+    from clipwright.services import agent_run as _agent_run
+    from clipwright.services.subagent_policy import allocate_child_quotas
+
     total = len(scenes)
     scene_ids = [str(s.get("scene_id") or f"A{i + 1:02d}") for i, s in enumerate(scenes)]
+    dirty_set = {str(x).strip() for x in (dirty_scene_ids or set()) if str(x or "").strip()}
+    prev_done = (
+        _load_previous_completed_scenes(workspace_root, previous_scene_status)
+        if skip_completed_scenes else set()
+    )
+    reused_ids = [sid for sid in scene_ids if sid in prev_done and sid not in dirty_set]
+    run_indices = [i for i, sid in enumerate(scene_ids) if sid not in reused_ids]
+
+    if quotas is None and run_indices:
+        allocated = allocate_child_quotas(
+            parent_remaining_budget=parent_remaining_budget,
+            escrow_reserved=escrow_reserved,
+            count=len(run_indices),
+        )
+        quota_by_idx = {idx: allocated[pos] for pos, idx in enumerate(run_indices)}
+    else:
+        quota_by_idx = {
+            i: (quotas[i] if quotas and i < len(quotas) else {})
+            for i in range(total)
+        }
+
     sem = asyncio.Semaphore(max(1, int(max_concurrency or 6)))
-    completed: set[str] = set()
+    completed: set[str] = set(reused_ids)
     failed: set[str] = set()
     reports: dict[str, SceneReport] = {}
 
@@ -68,15 +134,37 @@ async def run_scene_batch(
         except Exception:  # noqa: BLE001
             pass
 
+    if reused_ids:
+        for sid in reused_ids:
+            reports[sid] = SceneReport(
+                scene_id=sid,
+                mode=mode,
+                status="ready",
+                summary=f"幕 {sid} 已继承上一轮缓存产物（跳过重做）",
+                cost_usd=0.0,
+            )
+        _emit_safe(
+            "narration",
+            f"已继承复用 {len(reused_ids)} 幕，仅重做 {len(run_indices)} 幕",
+            {
+                "kind": "scene_resume_skip",
+                "reused_scene_ids": reused_ids,
+                "pending_scene_ids": [scene_ids[i] for i in run_indices],
+            },
+        )
+
     _emit_safe(
         "scene_team_init",
         f"启动 {total} 幕并发团队（模式：{mode}）",
         {
             "mode": mode,
+            "team_id": team_id,
+            "parent_run_id": parent_run_id,
             "total_count": total,
-            "completed_count": 0,
+            "completed_count": len(completed),
+            "reused_count": len(reused_ids),
             "scene_ids": scene_ids,
-            "pending_scene_ids": list(scene_ids),
+            "pending_scene_ids": [scene_ids[i] for i in run_indices],
         },
     )
 
@@ -87,105 +175,136 @@ async def run_scene_batch(
             kind="scene",
             role=f"scene:{sid}",
             scene_id=sid,
+            parent_run_id=parent_run_id,
+            team_id=team_id,
+            quota=quota_by_idx.get(idx) or {},
             aliases=[f"scene:{sid}"],
             workspace_root=workspace_root,
         )
-        async with sem:
-            _emit_safe(
-                "scene_status_update",
-                f"幕 {sid} 开始执行",
-                {
-                    "scene_id": sid,
-                    "subagent_id": session_meta.subagent_id,
-                    "status": "running",
-                    "completed_count": len(completed),
-                    "total_count": total,
-                    "pending_scene_ids": [x for x in scene_ids if x not in completed and x not in failed],
-                },
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            _agent_run.register_child_task(
+                task_id,
+                cur_task,
+                run_id=f"run_{sid}_{idx}",
+                subagent_id=session_meta.subagent_id,
+                kind="scene",
+                scene_id=sid,
+                workspace_root=workspace_root,
             )
-            try:
-                rep = await worker(sc, session_meta.subagent_id)
-                rep = rep.model_copy(update={"scene_id": sid, "subagent_id": session_meta.subagent_id})
-                if rep.patch is not None:
-                    write_scene_patch(task_id, rep.patch, workspace_root=workspace_root)
-                ss.record_turn(
-                    task_id=task_id,
-                    subagent_id=session_meta.subagent_id,
-                    run_id=rep.run_id or f"run_{sid}_{idx}",
-                    user_prompt=f"[{mode}] {sc.get('title') or sid}",
-                    assistant_output=rep.summary or f"{sid} completed",
-                    result_dict=rep.model_dump(mode="json"),
-                    state="idle" if rep.status != "failed" else "failed",
-                    cost_usd=rep.cost_usd,
-                    state_patch={"scene_id": sid, "mode": mode, "render_hash": rep.render_hash},
-                    workspace_root=workspace_root,
-                )
-                if rep.status == "failed":
-                    failed.add(sid)
-                else:
-                    completed.add(sid)
-                reports[sid] = rep
+        try:
+            async with sem:
                 _emit_safe(
                     "scene_status_update",
-                    f"{len(completed)}/{total} 幕已完成",
+                    f"幕 {sid} 开始执行",
                     {
                         "scene_id": sid,
                         "subagent_id": session_meta.subagent_id,
-                        "status": rep.status,
+                        "parent_run_id": parent_run_id,
+                        "team_id": team_id,
+                        "status": "running",
                         "completed_count": len(completed),
                         "total_count": total,
                         "pending_scene_ids": [x for x in scene_ids if x not in completed and x not in failed],
                     },
                 )
-                return rep
-            except asyncio.CancelledError:
-                ss.record_turn(
-                    task_id=task_id,
-                    subagent_id=session_meta.subagent_id,
-                    run_id=f"run_{sid}_cancelled",
-                    state="cancelled",
-                    workspace_root=workspace_root,
-                )
-                raise
-            except Exception as exc:
-                failed.add(sid)
-                err_rep = SceneReport(
-                    scene_id=sid,
-                    subagent_id=session_meta.subagent_id,
-                    mode=mode,
-                    status="failed",
-                    summary=str(exc)[:500],
-                    blocker_code="scene_worker_error",
-                )
-                reports[sid] = err_rep
-                ss.record_turn(
-                    task_id=task_id,
-                    subagent_id=session_meta.subagent_id,
-                    run_id=f"run_{sid}_err",
-                    assistant_output=str(exc),
-                    result_dict=err_rep.model_dump(mode="json"),
-                    state="failed",
-                    workspace_root=workspace_root,
-                )
-                _emit_safe(
-                    "scene_status_update",
-                    f"幕 {sid} 失败：{str(exc)[:120]}",
-                    {
-                        "scene_id": sid,
-                        "subagent_id": session_meta.subagent_id,
-                        "status": "failed",
-                        "completed_count": len(completed),
-                        "total_count": total,
-                        "pending_scene_ids": [x for x in scene_ids if x not in completed and x not in failed],
-                    },
-                )
-                if policy == "fail_fast":
+                try:
+                    rep = await worker(sc, session_meta.subagent_id)
+                    rep = rep.model_copy(update={"scene_id": sid, "subagent_id": session_meta.subagent_id})
+                    if rep.patch is not None:
+                        write_scene_patch(task_id, rep.patch, workspace_root=workspace_root)
+                    ss.record_turn(
+                        task_id=task_id,
+                        subagent_id=session_meta.subagent_id,
+                        run_id=rep.run_id or f"run_{sid}_{idx}",
+                        user_prompt=f"[{mode}] {sc.get('title') or sid}",
+                        assistant_output=rep.summary or f"{sid} completed",
+                        result_dict=rep.model_dump(mode="json"),
+                        state="idle" if rep.status != "failed" else "failed",
+                        cost_usd=rep.cost_usd,
+                        state_patch={"scene_id": sid, "mode": mode, "render_hash": rep.render_hash},
+                        workspace_root=workspace_root,
+                    )
+                    if rep.status == "failed":
+                        failed.add(sid)
+                    else:
+                        completed.add(sid)
+                    reports[sid] = rep
+                    _emit_safe(
+                        "scene_status_update",
+                        f"{len(completed)}/{total} 幕已完成",
+                        {
+                            "scene_id": sid,
+                            "subagent_id": session_meta.subagent_id,
+                            "status": rep.status,
+                            "completed_count": len(completed),
+                            "total_count": total,
+                            "pending_scene_ids": [x for x in scene_ids if x not in completed and x not in failed],
+                        },
+                    )
+                    return rep
+                except asyncio.CancelledError:
+                    ss.record_turn(
+                        task_id=task_id,
+                        subagent_id=session_meta.subagent_id,
+                        run_id=f"run_{sid}_cancelled",
+                        state="cancelled",
+                        workspace_root=workspace_root,
+                    )
+                    _emit_safe(
+                        "subagent_state_change",
+                        f"幕 {sid} 子 Agent 已被取消",
+                        {
+                            "subagent_id": session_meta.subagent_id,
+                            "scene_id": sid,
+                            "state": "cancelled",
+                            "kind": "scene",
+                        },
+                    )
                     raise
-                return err_rep
+                except Exception as exc:
+                    failed.add(sid)
+                    err_rep = SceneReport(
+                        scene_id=sid,
+                        subagent_id=session_meta.subagent_id,
+                        mode=mode,
+                        status="failed",
+                        summary=str(exc)[:500],
+                        blocker_code="scene_worker_error",
+                    )
+                    reports[sid] = err_rep
+                    ss.record_turn(
+                        task_id=task_id,
+                        subagent_id=session_meta.subagent_id,
+                        run_id=f"run_{sid}_err",
+                        assistant_output=str(exc),
+                        result_dict=err_rep.model_dump(mode="json"),
+                        state="failed",
+                        workspace_root=workspace_root,
+                    )
+                    _emit_safe(
+                        "scene_status_update",
+                        f"幕 {sid} 失败：{str(exc)[:120]}",
+                        {
+                            "scene_id": sid,
+                            "subagent_id": session_meta.subagent_id,
+                            "status": "failed",
+                            "completed_count": len(completed),
+                            "total_count": total,
+                            "pending_scene_ids": [x for x in scene_ids if x not in completed and x not in failed],
+                        },
+                    )
+                    if policy == "fail_fast":
+                        raise
+                    return err_rep
+        finally:
+            if cur_task is not None:
+                _agent_run.unregister_child_task(task_id, cur_task)
 
-    tasks = [asyncio.create_task(_run_one(i, sc)) for i, sc in enumerate(scenes)]
+    tasks = [asyncio.create_task(_run_one(i, scenes[i])) for i in run_indices]
     try:
-        ordered = await asyncio.gather(*tasks)
+        if tasks:
+            await asyncio.gather(*tasks)
     except Exception:
         for t in tasks:
             if not t.done():
@@ -193,13 +312,15 @@ async def run_scene_batch(
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
 
+    ordered = [reports[sid] for sid in scene_ids if sid in reports]
     total_cost = round(sum(r.cost_usd for r in ordered), 6)
     _emit_safe(
         "scene_team_merge",
-        f"幕团队收口：{len(completed)}/{total} 成功，{len(failed)} 失败",
+        f"幕团队收口：{len(completed)}/{total} 成功（复用 {len(reused_ids)} 幕），{len(failed)} 失败",
         {
             "mode": mode,
             "completed_count": len(completed),
+            "reused_count": len(reused_ids),
             "failed_count": len(failed),
             "total_count": total,
             "total_cost_usd": total_cost,
@@ -209,6 +330,8 @@ async def run_scene_batch(
         "mode": mode,
         "total": total,
         "completed": len(completed),
+        "reused": len(reused_ids),
+        "reused_scene_ids": reused_ids,
         "failed": len(failed),
         "total_cost_usd": total_cost,
         "reports": [r.model_dump(mode="json") for r in ordered],

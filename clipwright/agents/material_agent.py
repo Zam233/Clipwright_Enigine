@@ -648,9 +648,11 @@ def orientation_from_brief(
 
 
 class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
-    """素材 Agent：根据脚本骨架语义检索匹配素材。"""
+    """素材 Agent：根据脚本骨架语义检索匹配素材，插件工具由插件侧 `supported_agents` 反向声明接入。"""
 
     agent_name = "material_agent"
+    #: 仅列引擎层内置工具；插件工具（如 image_generate / web_images / media_router）由插件侧声明 `supported_agents` 动态并入。
+    tool_whitelist: tuple[str, ...] = ()
 
     @staticmethod
     def _extract_persona_style(persona_config: dict) -> str:
@@ -967,6 +969,19 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                         "MaterialAgent: 素材下载失败 %d/%d（原因：%s）",
                         tried - ok_n, tried, reason[:200],
                     )
+
+            # AI 生图能力补齐（仅走语义能力 `image_generate`，遵守不变量 #11/#19）：
+            # 当场景显式指定 ai_image_prompt 或素材库检索/下载后仍无本地文件时，
+            # 在有界预算内按需调用插件生图；缺插件/未配源/用户禁止生图时静默跳过。
+            ai_img_notes = await self._fill_missing_scenes_with_ai_images(
+                candidate_clips,
+                scenes,
+                input_data=input_data,
+                context=context,
+                persona_style_keywords=persona_style_keywords,
+            )
+            if ai_img_notes:
+                notes.extend(ai_img_notes)
 
             # S 轨接线：MV 类型（或显式开启）时，把"每句落到哪个镜头"写回场景并留痕
             placement_stats = None
@@ -1531,6 +1546,236 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
         if str(getattr(res, "status", "")).lower().endswith("success") and isinstance(res.output, dict):
             return dict(res.output)
         return {"skipped": True, "reason": str(getattr(res, "error", "") or "judge_error")}
+
+    @staticmethod
+    def _ai_image_forbidden(input_data: Any, context: Any) -> bool:
+        """检查用户/简报/插件配置是否明确禁止 AI 生图。"""
+        plugin_cfg = dict(getattr(input_data, "material_plugin_config", None) or {})
+        extra = dict(getattr(context, "extra_params", None) or {})
+        if plugin_cfg.get("allow_ai_image") is False or extra.get("allow_ai_image") is False:
+            return True
+        if plugin_cfg.get("forbid_ai_image") is True or extra.get("forbid_ai_image") is True:
+            return True
+        brief = getattr(input_data, "creative_brief", None) or {}
+        if isinstance(brief, dict):
+            mat_req = brief.get("material_requirements") or {}
+            text_blob = " ".join(
+                str(v or "")
+                for v in (
+                    mat_req.get("preference") if isinstance(mat_req, dict) else "",
+                    mat_req.get("source") if isinstance(mat_req, dict) else "",
+                    brief.get("notes") or "",
+                    brief.get("constraints") or "",
+                )
+            ).lower()
+            for marker in ("禁止生图", "禁止ai生图", "不生图", "不用ai生图", "不做ai生图", "no ai image"):
+                if marker in text_blob:
+                    return True
+        return False
+
+    @staticmethod
+    def _resolve_workspace_kwargs(context: Any) -> dict[str, str]:
+        extra = dict(getattr(context, "extra_params", None) or {})
+        out: dict[str, str] = {}
+        ws_root = str(extra.get("workspace_root") or "").strip()
+        project_id = str(getattr(context, "project_id", "") or extra.get("project_id") or "").strip()
+        task_id = str(extra.get("task_id") or getattr(context, "pipeline_id", "") or "").strip()
+        if ws_root:
+            out["workspace_root"] = ws_root
+        if project_id:
+            out["project_id"] = project_id
+        if task_id:
+            out["task_id"] = task_id
+        return out
+
+    @staticmethod
+    def _normalize_generated_asset(item: dict[str, Any], *, prompt: str, workspace_root: str = "") -> dict[str, Any] | None:
+        from pathlib import Path
+
+        if not isinstance(item, dict) or not item.get("ok"):
+            return None
+        rel_path = str(item.get("rel_path") or "").strip()
+        abs_path = str(item.get("abs_path") or "").strip()
+        ws = str(item.get("workspace") or workspace_root or "").strip()
+        if not abs_path and rel_path and ws:
+            abs_path = str((Path(ws) / rel_path).resolve())
+        local_path = abs_path or rel_path
+        if not local_path:
+            return None
+        sha = str(item.get("sha256") or "")[:12] or hashlib.sha1(local_path.encode("utf-8")).hexdigest()[:12]
+        return {
+            "asset_id": f"aiimg_{sha}",
+            "title": (prompt or "AI 生成图")[:60],
+            "type": "image",
+            "url": "",
+            "local_path": local_path,
+            "rel_path": rel_path,
+            "score": 0.72,
+            "source": "image_generate",
+            "duration_sec": 0.0,
+            "tags": ["ai_generated", "image"],
+            "provider": str(item.get("provider") or ""),
+            "model": str(item.get("model") or ""),
+            "reused": bool(item.get("reused", False)),
+            "license": "generated",
+        }
+
+    async def generate_image_asset(
+        self,
+        prompt: str,
+        *,
+        context: AgentContext | None = None,
+        size: str = "",
+        model: str = "",
+        source_id: str = "",
+        seed: int | None = None,
+    ) -> dict[str, Any] | None:
+        """通过语义能力 `image_generate` 生成单张素材图片（缺插件/未配源时优雅返回 None）。"""
+        clean_prompt = str(prompt or "").strip()
+        if not clean_prompt:
+            return None
+        kwargs: dict[str, Any] = {"prompt": clean_prompt}
+        if size:
+            kwargs["size"] = size
+        if model:
+            kwargs["model"] = model
+        if source_id:
+            kwargs["source_id"] = source_id
+        if seed is not None:
+            kwargs["seed"] = seed
+        ws_kwargs = self._resolve_workspace_kwargs(context)
+        kwargs.update(ws_kwargs)
+
+        res = await self.call_tool("image_generate", **kwargs)
+        status = str(getattr(res, "status", "")).lower()
+        if status.endswith("not_found"):
+            logger.debug("MaterialAgent: image_generate 能力不可用，跳过 AI 生图")
+            return None
+        if not status.endswith("success") or not isinstance(getattr(res, "output", None), dict):
+            logger.warning("MaterialAgent: image_generate 调用失败: %s", getattr(res, "error", ""))
+            return None
+        return self._normalize_generated_asset(
+            res.output,
+            prompt=clean_prompt,
+            workspace_root=ws_kwargs.get("workspace_root", ""),
+        )
+
+    async def generate_image_assets_batch(
+        self,
+        prompts: list[str],
+        *,
+        context: AgentContext | None = None,
+        size: str = "",
+        model: str = "",
+        source_id: str = "",
+        concurrency: int = 2,
+    ) -> list[dict[str, Any]]:
+        """通过语义能力 `image_generate_batch` 批量生成素材图片（缺插件时返回空列表）。"""
+        clean_prompts = [str(p or "").strip() for p in (prompts or []) if str(p or "").strip()]
+        if not clean_prompts:
+            return []
+        kwargs: dict[str, Any] = {"prompts": clean_prompts[:20], "concurrency": max(1, min(int(concurrency), 4))}
+        if size:
+            kwargs["size"] = size
+        if model:
+            kwargs["model"] = model
+        if source_id:
+            kwargs["source_id"] = source_id
+        ws_kwargs = self._resolve_workspace_kwargs(context)
+        kwargs.update(ws_kwargs)
+
+        res = await self.call_tool("image_generate_batch", **kwargs)
+        status = str(getattr(res, "status", "")).lower()
+        if status.endswith("not_found"):
+            logger.debug("MaterialAgent: image_generate_batch 能力不可用，跳过批量 AI 生图")
+            return []
+        out = getattr(res, "output", None)
+        if not status.endswith("success") or not isinstance(out, dict):
+            logger.warning("MaterialAgent: image_generate_batch 调用失败: %s", getattr(res, "error", ""))
+            return []
+        ws_root = str(out.get("workspace") or ws_kwargs.get("workspace_root") or "")
+        assets: list[dict[str, Any]] = []
+        for idx, item in enumerate(out.get("items") or []):
+            p_text = clean_prompts[idx] if idx < len(clean_prompts) else ""
+            asset = self._normalize_generated_asset(item, prompt=p_text, workspace_root=ws_root)
+            if asset is not None:
+                assets.append(asset)
+        return assets
+
+    async def _fill_missing_scenes_with_ai_images(
+        self,
+        candidate_clips: list[dict[str, Any]],
+        scenes: list[dict[str, Any]],
+        *,
+        input_data: Any,
+        context: AgentContext,
+        persona_style_keywords: list[str] | None = None,
+    ) -> list[str]:
+        """对缺少本地可用素材或显式要求 AI 生图的场景，在有界预算内调用 `image_generate`。"""
+        if self._ai_image_forbidden(input_data, context):
+            return []
+        ws_kwargs = self._resolve_workspace_kwargs(context)
+        if not ws_kwargs.get("workspace_root") and not ws_kwargs.get("project_id"):
+            return []
+        if self.resolve_tool("image_generate") is None:
+            return []
+
+        plugin_cfg = dict(getattr(input_data, "material_plugin_config", None) or {})
+        max_ai = max(0, min(int(plugin_cfg.get("max_ai_images", 4) or 0), 8))
+        if max_ai <= 0:
+            return []
+
+        style_suffix = ", ".join(k for k in (persona_style_keywords or []) if k)
+        generated_count = 0
+        notes: list[str] = []
+
+        for clip in candidate_clips:
+            if generated_count >= max_ai:
+                break
+            idx = int(clip.get("scene_index", 0) or 0)
+            scene = scenes[idx] if 0 <= idx < len(scenes) and isinstance(scenes[idx], dict) else {}
+            explicit_prompt = str(scene.get("ai_image_prompt") or scene.get("image_prompt") or "").strip()
+            existing = list(clip.get("suggested_assets") or [])
+            has_local = any(
+                isinstance(a, dict) and str(a.get("local_path") or "").strip()
+                for a in existing
+            )
+            if not explicit_prompt and has_local:
+                continue
+
+            if explicit_prompt:
+                prompt = explicit_prompt
+            else:
+                parts = [
+                    str(scene.get("material_intent") or scene.get("visual_hint") or "").strip(),
+                    str(scene.get("title") or clip.get("scene_title") or "").strip(),
+                    str(scene.get("narration") or "").strip()[:120],
+                ]
+                base_desc = "；".join(p for p in parts if p)
+                if not base_desc:
+                    continue
+                prompt = f"{base_desc}，高清无文字插图画面" + (f"，风格：{style_suffix}" if style_suffix else "")
+
+            asset = await self.generate_image_asset(prompt, context=context)
+            if asset is None:
+                # 若工具中途不可用/失败，不阻断其余流程
+                if self.resolve_tool("image_generate") is None:
+                    break
+                continue
+            existing.insert(0, asset)
+            clip["suggested_assets"] = existing
+            clip["score"] = max(float(clip.get("score") or 0.0), float(asset.get("score") or 0.72))
+            generated_count += 1
+            notes.append(f"场景[{idx}] 已通过 image_generate 生成配图（{asset.get('rel_path') or asset.get('asset_id')}）")
+
+        if generated_count > 0:
+            add_event(
+                context.pipeline_id,
+                "material",
+                "ai_images",
+                f"MaterialAgent 已调用 image_generate 补齐 {generated_count} 个场景配图",
+            )
+        return notes
 
 
 def _hdr(name: str) -> str:

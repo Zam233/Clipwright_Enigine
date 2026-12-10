@@ -1,0 +1,13 @@
+id: "subtitle_builtin"
+name: "内置字幕编解码、断句与样式烧录"
+version: "1.0.0"
+kind: "capability"
+description: "默认内置字幕能力插件：提供 SRT/VTT/ASS/JSON 编解码（subtitle_import/export）、标点断句（subtitle_segment）与消费视觉令牌的 ASS 烧录样式（subtitle_style）；第三方插件声明更高 priority 即可热接管"
+author: "Clipwright Team"
+entry_point: "subtitle_builtin.main"
+api_version: "2"
+contributions:
+  - { kind: tool, id: subtitle_import }
+  - { kind: tool, id: subtitle_export }
+  - { kind: tool, id: subtitle_segment }
+  - { kind: tool, id: subtitle_style }
