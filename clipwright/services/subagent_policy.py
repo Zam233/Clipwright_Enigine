@@ -81,7 +81,10 @@ ROLE_POLICIES: dict[str, RoleCapabilityPolicy] = {
     "material": RoleCapabilityPolicy(
         role="material",
         required_capabilities=(),
-        optional_capabilities=("media_search", "web_images", "media_router", "media_probe", "workspace_read"),
+        optional_capabilities=(
+            "media_search", "web_images", "media_router", "media_probe", "workspace_read",
+            "image_generate", "image_generate_batch",
+        ),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS | frozenset({"render_export"}),
         max_permission_tier="costly",
     ),
@@ -95,7 +98,10 @@ ROLE_POLICIES: dict[str, RoleCapabilityPolicy] = {
     "animation": RoleCapabilityPolicy(
         role="animation",
         required_capabilities=(),
-        optional_capabilities=("animation_plan", "animation_codegen", "visual_judge", "fact_need", "web_images"),
+        optional_capabilities=(
+            "animation_plan", "animation_codegen", "visual_judge", "fact_need", "web_images",
+            "image_generate", "image_generate_batch",
+        ),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS,
         max_permission_tier="costly",
     ),
@@ -126,6 +132,7 @@ ROLE_POLICIES: dict[str, RoleCapabilityPolicy] = {
         optional_capabilities=(
             "workspace_read", "media_probe", "media_search", "media_router",
             "video_trim", "animation_plan", "animation_codegen",
+            "image_generate", "image_generate_batch",
             "subtitle_align", "subtitle_style", "sfx_spotter", "visual_judge",
         ),
         forbidden_tools=GLOBAL_FORBIDDEN_TOOLS | frozenset({"delegate_agent", "delegate_scene_batch"}),
