@@ -752,6 +752,14 @@ async def task_runs(task_id: str, request: Request) -> dict:
             "cost_unknown": bool(run.get("cost_unknown", run.get("cost_usd") is None)),
             "degradations": len(run.get("degradations") or []),
             "needs": len(run.get("needs") or []),
+            "needs_list": [
+                dict(n) if isinstance(n, dict) else {"field": str(n)}
+                for n in (run.get("needs") or [])[:8]
+            ],
+            "parent_run_id": str(run.get("parent_run_id") or ""),
+            "team_id": str(run.get("team_id") or ""),
+            "scene_id": str(run.get("scene_id") or ""),
+            "quota": dict(run.get("quota") or {}),
             "tool_calls": len(run.get("tool_calls") or []),
             "tool_calls_total": int(run.get("tool_calls_total")
                                     or len(run.get("tool_calls") or [])),

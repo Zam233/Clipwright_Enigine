@@ -240,3 +240,35 @@ def test_run_spec_and_agent_result_lineage_fields() -> None:
     assert res.parent_run_id == "run_0"
     assert res.team_id == "team_x"
     assert res.quota == {"budget_usd": 0.5}
+
+
+@pytest.mark.asyncio
+async def test_task_runs_api_projects_lineage_quota_and_needs(monkeypatch) -> None:
+    """Gap 1 回归：GET /api/task/{task_id}/runs 列表投影必须透传 parent_run_id/team_id/scene_id/quota/needs_list。"""
+    from clipwright.api import task as task_api
+
+    monkeypatch.setattr(task_api, "_enforce_task_owner", lambda req, tid: None)
+    agent_run.reset()
+    res = AgentResult(
+        run_id="run_child_a01",
+        task_id="task_proj_1",
+        kind="scene",
+        role="scene:A01",
+        scene_id="A01",
+        parent_run_id="run_root_0",
+        team_id="team_alpha",
+        quota={"budget_usd": 1.25, "max_rounds": 6},
+        status="needs",
+        needs=[{"field": "candidate_clips", "why": "缺少候选素材"}],
+    )
+    agent_run._record(res)
+    payload = await task_api.task_runs("task_proj_1", SimpleNamespace())
+    assert payload["count"] == 1
+    item = payload["items"][0]
+    assert item["parent_run_id"] == "run_root_0"
+    assert item["team_id"] == "team_alpha"
+    assert item["scene_id"] == "A01"
+    assert item["quota"] == {"budget_usd": 1.25, "max_rounds": 6}
+    assert item["needs"] == 1
+    assert item["needs_list"][0]["field"] == "candidate_clips"
+
