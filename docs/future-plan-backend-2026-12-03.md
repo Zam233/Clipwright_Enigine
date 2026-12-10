@@ -1,30 +1,31 @@
 # ClipWright 后端未来演进规划（Future Plan · Backend）
 
-- **文档日期**：2026-12-03
-- **所属分支**：`doc/zam_future_plan`（基线 `origin/main` `efac30d`）
+- **文档日期**：2026-12-03（**最近进度更新：2026-12-10**）
+- **所属分支**：`doc/zam_future_plan`（进度跟踪分支：`ref/zam_mature_agent_workflow_refined`，后端 PR [#35](https://github.com/Zam233/Clipwright_Enigine/pull/35) / 前端 PR [#30](https://github.com/Zam233/Clipweight_Client/pull/30)）
 - **配套前端规划**：[Clipweight_Client · 前端未来演进规划（2026-12-03）](https://github.com/Zam233/Clipweight_Client/blob/doc/zam_future_plan/docs/future-plan-frontend-2026-12-03.md)（合入后长期链接：[`master`](https://github.com/Zam233/Clipweight_Client/blob/master/docs/future-plan-frontend-2026-12-03.md)）
 - **规划目标**：围绕 **「视频类型集合化 → Harness 与多 Subagent 团队编排 → 规划书设计令牌化 → 动画两阶段规划生成 → 字幕插拔化 & 动画升级」** 主线，将 12 项未来计划按架构依赖排定优先级，明确后端落点模块、接口契约、不变量守卫与阶段验收标准。
 
 ---
 
-## 一、全局优先级总览（12 项映射与后端主导度）
+## 一、全局优先级与当前进度总览（2026-12-10 更新）
 
 > 排序原则：**先立契约与编排底座（P0）→ 再做核心创作、两阶段动画与插件化主干（P1）→ 最后放大生态开放度与视觉表现上限（P2）**。
+> 状态说明：`✅ 已完成` / `🟡 主干已落地（剩收口项）` / `❌ 未开始`。除下表 12 项外，本轮（M1–M4）还额外完成了**预览框选批注闭环**、**通用 Subagent 无截断持久化复活**、**纯聚合报价框架**、**批量多题澄清**、**多图归幕路由插件**、**VLM 视觉体检插件**、**SFX 自动打点插件**与**全量人声/BGM 混音修复**；未完成部分已统一单列于文末 **§六**。
 
-| 优先级 | 编号 | 计划项 | 后端职责定位 | 前置依赖 | 建议里程碑 |
-|---|---|---|---|---|---|
-| **P0** | **#11** | 视频类型集合化（预置 Skill + Tool + 风格指引，抛弃参数规定类型） | **后端主导**（核心范式重构） | 无 | Phase 1 |
-| **P0** | **#7** | Subagent 工具补齐与主 Agent ↔ Subagent 关系补齐 | **后端主导**（编排协议核心） | 无 | Phase 1 |
-| **P0** | **#3** | Harness 工作流持续调整与优化 | **后端主导**（执行内核与评测） | #7 | Phase 1 |
-| **P0** | **#10** | 规划书细化（增加动画风格、配色风格、偏好字体等） | **后端主导**（Schema 与生成链路） | #11 | Phase 1 |
-| **P1** | **#2** | 需求 Agent 细化 & 场景级 Subagent 团队（多少场景多少 Subagent） | **后端主导**（团队调度引擎） | #7, #3, #10, #11 | Phase 2 |
-| **P1** | **#6** | 各个 Agent 提示词体系优化 | **后端主导**（`prompts.py` 唯一源） | #11, #10, #7 | Phase 2 |
-| **P1** | **#12** | **动画 Agent 改用两阶段生成（先由 LLM 规划动画并生成提示词 → 再生成动画代码）** | **后端主导**（动画 Agent 核心范式重构） | #10, #11, #6 | Phase 2 |
-| **P1** | **#1** | 字幕功能可插拔化 | **后端主导**（能力抽象 + 插件拆分） | #3 | Phase 2 |
-| **P1** | **#5** | 前端 Agent Copilot 效果与功能优化 | 后端配合（多 Agent 事件/钻取 API） | #2, #7, #10 | Phase 2 |
-| **P1** | **#8** | 编辑器字幕批量编辑样式、文字 | 后端配合（批量更新接口与渲染校验） | #1, #10 | Phase 2 |
-| **P2** | **#4** | 动画效果升级 | **后端主导**（渲染/动效引擎升级） | #10, #11, #12 | Phase 3 |
-| **P2** | **#9** | 前端各个位置都允许插件注入 | 后端配合（贡献注册表与 Slot Schema 扩容） | #1 | Phase 3 |
+| 优先级 | 编号 | 计划项 | 当前状态 | 后端职责定位 | 已落地摘要（M1–M4） | 建议里程碑 |
+|---|---|---|---|---|---|---|
+| **P0** | **#11** | 视频类型集合化（预置 Skill + Tool + 风格指引，抛弃参数规定类型） | ❌ 未开始 | **后端主导** | 尚未改造（仍是下一阶段 P0 最高优） | Phase 1 |
+| **P0** | **#7** | Subagent 工具补齐与主 Agent ↔ Subagent 关系补齐 | 🟡 主干已落地 | **后端主导** | 通用持久复活引擎 `subagent_session`、无截断全文、`send_message`、幕隔离合入、`/subagents` API | Phase 1 |
+| **P0** | **#3** | Harness 工作流持续调整与优化 | 🟡 部分落地 | **后端主导** | `agent_loop` 并发派发与限流、`closeout` 写入 `scene_status[]`、`visual_comment_status` SSE 闭环 | Phase 1 |
+| **P0** | **#10** | 规划书细化（动画风格、配色风格、偏好字体、报价） | 🟡 主干已落地 | **后端主导** | `VisualDirection` / `PlanQuote` / `PlanPatchRequest`、`GET /plan/quote`、`PATCH /plan` | Phase 1 |
+| **P1** | **#2** | 需求 Agent 细化 & 场景级 Subagent 团队（多少场景多少 Subagent） | 🟡 主干已落地 | **后端主导** | `scene_subagent`、`delegate_scene_batch`、分幕缓存合片、`POST /scenes/{id}/rerun`、团队 SSE | Phase 2 |
+| **P1** | **#6** | 各个 Agent 提示词体系优化 | 🟡 部分落地 | **后端主导** | 新增 M4 提示词与纯函数构建器收口至 `clipwright/prompts/m4_workflow.py` | Phase 2 |
+| **P1** | **#12** | **动画 Agent 两阶段生成（先规划出词 → 再生成代码）** | 🟡 骨架与默认插件已落地 | **后端主导** | `AnimationBlueprint` / `CompiledAnimationPrompt`、`two_stage.py`、安全门禁、局部修复、`mg_animations` 工具与 `animation_agent` 入口 | Phase 2 |
+| **P1** | **#1** | 字幕功能可插拔化 | 🟡 部分落地 | **后端主导** | 词级时间戳保留、新建 `plugins/subtitle_align/`、`STTService` 语义路由与降级留痕 | Phase 2 |
+| **P1** | **#5** | 前端 Agent Copilot 效果与功能优化 | 🟡 主干已落地 | 后端配合 | `/team`、`/subagents`、`/scenes/{id}/rerun`、`PATCH /plan`、多图批量落盘与 `QuestionGroup` 已交付 | Phase 2 |
+| **P1** | **#8** | 编辑器字幕批量编辑样式、文字 | ❌ 未开始 | 后端配合 | 尚未新增批量字幕校验/应用接口 | Phase 2 |
+| **P2** | **#4** | 动画效果升级 | ❌ 未开始 | **后端主导** | 尚未升级物理缓动曲线、高阶图表/转场与导出前自动 QA 修复 | Phase 3 |
+| **P2** | **#9** | 前端各个位置都允许插件注入 | ❌ 尚未扩容 | 后端配合 | 后端 Slot Payload Schema 扩容与按 `slot/surface` 过滤尚未开展 | Phase 3 |
 
 ---
 
@@ -271,3 +272,49 @@
 - 不变量 #16/#21：每次真实执行独立 `run_id`、`capped` 第三类终态、escrow 不双计；
 - 不变量 #19：判断交给模型、能力交给插件，不向核心层回流硬编码后门；
 - 不变量 #23：提示词唯一源为 `clipwright/prompts.py`，搬运与改动必须有运行时捕获与 Golden 评测护航。
+
+---
+
+## 六、未完成事项清单（单列汇总 · 2026-12-10）
+
+> 以下仅列出截至 2026-12-10 **尚未完成**的后端事项，按「完全未开始」与「主干已落地、剩余收口项」分类，便于直接排期推进。
+
+### A. 尚未开始的功能模块（按优先级）
+
+1. **【P0 · #11】视频类型集合化（Type Bundle 范式重构，下一阶段 P0 最高优）**
+   - 在 `category_spec.py` 定义声明式 Type Bundle（`skills` + `capabilities/tool_preferences` + `style_guide`），迁移 4 个内置类型及 `type_forge` 动态类型；
+   - 弃用硬编码数值参数字典（`translate_persona` / `get_shot_params`），保留兼容转换层确保老工程无报错。
+2. **【P1 · #8 后端配合】批量字幕编辑校验接口**
+   - 新增 `POST /api/project/{id}/captions/batch`（或统一批量原子能力），支持按片段 ID/条件批量校验并应用字体、配色、位置、查找替换与时间戳平移，同时供前端编辑器与 AI `edit_intent` 复用。
+3. **【P2 · #4】动画引擎视觉表现力升级**
+   - 动画编译器（`motion_compiler` / `mg_renderer` / `text_engine`）全面强制消费 `visual_direction` 令牌；
+   - `motion_interpolation` 补齐 spring / overshoot / 阻尼衰减 / stagger 物理缓动曲线；升级逐字动效、动态数据图表与节拍对齐高级转场；
+   - 强化 `qa_engine` / `export_gate` 自动检测裁切/对比度/重叠/空帧并自动局部修复。
+4. **【P2 · #9 后端配合】SlotRegistry v2 全域插件契约扩容**
+   - 配合前端 20+ 新插槽定义 Pydantic `payload` 校验 schema、`visibleWhen` 白名单与 `permission_tier` 准入；
+   - 增强 `GET /api/plugin/contributions` 按 `slot` / `owner` / `surface` 过滤与短 TTL 失效通知。
+
+### B. 主干已落地，剩余收口与强化项
+
+5. **【P0 · #10 剩余】规划书设计令牌与字体校验收口**
+   - 接入 `font_service` 校验偏好字体本机可用性并给出 fallback；
+   - 落地单场 `scene.style_override` 覆盖机制；打通 `Type Bundle → Persona → 对话偏好 → visual_direction` 完整继承链，并确保所有下游剪辑/字幕/渲染链路 100% 消费同一份令牌。
+6. **【P0 · #7 剩余】Subagent 角色权限矩阵与级联取消加固**
+   - 收口 `subagent_capability.py`，盘点 6 个阶段 Subagent 的必选/可选/禁止越权能力矩阵；
+   - 完善 `parent_run_id` / `team_id` 血缘与子配额自动切分，补齐并发 5+ 子协程父中止 100% 级联终止回归测试。
+7. **【P0 · #3 剩余】Harness 精细重试与 Golden 评测基线**
+   - 区分瞬态 429 指数退避、模型 JSON schema 错误自动纠偏 1 次与硬阻断 blocker 指纹；
+   - 补齐 `golden_harness.py` 分类型 + 多场团队离线/半在线自动化对比报表（完成率、`capped` 占比、平均轮次/成本、无效轮次降幅）。
+8. **【P1 · #2 剩余】需求前置探测与跨幕素材去重池**
+   - 需求 Agent 在定规划书前自动调用只读素材探测/调研子 Agent，减少空盘规划；
+   - 幕并发团队增加跨幕已用素材去重共享池，杜绝不同幕重复使用同一镜头。
+9. **【P1 · #12 剩余】两阶段动画全面切默认与双角色选模**
+   - 将 `animation_agent.py` 主生成路径切换为默认走两阶段编排（保留单步开关用于 A/B 对比）；
+   - Provider 角色配置支持 `animation_planner` 与 `animation_codegen` 独立绑模；
+   - 为 `text_motion_llm` / `pv_engine` 等其余动画插件补齐 `animation_plan` / `animation_codegen` 能力实现。
+10. **【P1 · #6 剩余】既有 7 个 Agent 旧提示词系统性重构与快照回归**
+    - 对现有主/需求/结构/素材/剪辑/动画/音频/质检 Agent 的历史长提示词做模块化拆段与精简；
+    - 补齐所有 Prompt Builder 运行时捕获快照测试并过 Golden Harness A/B 回归。
+11. **【P1 · #1 剩余】现有内置字幕核心剥离为插件**
+    - 将 `services/subtitle.py` 现有断句、样式生成与 ASS 烧录剥离至默认插件 `plugins/subtitle_builtin/`，核心层只保留薄路由与中立契约；
+    - `render.py` 烧录字幕前改为经 `subtitle_style` 语义能力调用插件渲染（支持卡拉 OK/高级动态字幕热接管）。
