@@ -1217,6 +1217,40 @@ async def patch_plan(
     }
 
 
+@router.patch("/{session_id}/plan/subtitle-chapter")
+async def patch_plan_subtitle_chapter(
+    session_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    """规划书阶段保存字幕与章节设置（仅保存配置，关闭项生产期 0 生成）。"""
+    _require_session_owner(request, session_id)
+    from clipwright.schema.subtitle import ChapterProductionConfig, SubtitleProductionConfig
+
+    patch_payload: dict[str, Any] = {}
+    try:
+        if isinstance(body.get("subtitle_config"), dict):
+            patch_payload["subtitle_config"] = SubtitleProductionConfig.model_validate(
+                body["subtitle_config"]
+            ).model_dump(mode="json")
+        if isinstance(body.get("chapter_config"), dict):
+            patch_payload["chapter_config"] = ChapterProductionConfig.model_validate(
+                body["chapter_config"]
+            ).model_dump(mode="json")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"无效的字幕/章节配置: {exc}") from exc
+
+    updated = await asyncio.to_thread(_service.patch_production_plan, session_id, patch_payload)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Session or production plan not found")
+    return {
+        "session_id": session_id,
+        "subtitle_config": updated.get("subtitle_config"),
+        "chapter_config": updated.get("chapter_config"),
+        "production_plan": updated,
+    }
+
+
 
 
 

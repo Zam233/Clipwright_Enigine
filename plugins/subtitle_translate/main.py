@@ -43,10 +43,35 @@ class SubtitleTranslateTool(BaseTool):
     def __init__(self, engine: str = "llm") -> None:
         self._engine = engine
 
-    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+    async def execute(self, **kwargs: Any) -> Any:
+        from clipwright.schema.tool import ToolExecResult, ToolStatus
+
+        target = str(kwargs.get("target_lang") or "en").strip()
+        source = str(kwargs.get("source_lang") or "").strip()
+        items = kwargs.get("items")
+        if isinstance(items, list):
+            clean = [
+                {"id": str(it.get("id") or idx), "text": str(it.get("text") or "").strip()}
+                for idx, it in enumerate(items)
+                if isinstance(it, dict) and str(it.get("text") or "").strip()
+            ]
+            if not clean:
+                return ToolExecResult(
+                    status=ToolStatus.SUCCESS,
+                    tool_name=self.name,
+                    output={"translations": {}, "count": 0, "target_lang": target},
+                )
+            try:
+                translations = await self._translate_batch(clean, target, source)
+                return ToolExecResult(
+                    status=ToolStatus.SUCCESS,
+                    tool_name=self.name,
+                    output={"translations": translations, "count": len(translations), "target_lang": target},
+                )
+            except Exception as exc:  # noqa: BLE001
+                return ToolExecResult(status=ToolStatus.ERROR, tool_name=self.name, error=str(exc))
+
         text = kwargs.get("text", "")
-        target = kwargs.get("target_lang", "en")
-        source = kwargs.get("source_lang", "")
         if not text:
             return {"success": False, "error": "缺少 text"}
         try:
@@ -55,6 +80,44 @@ class SubtitleTranslateTool(BaseTool):
             return await self._translate_llm(text, target, source)
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    async def _translate_batch(self, items: list[dict[str, str]], target: str, source: str) -> dict[str, str]:
+        import json
+        import re
+
+        if self._engine == "deepl":
+            out: dict[str, str] = {}
+            for it in items:
+                res = await self._translate_deepl(it["text"], target, source)
+                if res.get("success") and res.get("translated"):
+                    out[it["id"]] = str(res["translated"]).strip()
+            return out
+
+        from clipwright.services.llm import LLMService
+
+        llm = LLMService()
+        translations: dict[str, str] = {}
+        chunk_size = 25
+        for start in range(0, len(items), chunk_size):
+            chunk = items[start : start + chunk_size]
+            prompt = (
+                f"Translate each subtitle item below into {target} concisely and naturally for video captions.\n"
+                "Return ONLY valid JSON: {\"items\": [{\"id\": \"...\", \"translated\": \"...\"}]}\n"
+                f"Input:\n{json.dumps(chunk, ensure_ascii=False)}"
+            )
+            raw = await llm.ask(prompt, max_tokens=2500)
+            m = re.search(r"\{[\s\S]*\}", str(raw or ""))
+            if m:
+                parsed = json.loads(m.group(0))
+                for entry in parsed.get("items") or []:
+                    if isinstance(entry, dict) and entry.get("id") and entry.get("translated"):
+                        translations[str(entry["id"])] = str(entry["translated"]).strip()
+            for it in chunk:
+                if it["id"] not in translations:
+                    single = await self._translate_llm(it["text"], target, source)
+                    if single.get("success") and single.get("translated"):
+                        translations[it["id"]] = str(single["translated"]).strip()
+        return translations
 
     async def _translate_llm(self, text: str, target: str, source: str) -> dict:
         from clipwright.services.llm import LLMService

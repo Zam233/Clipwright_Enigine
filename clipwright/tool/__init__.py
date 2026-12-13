@@ -83,6 +83,12 @@ from clipwright.tool.video import (
     VideoThumbnailTool,
     VideoTrimTool,
 )
+from clipwright.tool.subtitle_agent_tools import (
+    ChapterManageTool,
+    SubtitleBatchEditTool,
+    SubtitleConfigUpdateTool,
+    SubtitlePipelineActionTool,
+)
 from clipwright.tool.timeline_insert_image import (
     TimelineInsertImageTool,
     TimelineInsertImagesTool,
@@ -203,6 +209,11 @@ def register_builtin_tools() -> None:
         ReadArtifactTool(),
         # —— 类型规范查询（只读；主 agent 判断"能不能豁免"用）——
         GetTypeSpecTool(),
+        # —— 字幕与章节全能编辑工具（主 Agent / 剪辑 / 音频）——
+        SubtitleConfigUpdateTool(),
+        SubtitleBatchEditTool(),
+        SubtitlePipelineActionTool(),
+        ChapterManageTool(),
     ]
     for tool in tools:
         ToolRegistry.register(tool)

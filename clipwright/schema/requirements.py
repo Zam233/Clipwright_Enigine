@@ -136,6 +136,8 @@ class PlanPatchRequest(BaseModel):
     visual_direction: Optional[VisualDirection] = None
     music_suggestion: Optional[str] = None
     transition_style: Optional[str] = None
+    subtitle_config: Optional[dict[str, Any]] = None
+    chapter_config: Optional[dict[str, Any]] = None
     scene_patches: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -357,6 +359,9 @@ class ProductionPlan(BaseModel):
     #: M3-BE-1：视觉/配色/字体/动效总纲与执行前预估报价
     visual_direction: Optional[VisualDirection] = None
     quote: Optional[PlanQuote] = None
+    #: 字幕与章节设置（规划书定调；关闭项生产阶段零生成）
+    subtitle_config: Optional[dict[str, Any]] = None
+    chapter_config: Optional[dict[str, Any]] = None
     #: v1.2：结构化规划（存在时优先于 scenes 的即席结构）
     plan: Optional[dict[str, Any]] = None
     #: 展示 spec 容器（只做展示，确认与执行仍以 plan / markdown 为准）

@@ -49,11 +49,25 @@ def proofread_against_script(
             ref_sentence = ref_lines[best_pos]
             ref_idx = best_pos + 1
             if ref_sentence != asr_text:
+                sm = difflib.SequenceMatcher(None, asr_text, ref_sentence)
+                diffs: list[dict[str, str]] = []
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag == "equal":
+                        diffs.append({"type": "equal", "text": asr_text[i1:i2]})
+                    elif tag == "delete":
+                        diffs.append({"type": "delete", "text": asr_text[i1:i2]})
+                    elif tag == "insert":
+                        diffs.append({"type": "insert", "text": ref_sentence[j1:j2]})
+                    elif tag == "replace":
+                        diffs.append({"type": "delete", "text": asr_text[i1:i2]})
+                        diffs.append({"type": "insert", "text": ref_sentence[j1:j2]})
                 corrections.append({
                     "index": idx,
+                    "clip_id": str(seg.get("clip_id") or seg.get("id") or ""),
                     "before": asr_text,
                     "after": ref_sentence,
                     "similarity": round(best_ratio, 3),
+                    "diffs": diffs,
                 })
                 item["text"] = ref_sentence
                 item["proofread"] = True

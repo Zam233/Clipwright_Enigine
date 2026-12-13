@@ -11,6 +11,11 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from clipwright.schema.subtitle import (
+    ChapterProductionConfig,
+    SubtitleFeatureState,
+    SubtitleProductionConfig,
+)
 from clipwright.utils.timebase import (
     TICKS_PER_SECOND,
     FrameRate,
@@ -337,6 +342,18 @@ class Timeline(BaseModel):
     tracks: list[Track] = Field(default_factory=list)
     markers: list[TimelineMarker] = Field(default_factory=list, description="时间轴标记列表（M8）")
     scenes: list[TimelineSceneSpan] = Field(default_factory=list, description="一等幕/场景区间列表（M1）")
+    subtitle_config: SubtitleProductionConfig = Field(
+        default_factory=SubtitleProductionConfig,
+        description="全局字幕生产配置（总开关/样式/双语/关键词高亮/逐字高亮）",
+    )
+    chapter_config: ChapterProductionConfig = Field(
+        default_factory=ChapterProductionConfig,
+        description="全局章节标签与章节卡配置",
+    )
+    subtitle_feature_state: SubtitleFeatureState = Field(
+        default_factory=SubtitleFeatureState,
+        description="字幕与章节惰性按需生成及永久留存状态账本",
+    )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="时间线扩展元数据（如 target_loudness_lufs → 渲染响度归一目标）")

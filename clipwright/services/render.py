@@ -3910,16 +3910,25 @@ async def resolve_subtitle_burn_style(
     plan: Optional[dict[str, Any]] = None,
     scene_id: Optional[str] = None,
     style_overrides: Optional[dict[str, Any]] = None,
+    subtitle_config: Optional[dict[str, Any]] = None,
+    chapter_config: Optional[dict[str, Any]] = None,
+    play_res_x: int = 1920,
+    play_res_y: int = 1080,
     degradations: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """R3-BE-2（#1）：渲染期字幕烧录插件钩子。
+    """R3-BE-2（#1）+ 全链路字幕烧录插件钩子。
 
-    通过语义能力 `subtitle_style` 解析当前最高优先级插件（默认 `subtitle_builtin`，
-    可被第三方高优先级插件热接管）；当能力缺失时如实记入 `degradations` 并跳过字幕烧录，
-    保证核心无字幕视频轨正常导出不崩溃（不变量 #12/#19）。
+    - 若 `subtitle_config.enabled == False` 且未开启章节标签，直接跳过烧录（保留字幕数据不销毁）；
+    - 通过语义能力 `subtitle_style` 解析当前最高优先级插件（默认 `subtitle_builtin`，可被第三方插件热接管）；
+    - 能力缺失时如实记入 `degradations` 并跳过字幕烧录，保证核心无字幕视频轨正常导出不崩溃。
     """
     from clipwright.schema.tool import ToolStatus
     from clipwright.tool import capabilities
+
+    sub_cfg = dict(subtitle_config or {})
+    chap_cfg = dict(chapter_config or {})
+    if sub_cfg.get("enabled") is False and not (chap_cfg.get("chapter_tag_enabled") and chap_cfg.get("chapters")):
+        return {"available": True, "skipped": True, "reason": "subtitles_disabled", "ass_content": ""}
 
     tool = capabilities.resolve("subtitle_style")
     if tool is None:
@@ -3939,6 +3948,10 @@ async def resolve_subtitle_burn_style(
         plan=plan,
         scene_id=scene_id,
         style_overrides=style_overrides,
+        subtitle_config=subtitle_config,
+        chapter_config=chapter_config,
+        play_res_x=play_res_x,
+        play_res_y=play_res_y,
     )
     if getattr(res, "status", None) != ToolStatus.SUCCESS:
         entry = {

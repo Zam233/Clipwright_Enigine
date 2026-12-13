@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
+_SPLIT_SENTENCE_RE = re.compile(r"(?<=[。！？!?；;\n])")
+_SPLIT_PUNCT_RE = re.compile(r"(?<=[。！？!?；;，,、\n])")
 
 
 def segment_script_text(
@@ -14,14 +15,16 @@ def segment_script_text(
     total_duration_sec: float = 0.0,
     max_chars_per_line: int = 20,
     start_offset_sec: float = 0.0,
+    split_mode: str = "punctuation",
 ) -> list[dict[str, Any]]:
     """按中英文标点与行宽切分文稿并按字数比例分配基础时间戳。"""
     raw = str(text or "").strip()
     if not raw:
         return []
     limit = max(6, int(max_chars_per_line or 20))
+    splitter = _SPLIT_SENTENCE_RE if str(split_mode or "").lower() == "sentence" else _SPLIT_PUNCT_RE
     chunks: list[str] = []
-    for part in _SPLIT_RE.split(raw):
+    for part in splitter.split(raw):
         cleaned = part.strip()
         if not cleaned:
             continue
