@@ -883,6 +883,110 @@ async def proofread_timeline_captions(
     }
 
 
+async def sync_plan_enabled_features(
+    timeline: Timeline,
+    *,
+    project_id: str,
+    plan: Optional[dict[str, Any]] = None,
+    script_text: str = "",
+    audio_path: str = "",
+) -> dict[str, Any]:
+    """初始生产期严格按规划书开关执行：关闭项 0 调用并标 not_generated，开启项实时生成落盘。"""
+    plan_dict = plan if isinstance(plan, dict) else {}
+    sub_raw = plan_dict.get("subtitle_config")
+    chap_raw = plan_dict.get("chapter_config")
+    if isinstance(sub_raw, dict):
+        timeline.subtitle_config = SubtitleProductionConfig.model_validate(
+            {**timeline.subtitle_config.model_dump(mode="json"), **sub_raw}
+        )
+    if isinstance(chap_raw, dict):
+        timeline.chapter_config = ChapterProductionConfig.model_validate(
+            {**timeline.chapter_config.model_dump(mode="json"), **chap_raw}
+        )
+
+    actions: list[dict[str, Any]] = []
+    skipped: list[str] = []
+
+    sub_on = should_generate_subtitle_feature(plan_dict, "subtitles")
+    if sub_on:
+        if iter_caption_clips(timeline):
+            timeline.subtitle_feature_state.subtitles = SubtitleFeatureRecord(
+                status="ready",
+                generated_at=_now_iso(),
+                count=len(iter_caption_clips(timeline)),
+                source="initial_pipeline",
+            )
+        else:
+            try:
+                r = await ensure_subtitle_feature(
+                    timeline,
+                    project_id=project_id,
+                    feature="subtitles",
+                    script_text=script_text,
+                    audio_path=audio_path,
+                    plan=plan_dict,
+                )
+                actions.append(r.to_dict())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("初始生产字幕生成跳过: %s", exc)
+    else:
+        timeline.subtitle_feature_state.subtitles = SubtitleFeatureRecord(status="not_generated")
+        skipped.append("subtitles")
+
+    bi_lang = str(timeline.subtitle_config.bilingual_lang or "off")
+    if sub_on and bi_lang != "off" and should_generate_subtitle_feature(plan_dict, "bilingual"):
+        try:
+            r = await ensure_subtitle_feature(
+                timeline, project_id=project_id, feature="bilingual", lang=bi_lang, plan=plan_dict,
+            )
+            actions.append(r.to_dict())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("初始生产双语字幕跳过(%s): %s", bi_lang, exc)
+    else:
+        skipped.append("bilingual")
+
+    if sub_on and timeline.subtitle_config.keyword_highlight and should_generate_subtitle_feature(plan_dict, "keyword_highlight"):
+        try:
+            r = await ensure_subtitle_feature(
+                timeline, project_id=project_id, feature="keyword_highlight", plan=plan_dict,
+            )
+            actions.append(r.to_dict())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("初始生产关键词高亮跳过: %s", exc)
+    else:
+        if timeline.subtitle_feature_state.keyword_highlight.status != "ready":
+            timeline.subtitle_feature_state.keyword_highlight = SubtitleFeatureRecord(status="not_generated")
+        skipped.append("keyword_highlight")
+
+    if sub_on and timeline.subtitle_config.word_highlight and should_generate_subtitle_feature(plan_dict, "word_highlight"):
+        try:
+            r = await ensure_subtitle_feature(
+                timeline, project_id=project_id, feature="word_highlight", audio_path=audio_path, plan=plan_dict,
+            )
+            actions.append(r.to_dict())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("初始生产逐字高亮跳过: %s", exc)
+    else:
+        if timeline.subtitle_feature_state.word_highlight.status != "ready":
+            timeline.subtitle_feature_state.word_highlight = SubtitleFeatureRecord(status="not_generated")
+        skipped.append("word_highlight")
+
+    if should_generate_subtitle_feature(plan_dict, "chapters"):
+        try:
+            r = await ensure_subtitle_feature(
+                timeline, project_id=project_id, feature="chapters", plan=plan_dict,
+            )
+            actions.append(r.to_dict())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("初始生产章节结构跳过: %s", exc)
+    else:
+        if timeline.subtitle_feature_state.chapters.status != "ready":
+            timeline.subtitle_feature_state.chapters = SubtitleFeatureRecord(status="not_generated")
+        skipped.append("chapters")
+
+    return {"actions": actions, "skipped": skipped}
+
+
 async def resegment_timeline_captions(
     timeline: Timeline,
     *,
@@ -890,7 +994,7 @@ async def resegment_timeline_captions(
     split_mode: str = "punctuation",
     apply: bool = False,
 ) -> dict[str, Any]:
-    """按标点与最大字数重切当前字幕轨（支持预览与写回）。"""
+    """按标点与最大字数重切当前字幕轨（优先基于已有 words[] 精确映射起止时间，支持预览与写回）。"""
     clips = iter_caption_clips(timeline)
     if not clips:
         return {"before_count": 0, "after_count": 0, "segments": [], "clips": []}
@@ -899,12 +1003,18 @@ async def resegment_timeline_captions(
     first_start = float(clips[0].start_sec)
     last_end = max(float(c.start_sec) + float(c.duration_sec) for c in clips)
     limit = int(max_chars_per_line or timeline.subtitle_config.max_chars_per_line or 18)
+    collected_words: list[dict[str, Any]] = []
+    for c in clips:
+        wlist = (c.metadata or {}).get("words")
+        if isinstance(wlist, list):
+            collected_words.extend(w for w in wlist if isinstance(w, dict))
     raw = await tool.execute(
         text=full_text,
         total_duration_sec=max(0.5, last_end - first_start),
         max_chars_per_line=limit,
         start_offset_sec=first_start,
         split_mode=split_mode,
+        words=collected_words or None,
     )
     out = _extract_tool_output(raw, "subtitle_segment")
     segments = list(out.get("segments") or [])
@@ -917,6 +1027,9 @@ async def resegment_timeline_captions(
                 continue
             s = max(0.0, float(seg.get("start_sec", 0.0) or 0.0))
             e = float(seg.get("end_sec", s + 0.5) or (s + 0.5))
+            meta: dict[str, Any] = {"source_text_hash": caption_text_hash(txt)}
+            if isinstance(seg.get("words"), list) and seg["words"]:
+                meta["words"] = list(seg["words"])
             rebuilt.append(
                 Clip(
                     id=f"cap_{uuid.uuid4().hex[:8]}_{idx}",
@@ -926,7 +1039,7 @@ async def resegment_timeline_captions(
                     start_sec=round(s, 3),
                     duration_sec=round(max(0.2, e - s), 3),
                     text=txt,
-                    metadata={"source_text_hash": caption_text_hash(txt)},
+                    metadata=meta,
                 )
             )
         track.clips = rebuilt
@@ -947,7 +1060,7 @@ async def realign_timeline_captions(
     """对当前字幕轨执行词级强对轴与单调无重叠修复。"""
     clips = iter_caption_clips(timeline)
     if not clips:
-        return {"aligned_count": 0, "max_drift_sec": 0.0, "drift_within_limit": True, "clips": []}
+        return {"aligned_count": 0, "fixed_count": 0, "max_drift_sec": 0.0, "drift_within_limit": True, "clips": []}
     tool = _resolve_required_tool("subtitle_align")
     segs = [
         {
@@ -975,6 +1088,7 @@ async def realign_timeline_captions(
         c.metadata = meta
     return {
         "aligned_count": len(clips),
+        "fixed_count": int(out.get("fixed_count", 0) or 0),
         "max_drift_sec": float(out.get("max_drift_sec", 0.0) or 0.0),
         "drift_within_limit": bool(out.get("drift_within_limit", True)),
         "clips": [c.model_dump(mode="json") for c in iter_caption_clips(timeline)],

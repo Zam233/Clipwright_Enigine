@@ -1258,8 +1258,71 @@ class RenderService:
 
         # 软字幕模式——caption 类烧入滤镜剔除（字幕走 mov_text 轨封装），
         # TEXT/动画类覆盖物仍烧入
-        if soft_subtitle_srt and Path(soft_subtitle_srt).exists():
+        _soft_sub_active = bool(soft_subtitle_srt and Path(soft_subtitle_srt).exists())
+        if _soft_sub_active:
             text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
+
+        # 全链路字幕与章节生产烧录（PRD §4.1）：
+        # - 读取 timeline.subtitle_config 与 timeline.chapter_config；
+        # - enabled=False 时跳过全部字幕烧录（绝不删轨道数据）；
+        # - 开启字幕或章节标签/章节卡时，由 resolve_subtitle_burn_style + 章节卡统一烧录，
+        #   并从旧 text_overlays 剔除 caption 防止双烧。
+        _raw_sub_cfg = getattr(timeline, "subtitle_config", None)
+        _raw_chap_cfg = getattr(timeline, "chapter_config", None)
+        _sub_cfg_dict = (
+            _raw_sub_cfg.model_dump(mode="json")
+            if hasattr(_raw_sub_cfg, "model_dump")
+            else (dict(_raw_sub_cfg) if isinstance(_raw_sub_cfg, dict) else {})
+        )
+        _chap_cfg_dict = (
+            _raw_chap_cfg.model_dump(mode="json")
+            if hasattr(_raw_chap_cfg, "model_dump")
+            else (dict(_raw_chap_cfg) if isinstance(_raw_chap_cfg, dict) else {})
+        )
+        _sub_enabled = _sub_cfg_dict.get("enabled", True) is not False
+        if not _sub_enabled:
+            text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
+
+        _prod_caption_segments: list[dict[str, Any]] = []
+        if _sub_enabled and not _soft_sub_active:
+            for _tr in getattr(timeline, "tracks", []) or []:
+                for _cl in getattr(_tr, "clips", []) or []:
+                    _k = str(getattr(_cl, "kind", ""))
+                    _cm = dict(getattr(_cl, "metadata", {}) or {})
+                    if _k == "caption" or _cm.get("category") == "caption":
+                        if getattr(_cl, "enabled", True) is False:
+                            continue
+                        _txt = str(getattr(_cl, "text", "") or "").strip()
+                        if not _txt:
+                            continue
+                        _s = float(getattr(_cl, "start_sec", 0.0) or 0.0)
+                        _d = float(getattr(_cl, "duration_sec", 0.0) or 0.0)
+                        if _d <= 0:
+                            continue
+                        _prod_caption_segments.append({
+                            "clip_id": str(getattr(_cl, "id", "")),
+                            "start_sec": _s,
+                            "end_sec": _s + _d,
+                            "text": _txt,
+                            "metadata": _cm,
+                            "bilingual": _cm.get("bilingual"),
+                            "keywords": _cm.get("keywords"),
+                            "words": _cm.get("words"),
+                        })
+            _prod_caption_segments.sort(key=lambda item: float(item.get("start_sec", 0.0)))
+
+        _has_chapter_overlay = bool(
+            (_chap_cfg_dict.get("chapter_tag_enabled") or _chap_cfg_dict.get("chapter_card_enabled"))
+            and _chap_cfg_dict.get("chapters")
+        )
+        _subtitle_burn_spec: Optional[dict[str, Any]] = None
+        if (_prod_caption_segments and _sub_cfg_dict) or _has_chapter_overlay:
+            text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
+            _subtitle_burn_spec = {
+                "segments": _prod_caption_segments,
+                "subtitle_config": _sub_cfg_dict,
+                "chapter_config": _chap_cfg_dict,
+            }
 
         if progress_callback:
             # Bug4：prepare 从 0 起步，保证全阶段进度单调不减（trim 阶段从 0→50）。
@@ -1311,7 +1374,7 @@ class RenderService:
                                                       encoder, preset, progress_callback,
                                                       width=width, height=height)
 
-            # 漂移校正（R1）：文本/MG/PIP 的 start_sec 都要按 xfade 累计漂移前移，
+            # 漂移校正（R1）：文本/MG/PIP/生产字幕 的 start_sec 都要按 xfade 累计漂移前移，
             # 且必须在本轮合成之前完成。音频段的漂移在下面单独处理（缓存命中同样需要）。
             if _r1_seg_shifts:
                 for _group in (text_overlays, overlay_segments, hf_ov_local):
@@ -1319,6 +1382,14 @@ class RenderService:
                         _fixed = _r1_correct(_item.get("start_sec", 0))
                         if _fixed is not None:
                             _item["start_sec"] = _fixed
+                if _subtitle_burn_spec:
+                    for _seg in _subtitle_burn_spec.get("segments") or []:
+                        _s_orig = float(_seg.get("start_sec", 0.0) or 0.0)
+                        _dur = max(0.05, float(_seg.get("end_sec", _s_orig) or _s_orig) - _s_orig)
+                        _fixed = _r1_correct(_s_orig)
+                        if _fixed is not None:
+                            _seg["start_sec"] = _fixed
+                            _seg["end_sec"] = round(_fixed + _dur, 3)
 
             # 合成顺序（video-use 硬规则 1：字幕/文字必须在所有 overlay 之后）：
             # 图解 + MG 动画 → 画中画 → 文本/字幕。旧的顺序把文字烧在中途，
@@ -1326,6 +1397,7 @@ class RenderService:
             final_video = await self._compose_video_stages(
                 final_video, text_overlays, hf_ov_local, overlay_segments,
                 encoder, preset, width, height, fps, progress_callback,
+                subtitle_burn_spec=_subtitle_burn_spec,
             )
 
         # 音频段漂移校正（缓存命中路径同样需要：音频在视频阶段之后混入）
@@ -2604,12 +2676,13 @@ class RenderService:
     # ── M2: concat + text 合并 ────────────────────
 
     async def _compose_video_stages(self, video, text_overlays, hf_ov_local, overlay_segments,
-                                    encoder, preset, width, height, fps, progress_callback=None):
+                                    encoder, preset, width, height, fps, progress_callback=None,
+                                    subtitle_burn_spec: Optional[dict[str, Any]] = None):
         """视频合成阶段的**固定顺序**（唯一入口，防止顺序被改回去）。
 
         1. 图解 + MG 动画（HyperFrames）
         2. 画中画
-        3. 文本/字幕（**最后**）
+        3. 文本/字幕与章节叠层（**最后**）
 
         依据 browser-use/video-use 的硬规则 1：「字幕/文字必须在所有 overlay 之后」——
         否则 overlay 会盖住字幕（静默失败：成片里字幕被动画遮住且无任何日志）。
@@ -2627,6 +2700,76 @@ class RenderService:
             video = await self._apply_text_concat(video, text_overlays, encoder, preset,
                                                   progress_callback, width=width, height=height,
                                                   progress_base=95.0)
+        if video and subtitle_burn_spec:
+            video = await self._apply_production_subtitles_and_chapters(
+                video, subtitle_burn_spec, encoder, preset,
+                width=width, height=height, progress_callback=progress_callback,
+            )
+        return video
+
+    async def _apply_production_subtitles_and_chapters(
+        self,
+        video: str,
+        spec: dict[str, Any],
+        encoder: str,
+        preset: str,
+        *,
+        width: int = 1920,
+        height: int = 1080,
+        progress_callback=None,
+    ) -> str:
+        """通过语义能力 `subtitle_style` 烧录完整生产字幕（双语/关键词/逐字/位置偏移/章节标签）与章节过渡卡。"""
+        segs = list(spec.get("segments") or [])
+        sub_cfg = dict(spec.get("subtitle_config") or {})
+        chap_cfg = dict(spec.get("chapter_config") or {})
+
+        res = await resolve_subtitle_burn_style(
+            segs,
+            subtitle_config=sub_cfg,
+            chapter_config=chap_cfg,
+            play_res_x=int(width),
+            play_res_y=int(height),
+        )
+        ass_content = str(res.get("ass_content") or "")
+
+        # 章节过渡卡（chapter_card_enabled == True 且 chapters 非空）
+        if chap_cfg.get("chapter_card_enabled") and chap_cfg.get("chapters"):
+            ass_content = inject_chapter_cards_into_ass(
+                ass_content,
+                chap_cfg.get("chapters") or [],
+                play_res_x=int(width),
+                play_res_y=int(height),
+                font_family=str(sub_cfg.get("font_family") or "Noto Sans SC"),
+            )
+
+        if not ass_content.strip():
+            return video
+
+        ass_path = self._work_dir / "production_subtitles.ass"
+        ass_path.write_text(ass_content, encoding="utf-8")
+        try:
+            ass_arg = ass_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+            if " " in ass_arg:
+                ass_arg = f"'{ass_arg}'"
+        except ValueError:
+            _abs = ass_path.resolve().as_posix().replace(":", r"\:")
+            ass_arg = f"'{_abs}'"
+
+        out = str(self._work_dir / f"prod_sub.{_current_ext()}")
+        if progress_callback:
+            await progress_callback("text", 96.5, "烧录生产字幕与章节叠层")
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", video,
+            "-vf", f"ass={ass_arg}",
+            *_encoder_stage_args(encoder, preset),
+            "-c:a", "copy", out,
+        ]
+        r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
+        if r.returncode == 0 and _is_valid_video(out, require_streams=True):
+            return out
+        err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
+        self._final_ffmpeg_log.append(f"生产字幕烧录失败: {err_tail[:200]}")
+        logger.warning("生产字幕与章节烧录失败，回退无烧录视频: %s", err_tail[:200])
         return video
 
     async def _apply_text_concat(self, video, overlays, encoder, preset, progress_callback=None,
@@ -3901,6 +4044,106 @@ class RenderService:
         if self._work_dir.exists():
             shutil.rmtree(self._work_dir, ignore_errors=True)
         self._work_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _fmt_ass_ts(sec: float) -> str:
+    s = max(0.0, float(sec or 0.0))
+    h = int(s // 3600)
+    m = int((s % 3600) // 60)
+    rem = s % 60
+    whole = int(rem)
+    cs = min(99, int(round((rem - whole) * 100)))
+    return f"{h}:{m:02d}:{whole:02d}.{cs:02d}"
+
+
+def inject_chapter_cards_into_ass(
+    ass_content: str,
+    chapters: list[dict[str, Any]],
+    *,
+    play_res_x: int = 1920,
+    play_res_y: int = 1080,
+    font_family: str = "Noto Sans SC",
+) -> str:
+    """将章节过渡卡（Style: ChapterCard + 半透明矢量底板）注入 ASS 文档。
+
+    - 若已有 ASS 文档，则追加样式定义与 Dialogue 行；
+    - 若原 ASS 为空（例如字幕总开关关闭但章节卡开启），自动生成完整最小 ASS 头。
+    """
+    valid_chapters: list[dict[str, Any]] = []
+    for idx, ch in enumerate(chapters or []):
+        if not isinstance(ch, dict):
+            continue
+        title = str(ch.get("title") or "").strip()
+        if not title:
+            continue
+        start = max(0.0, float(ch.get("start_sec", 0.0) or 0.0))
+        dur = float(ch.get("card_duration_sec", 2.2) or 0.0)
+        if dur <= 0:
+            continue
+        valid_chapters.append({
+            "index": int(ch.get("index", idx) or idx),
+            "title": title,
+            "start_sec": start,
+            "end_sec": start + dur,
+        })
+    if not valid_chapters:
+        return ass_content
+
+    title_size = max(44, round(play_res_y * 0.068))
+    card_style = (
+        f"Style: ChapterCard,{font_family},{title_size},&H00FFFFFF,&H00FFFFFF,"
+        f"&H20000000,&H60000000,-1,0,0,0,100,100,1.5,0,1,3,2,5,80,80,40,1"
+    )
+    bg_style = (
+        f"Style: ChapterCardBg,{font_family},20,&H380A0F14,&H380A0F14,"
+        f"&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1"
+    )
+
+    events: list[str] = []
+    for ch in valid_chapters:
+        st = _fmt_ass_ts(ch["start_sec"])
+        en = _fmt_ass_ts(ch["end_sec"])
+        num_label = f"CHAPTER {ch['index'] + 1:02d}"
+        safe_title = ch["title"].replace("{", "(").replace("}", ")").replace("\n", r"\N")
+        # 全屏半透明底板（Layer 2）+ 居中章节编号与标题（Layer 3）
+        events.append(
+            f"Dialogue: 2,{st},{en},ChapterCardBg,,0,0,0,,"
+            f"{{\\pos(0,0)\\fad(250,250)\\p1}}m 0 0 l {play_res_x} 0 l {play_res_x} {play_res_y} l 0 {play_res_y}{{\\p0}}"
+        )
+        events.append(
+            f"Dialogue: 3,{st},{en},ChapterCard,,0,0,0,,"
+            f"{{\\fad(250,250)}}{{\\fs{max(22, round(title_size * 0.42))}\\c&H0080DE4A&}}{num_label}{{\\r}}\\N{safe_title}"
+        )
+
+    base = str(ass_content or "").strip()
+    if not base:
+        return "\n".join([
+            "[Script Info]",
+            "ScriptType: v4.00+",
+            f"PlayResX: {play_res_x}",
+            f"PlayResY: {play_res_y}",
+            "WrapStyle: 2",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+            "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+            bg_style,
+            card_style,
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            *events,
+            "",
+        ])
+
+    # 已有 ASS：注入样式行（在 [Events] 前）和 Dialogue 行（在末尾）
+    if "Style: ChapterCard," not in base:
+        if "[Events]" in base:
+            base = base.replace("[Events]", f"{bg_style}\n{card_style}\n\n[Events]", 1)
+        else:
+            base = base + f"\n{bg_style}\n{card_style}\n"
+    return base.rstrip() + "\n" + "\n".join(events) + "\n"
 
 
 async def resolve_subtitle_burn_style(

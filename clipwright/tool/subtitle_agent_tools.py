@@ -36,9 +36,62 @@ def _load_project_timeline(project_id: str) -> tuple[Optional[dict[str, Any]], O
     return proj, tl, None
 
 
-def _save_project_timeline(project_id: str, proj: dict[str, Any], timeline: Timeline) -> None:
+def _resolve_active_task_id(project_id: str, explicit_task_id: str = "") -> str:
+    tid = str(explicit_task_id or "").strip()
+    if tid:
+        return tid
+    try:
+        from clipwright.services import agent_kernel as _ak
+        for cand_id, task in reversed(list(getattr(_ak, "_TASKS", {}).items())):
+            ctx = getattr(task, "context", None)
+            extra = getattr(ctx, "extra_params", {}) if ctx is not None else {}
+            task_pid = str(
+                getattr(task, "project_id", "")
+                or (extra.get("project_id") if isinstance(extra, dict) else "")
+                or ""
+            ).strip()
+            if task_pid == project_id:
+                return str(cand_id)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _save_project_timeline(
+    project_id: str,
+    proj: dict[str, Any],
+    timeline: Timeline,
+    *,
+    task_id: str = "",
+    tool_name: str = "subtitle_tool",
+) -> None:
     proj["timeline"] = timeline.model_dump(mode="json")
     ProjectManager().save(project_id, proj)
+
+    # 推送既有 `artifact` (kind="timeline") 事件，让编辑器 SSE 实时热刷新时间轴与画布（PRD §5）
+    resolved_tid = _resolve_active_task_id(project_id, task_id)
+    if resolved_tid:
+        try:
+            from clipwright.services.task_events import emit
+
+            tracks = len(timeline.tracks or [])
+            clips = sum(len(t.clips or []) for t in (timeline.tracks or []))
+            emit(
+                resolved_tid,
+                "artifact",
+                f"字幕工具 {tool_name} 已更新项目 {project_id} 时间线（{tracks} 轨 / {clips} 片段）",
+                {
+                    "kind": "timeline",
+                    "project_id": project_id,
+                    "tracks": tracks,
+                    "clips": clips,
+                    "incremental": True,
+                    "source": tool_name,
+                },
+                span="tool",
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _extract_project_context(proj: dict[str, Any]) -> tuple[str, str, Optional[dict[str, Any]]]:
@@ -116,7 +169,7 @@ class SubtitleConfigUpdateTool(BaseTool):
                 audio_path=audio_path,
                 plan=plan,
             )
-            _save_project_timeline(project_id, proj, tl)
+            _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
             return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=res)
         except SubtitleCapabilityUnavailableError as exc:
             return ToolExecResult(status=ToolStatus.NOT_FOUND, tool_name=self.name, error=str(exc))
@@ -168,7 +221,7 @@ class SubtitleBatchEditTool(BaseTool):
                 dry_run=dry_run,
             )
             if not dry_run:
-                _save_project_timeline(project_id, proj, tl)
+                _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
             return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=res)
         except Exception as exc:  # noqa: BLE001
             return ToolExecResult(status=ToolStatus.ERROR, tool_name=self.name, error=str(exc))
@@ -216,14 +269,14 @@ class SubtitlePipelineActionTool(BaseTool):
                 ref = str(kwargs.get("reference_script") or script_text)
                 res = await sp.proofread_timeline_captions(tl, reference_script=ref, apply=apply_flag)
                 if apply_flag and res.get("applied_count", 0) > 0:
-                    _save_project_timeline(project_id, proj, tl)
+                    _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=res)
             if action == "realign":
                 res = await sp.realign_timeline_captions(
                     tl,
                     max_scene_drift_sec=float(kwargs.get("max_scene_drift_sec", 0.15) or 0.15),
                 )
-                _save_project_timeline(project_id, proj, tl)
+                _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=res)
             if action == "resegment":
                 res = await sp.resegment_timeline_captions(
@@ -233,7 +286,7 @@ class SubtitlePipelineActionTool(BaseTool):
                     apply=apply_flag,
                 )
                 if apply_flag:
-                    _save_project_timeline(project_id, proj, tl)
+                    _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=res)
             if action == "import":
                 res = await sp.import_timeline_captions(
@@ -242,7 +295,7 @@ class SubtitlePipelineActionTool(BaseTool):
                     fmt=str(kwargs.get("format") or "auto"),
                     mode=str(kwargs.get("mode") or "replace"),
                 )
-                _save_project_timeline(project_id, proj, tl)
+                _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=res)
             if action == "export":
                 res = await sp.export_timeline_captions(
@@ -297,7 +350,7 @@ class ChapterManageTool(BaseTool):
                 )
             if action == "auto_generate":
                 res = await sp.ensure_subtitle_feature(tl, project_id=project_id, feature="chapters", force=True, plan=plan)
-                _save_project_timeline(project_id, proj, tl)
+                _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(
                     status=ToolStatus.SUCCESS,
                     tool_name=self.name,
@@ -309,7 +362,7 @@ class ChapterManageTool(BaseTool):
                 for item in incoming:
                     by_id[item.id] = item
                 tl.chapter_config.chapters = sorted(by_id.values(), key=lambda c: (c.start_sec, c.index))
-                _save_project_timeline(project_id, proj, tl)
+                _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(
                     status=ToolStatus.SUCCESS,
                     tool_name=self.name,
@@ -318,7 +371,7 @@ class ChapterManageTool(BaseTool):
             if action == "delete":
                 drop = set(str(x) for x in (kwargs.get("chapter_ids") or []))
                 tl.chapter_config.chapters = [c for c in tl.chapter_config.chapters if c.id not in drop]
-                _save_project_timeline(project_id, proj, tl)
+                _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(
                     status=ToolStatus.SUCCESS,
                     tool_name=self.name,
@@ -334,7 +387,7 @@ class ChapterManageTool(BaseTool):
                     tl.chapter_config = ChapterProductionConfig.model_validate(
                         {**tl.chapter_config.model_dump(mode="json"), **patch}
                     )
-                    _save_project_timeline(project_id, proj, tl)
+                    _save_project_timeline(project_id, proj, tl, task_id=str(kwargs.get("task_id") or ""), tool_name=self.name)
                 return ToolExecResult(
                     status=ToolStatus.SUCCESS,
                     tool_name=self.name,

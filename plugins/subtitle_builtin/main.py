@@ -89,6 +89,7 @@ class SubtitleSegmentTool(BaseTool):
         max_chars_per_line: int = 20,
         start_offset_sec: float = 0.0,
         split_mode: str = "punctuation",
+        words: list[dict[str, Any]] | None = None,
         **_kwargs: Any,
     ) -> ToolExecResult:
         segs = segment_script_text(
@@ -97,6 +98,7 @@ class SubtitleSegmentTool(BaseTool):
             max_chars_per_line=max_chars_per_line,
             start_offset_sec=start_offset_sec,
             split_mode=split_mode,
+            words=words,
         )
         return ToolExecResult(status=ToolStatus.SUCCESS, output={"segments": segs, "count": len(segs)})
 

@@ -303,3 +303,106 @@ async def test_master_agent_subtitle_tools_end_to_end(monkeypatch: pytest.Monkey
         assert r_tog.output["chapter_tag_enabled"] is True
     finally:
         ToolRegistry.unregister_by_plugin("subtitle_builtin")
+
+
+@pytest.mark.asyncio
+async def test_sync_plan_enabled_features_respects_plan_toggles():
+    """#1 规划书门控：关闭项 0 调用并标 not_generated，开启项自动同步落盘。"""
+    from clipwright.services import subtitle_production as sp
+
+    tl = _sample_timeline()
+    plan_off = {
+        "subtitle_config": {"enabled": False, "bilingual_lang": "off", "keyword_highlight": False},
+        "chapter_config": {"chapter_tag_enabled": False, "chapter_card_enabled": False},
+    }
+    res = await sp.sync_plan_enabled_features(tl, project_id="p_plan_off", plan=plan_off)
+    assert tl.subtitle_config.enabled is False
+    assert tl.subtitle_feature_state.subtitles.status == "not_generated"
+    assert "subtitles" in res["skipped"]
+    assert "bilingual" in res["skipped"]
+    assert "keyword_highlight" in res["skipped"]
+    assert "chapters" in res["skipped"]
+    assert res["actions"] == []
+
+
+def test_inject_chapter_cards_into_ass_standalone_and_merged():
+    """#2 成片渲染章节过渡卡：字幕关闭仍可单独渲染章节卡，开启时合并注入。"""
+    from clipwright.services.render import inject_chapter_cards_into_ass
+
+    chapters = [
+        {"id": "ch_1", "index": 0, "title": "第一章 核心拆解", "start_sec": 0.0, "end_sec": 30.0, "card_duration_sec": 2.2},
+    ]
+    standalone = inject_chapter_cards_into_ass("", chapters, play_res_x=1920, play_res_y=1080)
+    assert "Style: ChapterCard," in standalone
+    assert "Style: ChapterCardBg," in standalone
+    assert "CHAPTER 01" in standalone
+    assert "第一章 核心拆解" in standalone
+
+    merged = inject_chapter_cards_into_ass(
+        "[Script Info]\nPlayResX: 1920\n\n[V4+ Styles]\nStyle: Default,Arial,48\n\n[Events]\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hi\n",
+        chapters,
+    )
+    assert "Style: Default," in merged
+    assert "Style: ChapterCard," in merged
+    assert "第一章 核心拆解" in merged
+
+
+def test_segmenter_word_remapping_and_align_fixed_count():
+    """#8 插件细节：按标点重切优先映射 words[] 精确时间戳；对轴返回 fixed_count。"""
+    from plugins.subtitle_align.align import align_segments_with_words
+    from plugins.subtitle_builtin.segmenter import segment_script_text
+
+    words = [
+        {"word": "你好", "start_sec": 0.0, "end_sec": 0.6},
+        {"word": "世界，", "start_sec": 0.6, "end_sec": 1.3},
+        {"word": "今天", "start_sec": 1.5, "end_sec": 2.1},
+        {"word": "真棒。", "start_sec": 2.1, "end_sec": 3.0},
+    ]
+    segs = segment_script_text("你好世界，今天真棒。", max_chars_per_line=10, split_mode="punctuation", words=words)
+    assert len(segs) == 2
+    assert segs[0]["start_sec"] == 0.0
+    assert segs[0]["end_sec"] == 1.3
+    assert len(segs[0]["words"]) == 2
+    assert segs[1]["start_sec"] == 1.5
+    assert segs[1]["end_sec"] == 3.0
+
+    aligned = align_segments_with_words([
+        {"start_sec": 0.0, "end_sec": 2.0, "text": "A"},
+        {"start_sec": 1.5, "end_sec": 3.0, "text": "B"},  # overlaps -> clamped
+    ])
+    assert aligned["monotonic_ok"] is True
+    assert aligned["fixed_count"] == 1
+    assert aligned["segments"][1]["start_sec"] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_subtitle_agent_tool_emits_timeline_artifact_event(monkeypatch):
+    """#3 主 Agent 字幕工具保存后推送 artifact(kind=timeline) 事件以热刷新编辑器。"""
+    from clipwright.services import project_manager as pm_mod
+    from clipwright.services import task_events as te_mod
+    from clipwright.tool.subtitle_agent_tools import SubtitleConfigUpdateTool
+
+    tl = _sample_timeline()
+    store = {"p_emit": {"timeline": tl.model_dump(mode="json")}}
+
+    class _FakePM:
+        def load(self, pid):
+            return store.get(pid)
+
+        def save(self, pid, data):
+            store[pid] = data
+
+    emitted: list[tuple] = []
+    monkeypatch.setattr(pm_mod, "ProjectManager", _FakePM)
+    monkeypatch.setattr("clipwright.tool.subtitle_agent_tools.ProjectManager", _FakePM)
+    monkeypatch.setattr(te_mod, "emit", lambda *a, **kw: emitted.append((a, kw)))
+
+    tool = SubtitleConfigUpdateTool()
+    res = await tool.execute(project_id="p_emit", task_id="task_999", enabled=False)
+    assert res.status in (ToolStatus.SUCCESS, ToolStatus.SUCCESS.value)
+    assert len(emitted) == 1
+    args, kwargs = emitted[0]
+    assert args[0] == "task_999"
+    assert args[1] == "artifact"
+    assert args[3]["kind"] == "timeline"
+    assert args[3]["project_id"] == "p_emit"

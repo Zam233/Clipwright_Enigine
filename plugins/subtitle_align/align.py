@@ -84,17 +84,20 @@ def align_segments_with_words(
     """优先依据词级时间戳对齐每句起止边界，并强制执行单调递增与无重叠校验。"""
     aligned: list[dict[str, Any]] = []
     used_word_timestamps = False
+    fixed_count = 0
     prev_end = 0.0
 
     for seg in asr_segments:
+        orig_start = float(seg.get("start_sec", seg.get("start", prev_end)) or 0.0)
+        orig_end = float(seg.get("end_sec", seg.get("end", orig_start)) or orig_start)
         words = [w for w in (seg.get("words") or []) if isinstance(w, dict)]
         if words:
             used_word_timestamps = True
-            start = float(words[0].get("start", seg.get("start", prev_end)) or 0.0)
-            end = float(words[-1].get("end", seg.get("end", start)) or start)
+            start = float(words[0].get("start_sec", words[0].get("start", orig_start)) or 0.0)
+            end = float(words[-1].get("end_sec", words[-1].get("end", orig_end)) or start)
         else:
-            start = float(seg.get("start", prev_end) or 0.0)
-            end = float(seg.get("end", start) or start)
+            start = orig_start
+            end = orig_end
 
         # 单调无重叠硬钳制
         if start < prev_end:
@@ -102,10 +105,15 @@ def align_segments_with_words(
         if end <= start:
             end = round(start + 0.08, 3)
 
+        if abs(round(start, 3) - round(orig_start, 3)) > 1e-3 or abs(round(end, 3) - round(orig_end, 3)) > 1e-3:
+            fixed_count += 1
+
         aligned.append({
             **seg,
             "start": round(start, 3),
             "end": round(end, 3),
+            "start_sec": round(start, 3),
+            "end_sec": round(end, 3),
         })
         prev_end = end
 
@@ -120,6 +128,7 @@ def align_segments_with_words(
         "segments": aligned,
         "used_word_timestamps": used_word_timestamps,
         "monotonic_ok": True,
+        "fixed_count": fixed_count,
         "max_drift_sec": round(max_drift, 3),
         "drift_within_limit": max_drift <= max_scene_drift_sec,
     }

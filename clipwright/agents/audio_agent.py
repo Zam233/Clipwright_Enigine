@@ -220,12 +220,25 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                         timeline.duration_sec = audio_duration
                     notes.append(f"已导入配音文件: {audio_duration:.0f}s")
 
-                    # 轮 83 / 本轮修复：上传配音的字幕强制对齐**默认执行**。
+                    # 轮 83 / 本轮修复：上传配音的字幕强制对齐**默认执行**（受规划书字幕总开关门控）。
                     # 旧实现把整段对齐逻辑缩进到了 SFX 分支里（只有传了音效才跑），
                     # 于是上传配音后字幕仍是 EditAgent 的字数比例估算 → 音画/字幕漂移。
-                    await self._align_captions_to_uploaded_dub(
-                        timeline, audio_path, audio_duration, notes,
+                    from clipwright.services.subtitle_production import should_generate_subtitle_feature as _should_gen_sub
+                    _plan_for_sub = (
+                        context.extra_params.get("production_plan")
+                        if isinstance((context.extra_params or {}).get("production_plan"), dict)
+                        else {}
                     )
+                    _sub_on_plan = (
+                        _should_gen_sub(_plan_for_sub, "subtitles")
+                        and bool(getattr(getattr(timeline, "subtitle_config", None), "enabled", True))
+                    )
+                    if _sub_on_plan:
+                        await self._align_captions_to_uploaded_dub(
+                            timeline, audio_path, audio_duration, notes,
+                        )
+                    else:
+                        notes.append("规划书已关闭字幕：跳过上传配音字幕对齐")
 
             # 轮 96（批次 6 余项）：SFX 音效链——audio_config.sfx 列表中的
             # 音效文件按 start_sec 落到独立音效轨（无 sfx 条目零行为变化）。
@@ -581,8 +594,16 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                                 # 修复：_realign_captions_to_narration 已把实测旁白字幕
                                 # 重建进 CAPTION 轨；此处再往 TEXT 轨追加同类 clip 会造成
                                 # 渲染双轨合并 → 同一句字幕烧两遍。检测到已重建即跳过。
+                                from clipwright.services.subtitle_production import should_generate_subtitle_feature as _should_gen_sub_tts
+                                _plan_for_tts = (
+                                    context.extra_params.get("production_plan")
+                                    if isinstance((context.extra_params or {}).get("production_plan"), dict)
+                                    else {}
+                                )
                                 if (
                                     bool(audio_config.get("subtitle_enabled", True))
+                                    and _should_gen_sub_tts(_plan_for_tts, "subtitles")
+                                    and bool(getattr(getattr(timeline, "subtitle_config", None), "enabled", True))
                                     and not audio_path
                                     and not self._captions_realigned(timeline)
                                     and any(
@@ -782,6 +803,26 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                         f"时长对账：画面比音频长 {_video_dur - _audio_end:.1f}s（片尾静音）")
             except Exception:
                 logger.debug("时长对账失败（忽略）", exc_info=True)
+
+            # 全链路字幕与章节：按规划书开关执行初始生产（关闭项 0 调用并标 not_generated，开启项实时生成落盘）
+            try:
+                from clipwright.services import subtitle_production as _sp
+                _plan_sync = (
+                    context.extra_params.get("production_plan")
+                    if isinstance((context.extra_params or {}).get("production_plan"), dict)
+                    else {}
+                )
+                _sync_res = await _sp.sync_plan_enabled_features(
+                    timeline,
+                    project_id=str((context.extra_params or {}).get("project_id") or context.pipeline_id or "pipeline"),
+                    plan=_plan_sync,
+                    script_text=str((context.extra_params or {}).get("script_text") or ""),
+                    audio_path=str((context.extra_params or {}).get("audio_path") or ""),
+                )
+                if _sync_res.get("actions"):
+                    notes.append(f"字幕与章节初始生成: {len(_sync_res['actions'])} 项")
+            except Exception as _sp_exc:  # noqa: BLE001
+                logger.warning("AudioAgent: 规划书字幕/章节初始同步跳过: %s", _sp_exc)
 
             # B18：交付前自检（固定清单）。不通过不失败——降级交付并留痕。
             _gate = _audio_gate_problems(
