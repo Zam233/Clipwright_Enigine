@@ -16,8 +16,12 @@ from clipwright.tool.base import BaseTool
 class WhisperTranscribeTool(BaseTool):
     """语音转文字 — 使用 Whisper 或 API 进行语音识别。"""
     name = "whisper_transcribe"
+    capability = "transcribe"
+    capability_priority = 10
     permission_tier = "costly"
-    description = "将音频文件转为文字字幕（SRT/JSON/VTT），支持多语种"
+    agent_callable = True
+    supported_agents = ("master", "structure", "material", "edit", "animation", "audio", "quality", "scene", "research")
+    description = "将音频文件转为文字字幕（SRT/JSON/VTT），支持多语种（含词级时间戳与静音段）"
     dependencies = []
 
     async def execute(

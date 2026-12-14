@@ -69,6 +69,9 @@ class InitRequest(BaseModel):
     script_text: str = ""
     audio_duration_sec: float = 0
     extra: dict[str, Any] = {}
+    # #13：主输入框复合内容原文 + 原素材引用（asset_id/path/role），均由模型解构后归档
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 from clipwright.schema.visual_comment import (
@@ -91,6 +94,9 @@ class ChatRequest(BaseModel):
     attached_material_paths: list[str] = Field(default_factory=list)
     # R4-BE-1（#5）：用户在 Copilot 输入栏通过 @幕/@片段/@轨道 显式引用的上下文实体
     context_refs: list[dict[str, Any]] = Field(default_factory=list)
+    # #13：复合内容原文 + 原素材引用（可选）
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class EditRequest(BaseModel):
@@ -146,6 +152,9 @@ class ProceedRequest(BaseModel):
     # 但此前全仓无任何写入方，功能永久禁用
     cut_on_beat: bool = False
     beat_bpm: float = Field(default=0, ge=0, le=300)
+    # #13：入口复合文本与口播原片/素材引用（原样透传到任务上下文/黑板）
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ── API 端点 ─────────────────────────────────

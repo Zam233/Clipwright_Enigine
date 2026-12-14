@@ -58,6 +58,7 @@ from clipwright.tool.timeline_probe import TimelineProbeTool
 from clipwright.tool.scene_analysis import SceneBudgetCheckTool, ScriptSceneDiffTool
 from clipwright.tool.audio_inspect import AudioTimelineProbeTool, MixReportTool
 from clipwright.tool.transcribe import WhisperTranscribeTool
+from clipwright.tool.speech_activity import SpeechActivityTool
 from clipwright.tool.voice import TextToSpeechTool, VoiceCloneTool
 from clipwright.tool.web_search_tool import WebFetchTool, WebSearchTool
 from clipwright.tool.fs_tools import ListDirTool, ReadFileTool, WriteFileTool
@@ -176,6 +177,7 @@ def register_builtin_tools() -> None:
         LutApplyTool(),
         TransitionApplyTool(),
         WhisperTranscribeTool(),
+        SpeechActivityTool(),
         TimelineViewTool(),
         TimelineProbeTool(),
         SceneBudgetCheckTool(),
@@ -270,6 +272,7 @@ __all__ = [
     "LutApplyTool",
     "TransitionApplyTool",
     "WhisperTranscribeTool",
+    "SpeechActivityTool",
     "TimelineViewTool",
     "ProjectMemoryTool",
     "EventSpotTool",
