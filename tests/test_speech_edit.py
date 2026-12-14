@@ -11,7 +11,9 @@ from fastapi.testclient import TestClient
 
 from clipwright.schema.harness_entry import (
     SpeechEditItem,
+    SpeechEditOverlay,
     SpeechEditPlan,
+    target_time_for_source_time,
     validate_speech_edit_plan,
 )
 from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
@@ -127,6 +129,40 @@ def test_caption_words_remapped_to_target(tmp_path) -> None:
     assert "删" not in by_word
     assert by_word["一"]["start_sec"] == 0.0
     assert by_word["二"]["start_sec"] == 5.0
+
+
+def test_overlay_after_item_inserts_into_timeline_and_shifts_following(tmp_path) -> None:
+    source = _source(tmp_path)
+    ov_asset = tmp_path / "broll.png"
+    ov_asset.write_bytes(b"image-bytes")
+    plan = _plan(source, overlays=[SpeechEditOverlay(
+        type="b_roll", after_item_id="e1", asset_id=str(ov_asset), duration_sec=1.5,
+    )])
+    res = se.apply_speech_edit_plan(Timeline(), plan)
+    assert res.ok, res.error
+    assert res.duration_sec == 8.5
+    assert res.clip_count == 5
+    out = res.timeline
+    tracks = {str(t.kind): t for t in out.tracks if not (t.metadata or {}).get("speech_edit_overlay")}
+    vclips = sorted(tracks["video"].clips, key=lambda c: c.start_sec)
+    assert [round(c.start_sec, 3) for c in vclips] == [0.0, 5.5]
+    ov_tracks = [t for t in out.tracks if (t.metadata or {}).get("speech_edit_overlay")]
+    assert len(ov_tracks) == 1 and ov_tracks[0].index > 0
+    ov_clip = ov_tracks[0].clips[0]
+    assert ov_clip.start_sec == 4.0 and ov_clip.duration_sec == 1.5
+    assert ov_clip.metadata.get("overlay_type") == "b_roll"
+    caps = sorted([c for t in out.tracks if str(t.kind) == "caption" for c in t.clips],
+                  key=lambda c: c.start_sec)
+    assert [round(c.start_sec, 3) for c in caps] == [0.0, 5.5]
+    # 源→目标映射也把 overlay 时长算进后续保留段
+    assert target_time_for_source_time(plan, 8.0) == 6.5
+    # 缺素材的 overlay 只警告，不破坏基础时间线
+    bad_overlay = _plan(source, overlays=[SpeechEditOverlay(
+        type="b_roll", after_item_id="e1", asset_id=str(tmp_path / "missing.png"), duration_sec=1.0,
+    )])
+    res2 = se.apply_speech_edit_plan(Timeline(), bad_overlay)
+    assert res2.ok and res2.duration_sec == 7.0
+    assert any("overlay_skipped_missing_asset" in w for w in res2.warnings)
 
 
 def test_blackboard_plan_update_and_patch_optimistic_lock(tmp_path) -> None:

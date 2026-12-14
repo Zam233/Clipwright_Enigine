@@ -368,6 +368,24 @@ def _ensure_track(timeline: Timeline, kind: str, name: str, prefer_index: int) -
     return track
 
 
+def _ensure_overlay_track(timeline: Timeline) -> Track:
+    """口播剪辑叠加轨（kind=video 且 index>0 → render 视为 overlay）。"""
+    for t in timeline.tracks:
+        if bool((t.metadata or {}).get("speech_edit_overlay")):
+            return t
+    used = {int(t.index) for t in timeline.tracks}
+    idx = 4 if 4 not in used else max(used | {0}) + 1
+    if idx <= 0:
+        idx = max(used | {0}) + 1
+    track = Track(
+        id=_uid("t"), name="叠加轨", kind=ClipKind.VIDEO, index=idx,
+        metadata={"speech_edit_overlay": True},
+    )
+    timeline.tracks.append(track)
+    timeline.tracks.sort(key=lambda t: int(t.index))
+    return track
+
+
 def _strip_previous_speech_edit_clips(timeline: Timeline) -> list[Clip]:
     """移除上一次口播剪辑写入的片段（重放/重算不产生重复片段）；返回被移除的 caption 供重映射。
 
@@ -483,6 +501,59 @@ def apply_speech_edit_plan(
         for cap in old_captions for w in ((getattr(cap, "metadata", None) or {}).get("words") or [])
     ])
 
+    def _resolve_overlay_asset(raw: str) -> str:
+        ref = str(raw or "").strip()
+        if not ref:
+            return ""
+        candidates: list[Path] = [Path(ref)]
+        if ws is not None:
+            candidates.extend([ws.dirs().root / ref, ws.dirs().materials / ref])
+        if str(workspace_root or "").strip():
+            candidates.extend([Path(workspace_root) / ref, Path(workspace_root) / "materials" / ref])
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return str(cand.resolve())
+            except OSError:
+                continue
+        if ws is not None:
+            try:
+                from clipwright.services.recognition import resolve_asset
+
+                entry = resolve_asset(ws, ref)
+                return str(Path(str(entry["path"])).resolve())
+            except Exception:  # noqa: BLE001
+                return ""
+        return ""
+
+    def _place_overlay(ov, *, after_key: str, ov_idx: int) -> None:
+        """把一个 overlay（B-roll 等）放到当前 offset 并推进时长；缺素材只警告不破坏主时间线。"""
+        nonlocal offset, clip_count
+        ov_dur = float(ov.duration_sec or 0.0)
+        if ov_dur <= _EPS:
+            return
+        ov_asset = _resolve_overlay_asset(ov.asset_id)
+        if not ov_asset:
+            warnings.append(f"overlay_skipped_missing_asset:{ov.type or 'overlay'}")
+            return
+        overlay_track = _ensure_overlay_track(new_timeline)
+        meta = dict(ov.metadata or {})
+        meta.update({
+            "speech_edit": True,
+            "speech_edit_plan_id": plan.plan_id,
+            "speech_edit_plan_version": plan.version,
+            "speech_edit_item_id": f"overlay:{after_key}:{ov_idx}",
+            "overlay_type": str(ov.type or ""),
+            "speech_edit_overlay": True,
+        })
+        overlay_track.clips.append(Clip(
+            id=_uid("c"), kind=ClipKind.VIDEO, asset_id=ov_asset, track_id=overlay_track.id,
+            start_sec=round(offset, 6), duration_sec=round(ov_dur, 6),
+            metadata=meta,
+        ))
+        clip_count += 1
+        offset += ov_dur
+
     for item in keeps:
         src_start = float(item.src_start_sec)
         src_end = float(item.src_end_sec)
@@ -538,13 +609,18 @@ def apply_speech_edit_plan(
             caption_track.clips.append(cap_clip)
             caption_count += 1
         offset += dur
+        for ov_idx, ov in enumerate(plan.overlays):
+            if str(ov.after_item_id or "") == str(item.id):
+                _place_overlay(ov, after_key=str(item.id), ov_idx=ov_idx)
+    # 未指定 after_item_id 的 overlays 顺延到末尾
+    for ov_idx, ov in enumerate(plan.overlays):
+        if not str(ov.after_item_id or "").strip():
+            _place_overlay(ov, after_key="end", ov_idx=ov_idx)
 
     total = round(offset, 6)
     if total <= _EPS:
         return SpeechEditApplyResult(ok=False, error="口播剪辑结果为空（没有可保留片段）",
                                      plan_id=plan.plan_id, version=plan.version, warnings=warnings)
-    if plan.overlays:
-        warnings.append("overlays_not_applied_in_this_phase")
     new_timeline.duration_sec = total
     new_timeline.speech_edit_ref = {
         "plan_id": plan.plan_id, "version": plan.version,

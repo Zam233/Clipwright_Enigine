@@ -330,13 +330,22 @@ def ordered_keep_items(plan: SpeechEditPlan) -> list[SpeechEditItem]:
     return _ordered_keeps(plan)
 
 
+def _overlay_duration_after(plan: SpeechEditPlan, item_id: str) -> float:
+    return sum(
+        max(0.0, float(ov.duration_sec or 0.0))
+        for ov in plan.overlays
+        if str(ov.after_item_id or "") == str(item_id or "") and float(ov.duration_sec or 0.0) > 0
+    )
+
+
 def target_time_for_source_time(
     plan: SpeechEditPlan,
     source_time_sec: float,
 ) -> Optional[float]:
     """源内时间 → 目标时间线时间；落在删除段/范围外返回 None。
 
-    目标顺序以 ``keep`` 项的 ``order`` 为准（缺省按源时间）。
+    目标顺序以 ``keep`` 项的 ``order`` 为准（缺省按源时间）；
+    挂在某个 keep 之后的 overlays（after_item_id）会占用对应时长，后续保留段顺延。
     """
     t = float(source_time_sec)
     offset = 0.0
@@ -347,7 +356,7 @@ def target_time_for_source_time(
         if start - _EPS <= t <= end + _EPS:
             local = max(0.0, min(t, end) - start)
             return round(offset + local, 6)
-        offset += dur
+        offset += dur + _overlay_duration_after(plan, str(item.id))
     return None
 
 
