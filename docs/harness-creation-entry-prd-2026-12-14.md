@@ -2,7 +2,7 @@
 
 - **文档版本**：v1.0
 - **编写日期**：2026-12-14
-- **状态**：待评审 / 待实施（Future Plan #13 当前 `❌ 未开始`）
+- **状态**：实施中（S1–S5 首版已落地，2026-12-14；见文末「实施进展」）
 - **目标分支**：前端 `feat/zam_full_harness_capability`；后端同步分支（当前后端仓库基线 `feat/zam_subtitle_production`，按双仓同步约定推进）
 - **上位规划**：
   - 前端 [future-plan-frontend-2026-12-03.md](./future-plan-frontend-2026-12-03.md) §六 #13
@@ -586,3 +586,22 @@
 3. 口播原片自动剪成片纳入 #13 P0 范围；代码类型命名为 `SpeechEditPlan` 以区别既有标准 EDL 文本格式。
 4. 上传统一走工作区 `materials/`（不变量 #22），不新增写入旧 `assets/files` 的路径。
 5. 提示词集中 `clipwright/prompts.py`（不变量 #23），改动须通过运行时捕获/快照与反硬编码守卫。
+
+---
+
+## 14. 实施进展（2026-12-14 首版）
+
+- **后端（Clipwright_Enigine · 分支 `feat/zam_full_harness_capability`）**
+  - `schema/harness_entry.py`、`schema/timeline.py`、`schema/requirements.py`：新增 `AssetRecognition` / `SpeechEditPlan` / 校验与源→目标时间映射纯函数 / Timeline·Clip·ProductionPlan 可选字段扩展；
+  - `services/recognition.py` + `api/workspace.py`：上传后自动识别（probe/视觉复用/抽音轨/转写词级时间戳/静音/镜头切点/音乐 bpm）、`GET/POST .../materials/{id}/recognition`、`POST .../recognize`、工作区 SSE 识别事件；
+  - `services/requirements_service.py` + `api/requirements.py` + `services/context_loader.py`：`intake_text`/`source_assets` 模型解构（保留原文、失败回退）、任务上下文注入；
+  - `services/speech_edit.py` + `plugins/speech_edit_builtin/`：`speech_edit_apply` 语义能力（源内裁切、原声同步、字幕时间重映射、幂等、`dry_run`；overlays 暂只给 warning）；
+  - `api/task.py`：`GET/PATCH /api/task/{task_id}/speech-edit-plan`（乐观锁）；
+  - `prompts/loop.py` + `prompts/harness_entry.py`：主 Agent 自主能力使用提示（移除固定阶段序列）、复合输入解构提示；
+  - 测试：`tests/test_harness_entry_schema.py`（9）、`tests/test_recognition_service.py`（5）、`tests/test_speech_edit.py`（10）、`tests/test_talking_head_e2e.py`（2）全部通过。
+- **前端（Clipweight_Client · 分支 `feat/zam_full_harness_capability`）**
+  - `/create` 新 Harness 入口（旧向导保留 `/create-legacy`）：主输入框复合内容、多模态上传 + 识别卡片/转写展开/重试、下置配置栏（素材多选/视频类型/TTS `create.dub` Slot 降级）；
+  - `services/api/workspace.ts` 识别 API + `speechEdit.ts`；`stores/harnessEntryStore.ts`；`projectStore` intake 字段；`useRequirementsAutoStart`/`EditorPage` 透传与恢复；
+  - `features/harness-entry/SpeechEditPlanPanel.tsx` 接入 `CopilotTaskRunTab`：保留/删除切换、乐观锁保存、确认通过 `taskApi.inject` 交回主 Agent；
+  - 测试：harness-entry 页面/仓库/面板及 HomePage/EditorPage/autoStart 相关测试通过；`tsc --noEmit`、`check:i18n`、`npm run build` 通过。
+- **待续（下一批）**：真实 LLM 端到端黄金场景（当前 e2e 用确定性 plan/能力桩）、`ReviewPanel/#15` 规划书内的口播摘要与决策入口、`create.dub` Slot 的 `File` 上传回执接线、overlays 实际落时间线（当前仅警告）、任务事件契约新增语义事件（当前用既有 `artifact` 事件）、`speech_edit_apply` 插件被真实插件加载器自动发现验证。

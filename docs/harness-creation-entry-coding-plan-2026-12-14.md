@@ -2,9 +2,9 @@
 
 - **对应 PRD**：[harness-creation-entry-prd-2026-12-14.md](./harness-creation-entry-prd-2026-12-14.md)
 - **日期**：2026-12-14
-- **分支**：前端 `feat/zam_full_harness_capability`；后端随双仓同步（当前基线 `feat/zam_subtitle_production`）
+- **分支**：前端 `feat/zam_full_harness_capability`；后端 `feat/zam_full_harness_capability`（同步提交）
 - **任务来源**：Future Plan #13（前端 `docs/future-plan-frontend-2026-12-03.md` §六 #13；后端 `J:\Clipwright\docs\future-plan-backend-2026-12-03.md` §六 #13）
-- **状态**：待实施（❌ 未开始）
+- **状态**：实施中（S1–S5 首版已落地；S6 e2e 与定向门禁已跑，见 PRD §14）
 
 ## 实施原则（硬约束）
 
