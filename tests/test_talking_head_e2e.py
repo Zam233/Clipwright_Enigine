@@ -156,9 +156,15 @@ def test_talking_head_e2e_recognize_decide_apply_timeline(monkeypatch) -> None:
     tl2 = se.load_task_timeline(task_id)
     assert sum(len(t.clips) for t in tl2.tracks if str(t.kind) == "video") == 3
 
-    # 6) 黑板计划状态 = applied
+    # 6) 黑板计划状态 = applied；任务事件流产出语义事件（speech_edit_plan_applied）
     latest = se.load_latest_plan(task_id)
     assert latest and latest["status"] == "applied" and latest["version"] == 1
+    from clipwright.services import task_events as te
+
+    ev_types = [e.type for e in te.events(task_id)]
+    assert "speech_edit_plan_applied" in ev_types
+    assert "artifact" in ev_types  # timeline artifact 事件仍保留
+    te.clear(task_id)
     bb.reset(task_id)
 
 

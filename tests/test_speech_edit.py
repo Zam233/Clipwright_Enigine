@@ -180,6 +180,11 @@ def test_blackboard_plan_update_and_patch_optimistic_lock(tmp_path) -> None:
     p, err, status = se.patch_speech_edit_plan(tid, {"version": 1, "items": [{"id": "e2", "action": "keep", "reason_code": "keep"}]})
     assert status == 200 and p is not None and p.version == 2
     assert any(i.id == "e2" and i.action == "keep" for i in p.items)
+    from clipwright.services import task_events as te
+
+    ev_types = [e.type for e in te.events(tid)]
+    assert "speech_edit_plan_updated" in ev_types
+    te.clear(tid)
     # 改成与 e1 重叠的 keep → 422 且不改版本
     p2, err2, status2 = se.patch_speech_edit_plan(tid, {"version": 2, "items": [{"id": "e2", "src_start_sec": 4.5, "action": "keep"}]})
     assert p2 is None and status2 == 422
