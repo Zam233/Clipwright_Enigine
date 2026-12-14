@@ -2,7 +2,7 @@
 
 - **文档版本**：v1.0
 - **编写日期**：2026-12-14
-- **状态**：实施中（S1–S5 首版已落地，2026-12-14；见文末「实施进展」）
+- **状态**：已完成（2026-12-14 收口；见文末「实施进展」）
 - **目标分支**：前端 `feat/zam_full_harness_capability`；后端同步分支（当前后端仓库基线 `feat/zam_subtitle_production`，按双仓同步约定推进）
 - **上位规划**：
   - 前端 [future-plan-frontend-2026-12-03.md](./future-plan-frontend-2026-12-03.md) §六 #13
@@ -604,4 +604,12 @@
   - `services/api/workspace.ts` 识别 API + `speechEdit.ts`；`stores/harnessEntryStore.ts`；`projectStore` intake 字段；`useRequirementsAutoStart`/`EditorPage` 透传与恢复；
   - `features/harness-entry/SpeechEditPlanPanel.tsx` 接入 `CopilotTaskRunTab`：保留/删除切换、乐观锁保存、确认通过 `taskApi.inject` 交回主 Agent；
   - 测试：harness-entry 页面/仓库/面板及 HomePage/EditorPage/autoStart 相关测试通过；`tsc --noEmit`、`check:i18n`、`npm run build` 通过。
-- **待续（下一批）**：真实 LLM 端到端黄金场景（当前 e2e 用确定性 plan/能力桩）、`ReviewPanel/#15` 规划书内的口播摘要与决策入口、`create.dub` Slot 的 `File` 上传回执接线、overlays 实际落时间线（当前仅警告）、任务事件契约新增语义事件（当前用既有 `artifact` 事件）、`speech_edit_apply` 插件被真实插件加载器自动发现验证。
+- **收口（2026-12-14 第二批）**
+  - overlays 实际落时间线：叠加轨（`kind=video, index>0`）按 `after_item_id` 顺延插在保留段之后、`estimated_duration`/源→目标映射同步顺延；缺素材只给 warning 不破坏主时间线；
+  - `create.dub` Slot 的 `File` 控件由宿主上传到工作区并回显回执（`harness-dub-receipt`），启动时把 `audioPath`/voice 配置写入 projectStore；
+  - `ReviewPanel` 规划书审阅区接入 `HarnessPlanSummary`（口播源素材识别摘要 + 当前任务 `SpeechEditPlanPanel` 入口）；
+  - 任务事件契约新增 `speech_edit_plan_updated` / `speech_edit_plan_applied`（前后端 `EVENT_TYPES` 同步 43 类，`artifact` 事件仍保留时间线产物）；
+  - `speech_edit_builtin` 经真实 `PluginLoader.discover/load` 验证自动发现、实例化与工具注册；
+  - 真实 LLM 黄金场景 `tests/test_talking_head_llm_golden.py`（`CLIPWRIGHT_LIVE_LLM_GOLDEN=1` 且配置 LLM 凭据时运行）已实测通过：真实 LLM 生成 `SpeechEditPlan` → 校验 → `speech_edit_apply` 落时间线；
+  - 既有测试漂移修复：`CopilotTaskRunTab` selector 对 mock/缺字段安全降级、前后端事件契约 43 类对齐、`EditorToolbar` 插件槽 mock 补 `onPluginSlotsInvalidated`、`CreatePage` 配音插件化（不变量 #25）用例对齐、`ReviewPanel` mock 补 `getPlanQuote/patchPlan/projectSubtitlesApi`；
+  - 门禁：前端全量 vitest **218 文件 / 1598 passed / 5 skipped**；`tsc --noEmit`、`check:i18n`、`npm run build` 通过；后端定向回归 **84 passed**（含 harness/speech/talking-head/workspace/subtitle/prompts/event contract）。

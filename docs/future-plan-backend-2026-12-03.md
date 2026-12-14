@@ -290,7 +290,7 @@
 
 ### A. P0 · 核心契约、六元组合化与并行规划重构（5 项）
 
-1. **【P0 · #13】真正的 Harness 化创作入口后端支撑（🟡 部分落地 · 首版实现 2026-12-14）**（PRD：[harness-creation-entry-prd-2026-12-14.md](./harness-creation-entry-prd-2026-12-14.md)；Coding Plan：[harness-creation-entry-coding-plan-2026-12-14.md](./harness-creation-entry-coding-plan-2026-12-14.md)）
+1. **【P0 · #13】真正的 Harness 化创作入口后端支撑（✅ 已完成 · 2026-12-14 收口）**（PRD：[harness-creation-entry-prd-2026-12-14.md](./harness-creation-entry-prd-2026-12-14.md)；Coding Plan：[harness-creation-entry-coding-plan-2026-12-14.md](./harness-creation-entry-coding-plan-2026-12-14.md)）
    - **首版已落地（2026-12-14）**：`schema/harness_entry.py`（`AssetRecognition`/`SpeechEditPlan` + 校验/时间映射纯函数）、`services/recognition.py` + 工作区上传后自动识别 + 识别查询/重试 API + SSE 事件、`services/requirements_service.py::parse_intake/apply_intake` 复合输入模型解构（保留原文）、`services/speech_edit.py` + `plugins/speech_edit_builtin/`（`speech_edit_apply` 能力：源内裁切/原声同步/字幕时间重映射/幂等/`dry_run`）、任务 `GET/PATCH /api/task/{id}/speech-edit-plan`、`context_loader` 注入 intake/识别摘要、主 Agent 提示词自主能力使用段（移除固定阶段顺序并加测试）。
    - **多模态素材自动识别管线**：用户上传任意素材后自动异步/同步识别内容并落盘结构化元数据：
      - 图片：分辨率、比例、VLM 画面内容描述与文字提取；

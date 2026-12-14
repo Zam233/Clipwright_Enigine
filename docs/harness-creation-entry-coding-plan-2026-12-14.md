@@ -4,7 +4,7 @@
 - **日期**：2026-12-14
 - **分支**：前端 `feat/zam_full_harness_capability`；后端 `feat/zam_full_harness_capability`（同步提交）
 - **任务来源**：Future Plan #13（前端 `docs/future-plan-frontend-2026-12-03.md` §六 #13；后端 `J:\Clipwright\docs\future-plan-backend-2026-12-03.md` §六 #13）
-- **状态**：实施中（S1–S5 首版已落地；S6 e2e 与定向门禁已跑，见 PRD §14）
+- **状态**：已完成（2026-12-14 收口；S1–S6 全部落地，见 PRD §14）
 
 ## 实施原则（硬约束）
 
