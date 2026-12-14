@@ -206,36 +206,40 @@ def test_plugin_tool_and_capability_resolution(tmp_path) -> None:
     assert tool.capability == "speech_edit_apply" and tool.permission_tier == "write_local"
     assert tool.dry_run_capable is True and "master" in tool.supported_agents
     ToolRegistry.register(tool)
-    found = resolve("speech_edit_apply")
-    assert found is not None and found.name == "speech_edit_apply"
-
-    # 能力替换：更高优先级的第三方实现接管（不改 Agent 源码）
-    from clipwright.tool.base import BaseTool
-
-    class _AltSpeechEdit(BaseTool):
-        name = "alt_speech_edit"
-        capability = "speech_edit_apply"
-        capability_priority = 99
-        permission_tier = "write_local"
-        agent_callable = True
-        supported_agents = ("master",)
-
-        async def execute(self, **kwargs):  # noqa: ANN003
-            raise NotImplementedError
-
-    ToolRegistry.register(_AltSpeechEdit())
     try:
-        assert resolve("speech_edit_apply").name == "alt_speech_edit"
+        found = resolve("speech_edit_apply")
+        assert found is not None and found.name == "speech_edit_apply"
+
+        # 能力替换：更高优先级的第三方实现接管（不改 Agent 源码）
+        from clipwright.tool.base import BaseTool
+
+        class _AltSpeechEdit(BaseTool):
+            name = "alt_speech_edit"
+            capability = "speech_edit_apply"
+            capability_priority = 99
+            permission_tier = "write_local"
+            agent_callable = True
+            supported_agents = ("master",)
+
+            async def execute(self, **kwargs):  # noqa: ANN003
+                raise NotImplementedError
+
+        ToolRegistry.register(_AltSpeechEdit())
+        try:
+            assert resolve("speech_edit_apply").name == "alt_speech_edit"
+        finally:
+            # 移除替代件，避免污染后续测试的能力解析
+            ToolRegistry.unregister("alt_speech_edit")
+
+        import asyncio
+
+        plan = _plan(_source(tmp_path))
+        result = asyncio.run(tool.execute(plan=plan.model_dump(), dry_run=True))
+        assert str(result.status) in ("success", "ok")
+        assert result.output["dry_run"] is True and result.output["duration_sec"] == 7.0
     finally:
-        # 移除替代件，避免污染后续测试的能力解析
-        ToolRegistry.unregister("alt_speech_edit")
-
-    import asyncio
-
-    plan = _plan(_source(tmp_path))
-    result = asyncio.run(tool.execute(plan=plan.model_dump(), dry_run=True))
-    assert str(result.status) in ("success", "ok")
-    assert result.output["dry_run"] is True and result.output["duration_sec"] == 7.0
+        # 不给后续测试留下无 plugin_id 的同名工具（否则真实 loader 加载插件会被内置优先拦下）
+        ToolRegistry.unregister("speech_edit_apply")
 
 
 def test_task_speech_edit_api_get_patch(tmp_path) -> None:
@@ -284,7 +288,10 @@ def test_tier_map_empty_and_surface_contains_new_capability() -> None:
 
     register_builtin_tools()
     ToolRegistry.register(SpeechEditApplyTool())
-    assert TIER_MAP == {}
-    cat = catalog()
-    assert "speech_edit_apply" in cat["tools"]
-    assert "speech_activity" in cat["tools"]
+    try:
+        assert TIER_MAP == {}
+        cat = catalog()
+        assert "speech_edit_apply" in cat["tools"]
+        assert "speech_activity" in cat["tools"]
+    finally:
+        ToolRegistry.unregister("speech_edit_apply")
