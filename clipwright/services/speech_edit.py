@@ -494,12 +494,6 @@ def apply_speech_edit_plan(
     offset = 0.0
     clip_count = 0
     caption_count = 0
-    mapped_all_words = remap_words_to_target(plan, [
-        dict(w) if isinstance(w, dict) else {"word": getattr(w, "word", ""),
-                                              "start_sec": getattr(w, "start_sec", 0),
-                                              "end_sec": getattr(w, "end_sec", 0)}
-        for cap in old_captions for w in ((getattr(cap, "metadata", None) or {}).get("words") or [])
-    ])
 
     def _resolve_overlay_asset(raw: str) -> str:
         ref = str(raw or "").strip()
@@ -526,15 +520,32 @@ def apply_speech_edit_plan(
                 return ""
         return ""
 
-    def _place_overlay(ov, *, after_key: str, ov_idx: int) -> None:
-        """把一个 overlay（B-roll 等）放到当前 offset 并推进时长；缺素材只警告不破坏主时间线。"""
-        nonlocal offset, clip_count
+    # 先行解析 overlay 真实素材，构造仅含实际落地 overlay 的 effective_plan，
+    # 保证词级时间戳映射与真实放置后的视频/音频时间轴完全一致（缺失素材不会造成后续词级漂移）。
+    resolved_overlays: list[tuple[int, Any, str]] = []
+    for ov_idx, ov in enumerate(plan.overlays):
         ov_dur = float(ov.duration_sec or 0.0)
         if ov_dur <= _EPS:
-            return
+            continue
         ov_asset = _resolve_overlay_asset(ov.asset_id)
         if not ov_asset:
             warnings.append(f"overlay_skipped_missing_asset:{ov.type or 'overlay'}")
+            continue
+        resolved_overlays.append((ov_idx, ov, ov_asset))
+
+    effective_plan = plan.model_copy(update={"overlays": [ov for _, ov, _ in resolved_overlays]})
+    mapped_all_words = remap_words_to_target(effective_plan, [
+        dict(w) if isinstance(w, dict) else {"word": getattr(w, "word", ""),
+                                              "start_sec": getattr(w, "start_sec", 0),
+                                              "end_sec": getattr(w, "end_sec", 0)}
+        for cap in old_captions for w in ((getattr(cap, "metadata", None) or {}).get("words") or [])
+    ])
+
+    def _place_overlay(ov, ov_asset: str, *, after_key: str, ov_idx: int) -> None:
+        """把已解析存在的 overlay（B-roll 等）放到当前 offset 并推进时长。"""
+        nonlocal offset, clip_count
+        ov_dur = float(ov.duration_sec or 0.0)
+        if ov_dur <= _EPS:
             return
         overlay_track = _ensure_overlay_track(new_timeline)
         meta = dict(ov.metadata or {})
@@ -609,13 +620,13 @@ def apply_speech_edit_plan(
             caption_track.clips.append(cap_clip)
             caption_count += 1
         offset += dur
-        for ov_idx, ov in enumerate(plan.overlays):
+        for ov_idx, ov, ov_asset in resolved_overlays:
             if str(ov.after_item_id or "") == str(item.id):
-                _place_overlay(ov, after_key=str(item.id), ov_idx=ov_idx)
+                _place_overlay(ov, ov_asset, after_key=str(item.id), ov_idx=ov_idx)
     # 未指定 after_item_id 的 overlays 顺延到末尾
-    for ov_idx, ov in enumerate(plan.overlays):
+    for ov_idx, ov, ov_asset in resolved_overlays:
         if not str(ov.after_item_id or "").strip():
-            _place_overlay(ov, after_key="end", ov_idx=ov_idx)
+            _place_overlay(ov, ov_asset, after_key="end", ov_idx=ov_idx)
 
     total = round(offset, 6)
     if total <= _EPS:

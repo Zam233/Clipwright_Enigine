@@ -295,3 +295,64 @@ def test_tier_map_empty_and_surface_contains_new_capability() -> None:
         assert "speech_activity" in cat["tools"]
     finally:
         ToolRegistry.unregister("speech_edit_apply")
+
+
+def test_missing_overlay_does_not_drift_subsequent_word_timings(tmp_path) -> None:
+    """回归：overlay 素材缺失被跳过时，后续字幕词级时间戳不得提前漂移 ov_dur。"""
+    from clipwright.schema.harness_entry import SpeechEditOverlay
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
+
+    src = _source(tmp_path)
+    plan = _plan(src)
+    plan.overlays = [
+        SpeechEditOverlay(
+            type="broll",
+            asset_id="nonexistent_missing_broll.mp4",
+            after_item_id="e1",
+            duration_sec=5.0,
+        )
+    ]
+    tl = Timeline(
+        tracks=[
+            Track(
+                id="t_cap",
+                name="字幕轨",
+                kind=ClipKind.CAPTION,
+                index=2,
+                clips=[
+                    Clip(
+                        id="old_cap",
+                        kind=ClipKind.CAPTION,
+                        asset_id=str(src),
+                        track_id="t_cap",
+                        start_sec=0.0,
+                        duration_sec=10.0,
+                        text="你好世界",
+                        metadata={
+                            "speech_edit": True,
+                            "words": [
+                                {"word": "你好", "start_sec": 0.5, "end_sec": 1.5},
+                                {"word": "世界", "start_sec": 7.5, "end_sec": 8.5},
+                            ],
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+
+    res = se.apply_speech_edit_plan(tl, plan, dry_run=False)
+    assert res.ok is True
+    assert any("overlay_skipped_missing_asset" in w for w in res.warnings)
+    assert res.timeline is not None
+
+    # e1=[0,4] (dur 4.0), missing overlay skipped (0s), e3=[7,10] -> placed at [4.0, 7.0]
+    cap_track = next(t for t in res.timeline.tracks if t.kind == ClipKind.CAPTION)
+    assert len(cap_track.clips) == 2
+    second_cap = cap_track.clips[1]
+    assert second_cap.start_sec == 4.0
+    words = second_cap.metadata.get("words") or []
+    assert len(words) == 1
+    # 源时间 7.5..8.5 在 e3([7,10]) 内偏移 +0.5..+1.5，故目标时间必须是 4.5..5.5（而非漂移到 9.5..10.5）
+    assert words[0]["start_sec"] == 4.5
+    assert words[0]["end_sec"] == 5.5
