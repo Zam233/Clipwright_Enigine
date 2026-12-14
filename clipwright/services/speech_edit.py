@@ -260,12 +260,13 @@ def save_speech_edit_plan(
         try:
             from clipwright.services.task_events import emit
 
+            evt_type = "speech_edit_plan_applied" if event_reason == "applied" else "speech_edit_plan_updated"
             emit(
-                str(task_id), "artifact",
-                f"口播剪辑计划已更新（v{plan.version}，{plan.status}）",
-                {"kind": "speech_edit_plan", "phase": event_reason, "plan_id": plan.plan_id,
-                 "version": plan.version, "status": plan.status,
-                 "item_count": len(plan.items), "estimated_duration_sec": plan.estimated_duration_sec},
+                str(task_id), evt_type,
+                f"口播剪辑计划{'已应用' if event_reason == 'applied' else '已更新'}（v{plan.version}，{plan.status}）",
+                {"plan_id": plan.plan_id, "version": plan.version, "status": plan.status,
+                 "item_count": len(plan.items), "estimated_duration_sec": plan.estimated_duration_sec,
+                 "phase": event_reason},
             )
         except Exception:  # noqa: BLE001
             pass
