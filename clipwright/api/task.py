@@ -1137,3 +1137,48 @@ async def rerun_task_scene(
         workspace_root=ws_str,
     )
     return {"task_id": task_id, "scene_id": scene_id, "mode": "fresh", "result": batch}
+
+
+def _task_workspace_ctx(task_id: str) -> tuple[str, str]:
+    """从任务 extra 定位项目/工作区（供口播剪辑计划 PATCH 写产物用）。"""
+    try:
+        from clipwright.services.agent_kernel import AgentKernel
+
+        task = AgentKernel().get(task_id)
+        extra = dict(getattr(getattr(task, "request", None), "extra", None) or {})
+        pid = str(extra.get("workspace_project_id") or extra.get("project_id") or "").strip()
+        root = str(extra.get("workspace_root") or "").strip()
+        return pid, root
+    except Exception:  # noqa: BLE001
+        return "", ""
+
+
+@router.get("/{task_id}/speech-edit-plan")
+async def get_task_speech_edit_plan(task_id: str, request: Request) -> dict:
+    """读取任务最新口播剪辑决策（SpeechEditPlan，从黑板/产物读取；无则 404）。"""
+    _enforce_task_owner(request, task_id)
+    from clipwright.services import speech_edit as se
+
+    plan = se.load_latest_plan(task_id)
+    if not isinstance(plan, dict):
+        raise HTTPException(status_code=404, detail="该任务暂无口播剪辑计划")
+    return {"task_id": task_id, "plan": plan}
+
+
+@router.patch("/{task_id}/speech-edit-plan")
+async def patch_task_speech_edit_plan(task_id: str, body: dict[str, Any], request: Request) -> dict:
+    """用户编辑口播剪辑计划（保留/删除切换等）：乐观锁 version → 校验 → 新版本落盘。
+
+    不直接写时间线：由用户消息触发主 Agent 重新调用当前可用的剪辑能力应用。
+    """
+    _enforce_task_owner(request, task_id)
+    from clipwright.services import speech_edit as se
+
+    project_id, workspace_root = _task_workspace_ctx(task_id)
+    plan, err, status = se.patch_speech_edit_plan(
+        task_id, body if isinstance(body, dict) else {},
+        project_id=project_id, workspace_root=workspace_root,
+    )
+    if plan is None:
+        raise HTTPException(status_code=status or 422, detail=err or "口播剪辑计划更新失败")
+    return {"task_id": task_id, "plan": plan.model_dump(mode="json")}
