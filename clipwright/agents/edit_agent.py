@@ -487,6 +487,21 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 transition_weights, seed=context.pipeline_id
             ) if transition_weights else "hard_cut"
 
+            # 规划书字幕总开关门控（PRD §3 规则 1：规划书关闭字幕 = 初始生产 0 生成、0 费用）
+            _plan_dict = (
+                input_data.production_plan
+                if isinstance(input_data.production_plan, dict)
+                else (
+                    context.extra_params.get("production_plan")
+                    if isinstance(context.extra_params.get("production_plan"), dict)
+                    else {}
+                )
+            )
+            from clipwright.services.subtitle_production import should_generate_subtitle_feature
+            _plan_subtitles_enabled = should_generate_subtitle_feature(_plan_dict, "subtitles")
+            if not _plan_subtitles_enabled:
+                notes.append("规划书已关闭字幕：初始生产跳过字幕生成（编辑器开启后可实时按需生成）")
+
             # 3. 构建轨道（检测是否需要 PiP 画中画叠加轨）
             # 字幕切分方式与前端「按句号/按标点」一致（缺省 punctuation 保持旧行为）
             _split_mode = str(context.extra_params.get("split_mode") or "punctuation")
@@ -933,18 +948,19 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 # 轨道统一：字幕落在 CAPTION 轨（kind=caption），前端 findCaptionTrack 直接命中；
                 # animation_agent 的文字动画仍在 TEXT 轨，互不冲突。
                 # 场景无 voiceover_script 时标记待补，场景循环后由全局文案按比例分配。
-                scene_voice = scenes[i].get("voiceover_script") or scenes[i].get("text") or ""
-                sentences = _split_sentences(str(scene_voice), _split_mode)
-                if sentences and scene_total_dur > 0:
-                    _append_caption_sentences(
-                        caption_track, sentences, scene_start_time, scene_total_dur,
-                    )
-                else:
-                    missing_scenes.append((scene_start_time, scene_total_dur, i))
+                if _plan_subtitles_enabled:
+                    scene_voice = scenes[i].get("voiceover_script") or scenes[i].get("text") or ""
+                    sentences = _split_sentences(str(scene_voice), _split_mode)
+                    if sentences and scene_total_dur > 0:
+                        _append_caption_sentences(
+                            caption_track, sentences, scene_start_time, scene_total_dur,
+                        )
+                    else:
+                        missing_scenes.append((scene_start_time, scene_total_dur, i))
 
             # 全局文案补充：缺失 voiceover_script 的场景，用全局口播文案按场景时长比例分配字幕
             # （保证 CAPTION 轨有内容，前端 findCaptionTrack 可命中；不依赖 LLM 逐场景产出 voiceover_script）。
-            if missing_scenes:
+            if _plan_subtitles_enabled and missing_scenes:
                 global_sentences = _split_sentences(global_voice, _split_mode)
                 if global_sentences:
                     g_seg_lens = [max(len(s), 1) for s in global_sentences]
@@ -970,7 +986,30 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             notes.append(f"共 {len(scenes)} 场景, {len(candidate_clips)} 候选素材, "
                          f"{len(scene_asset_map)} 场景有匹配素材")
 
-            # 6. 构建 Timeline（B3: 画幅/帧率按 orientation/extra_params 推导）
+            # 6. 构建 Timeline（B3: 画幅/帧率按 orientation/extra_params 推导；透传规划书字幕/章节配置）
+            from clipwright.schema.subtitle import (
+                ChapterProductionConfig,
+                SubtitleFeatureRecord,
+                SubtitleFeatureState,
+                SubtitleProductionConfig,
+            )
+            _sub_cfg = (
+                SubtitleProductionConfig.model_validate(_plan_dict["subtitle_config"])
+                if isinstance(_plan_dict.get("subtitle_config"), dict)
+                else SubtitleProductionConfig()
+            )
+            _chap_cfg = (
+                ChapterProductionConfig.model_validate(_plan_dict["chapter_config"])
+                if isinstance(_plan_dict.get("chapter_config"), dict)
+                else ChapterProductionConfig()
+            )
+            _feat_state = SubtitleFeatureState(
+                subtitles=SubtitleFeatureRecord(
+                    status="ready" if (_plan_subtitles_enabled and caption_track.clips) else "not_generated",
+                    count=len(caption_track.clips) if _plan_subtitles_enabled else 0,
+                    source="edit_agent" if (_plan_subtitles_enabled and caption_track.clips) else "",
+                ),
+            )
             timeline = Timeline(
                 id=_uid("tl"),
                 width=canvas_w,
@@ -978,6 +1017,9 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 fps=canvas_fps,
                 tracks=[vid_track, text_track, caption_track, audio_track]
                        + ([pip_track] if (pip_track and pip_track.clips) else []),
+                subtitle_config=_sub_cfg,
+                chapter_config=_chap_cfg,
+                subtitle_feature_state=_feat_state,
             )
             timeline.duration_sec = timeline.total_duration_sec
 

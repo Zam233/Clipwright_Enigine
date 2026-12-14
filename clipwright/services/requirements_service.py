@@ -2978,6 +2978,20 @@ class RequirementsService:
             plan["music_suggestion"] = str(patch["music_suggestion"])
         if patch.get("transition_style") is not None:
             plan["transition_style"] = str(patch["transition_style"])
+        if patch.get("subtitle_config") is not None and isinstance(patch["subtitle_config"], dict):
+            from clipwright.schema.subtitle import SubtitleProductionConfig
+
+            prev_sub = plan.get("subtitle_config") if isinstance(plan.get("subtitle_config"), dict) else {}
+            plan["subtitle_config"] = SubtitleProductionConfig.model_validate(
+                {**prev_sub, **patch["subtitle_config"]}
+            ).model_dump(mode="json")
+        if patch.get("chapter_config") is not None and isinstance(patch["chapter_config"], dict):
+            from clipwright.schema.subtitle import ChapterProductionConfig
+
+            prev_ch = plan.get("chapter_config") if isinstance(plan.get("chapter_config"), dict) else {}
+            plan["chapter_config"] = ChapterProductionConfig.model_validate(
+                {**prev_ch, **patch["chapter_config"]}
+            ).model_dump(mode="json")
 
         scene_patches = patch.get("scene_patches") or []
         if scene_patches and isinstance(plan.get("scenes"), list):
