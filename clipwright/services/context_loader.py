@@ -129,6 +129,17 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
             "missing": False,
         })
 
+    # ①0a2b #13：入口复合输入原文/解构 + 原素材识别摘要（高优先级，避免被预算裁掉）
+    intake_txt, intake_count = _harness_intake_digest(task)
+    if intake_txt:
+        parts.append(("harness_intake", intake_txt, 0))
+        sources.append({
+            "name": "harness_intake",
+            "bytes": len(intake_txt),
+            "count": intake_count,
+            "missing": False,
+        })
+
     # ①0b 会话对话 + 上一轮执行轨迹（工具 / 技能 / 子 agent）
     conv_txt, run_txt, sess_sources = _session_digest(task)
     for entry in sess_sources:
@@ -403,6 +414,41 @@ def _context_refs_digest(task: Any) -> tuple[str, int]:
             detail = f"（轨道类型 {tr.get('kind', '')}，含 {len(tr.get('clips') or [])} 个片段）"
         lines.append(f"- **@{kind}:{ref_id}** `{label}`{detail}")
     return "\n".join(lines), valid_count
+
+
+def _harness_intake_digest(task: Any) -> tuple[str, int]:
+    """#13：入口复合输入原文/解构 + 原素材识别摘要（只注入结构化摘要，不塞全文转写）。"""
+    try:
+        request = getattr(task, "request", task)
+        extra = dict(getattr(request, "extra", {}) or {})
+    except Exception:  # noqa: BLE001
+        return "", 0
+    intake = extra.get("intake") if isinstance(extra.get("intake"), dict) else {}
+    source_media = extra.get("source_media") if isinstance(extra.get("source_media"), list) else []
+    lines: list[str] = []
+    raw = str(intake.get("raw") or "").strip()
+    if raw:
+        lines.append("## 用户复合输入（原文）\n" + raw[:5000])
+    parsed = intake.get("parsed") if isinstance(intake.get("parsed"), dict) else {}
+    if parsed:
+        lines.append("## 复合输入解构（仅参考，不得改写原文约束）\n" + json.dumps(parsed, ensure_ascii=False)[:4000])
+    if source_media:
+        rows: list[str] = []
+        for m in source_media[:30]:
+            if not isinstance(m, dict):
+                continue
+            rec = m.get("recognition") if isinstance(m.get("recognition"), dict) else {}
+            summ = rec.get("summary") if isinstance(rec.get("summary"), dict) else {}
+            rows.append(
+                f"- asset_id={m.get('asset_id', '')} role={m.get('role', '')} "
+                f"status={rec.get('status', 'pending')} "
+                f"summary={json.dumps(summ, ensure_ascii=False)[:400]}"
+            )
+        if rows:
+            lines.append("## 已上传素材识别摘要（口播原片/素材，可继续用工具读取详细识别结果）\n" + "\n".join(rows))
+    if not lines:
+        return "", 0
+    return "\n\n".join(lines), len(source_media)
 
 
 def _script_digest(task: Any, root: Path | None) -> tuple[str, dict[str, Any] | None]:

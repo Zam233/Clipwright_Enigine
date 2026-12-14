@@ -752,6 +752,16 @@ class RequirementsService:
     def create_session(self, user_inputs: dict[str, Any] | None = None) -> dict:
         """创建新会话并持久化。"""
         session_id = f"req_{uuid.uuid4().hex[:12]}"
+        user_inputs = dict(user_inputs or {})
+        # #13：入口复合输入（原文 + 原素材引用）→ 会话级 intake 结构；模型解构在 parse_intake 中完成
+        if ("intake_text" in user_inputs or "source_assets" in user_inputs) and not isinstance(user_inputs.get("intake"), dict):
+            raw_text = str(user_inputs.get("intake_text") or "")
+            user_inputs["intake"] = {
+                "raw": raw_text,
+                "parsed": {},
+                "source_assets": [dict(a) for a in (user_inputs.get("source_assets") or []) if isinstance(a, dict)],
+                "parse_status": "pending" if raw_text.strip() else "empty",
+            }
 
         # 构建欢迎消息
         welcome = self._build_welcome(user_inputs or {})
@@ -794,6 +804,102 @@ class RequirementsService:
             logger.warning("时间线写开场白失败 %s: %s", session_id, exc)
         logger.info("需求会话已创建: %s (mongo=%s)", session_id, _mongo_ok())
         return session_dict
+
+    async def parse_intake(
+        self, raw: str, source_assets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """#13：模型驱动解构主输入框复合内容（保留原文，不丢约束）。
+
+        无 LLM / 调用失败 → ``parse_status="failed"``、``parsed={}``，但 ``raw`` 原文完整保留。
+        """
+        raw_text = str(raw or "").strip()
+        assets = [dict(a) for a in (source_assets or []) if isinstance(a, dict)]
+        if not raw_text:
+            return {"raw": "", "parsed": {}, "source_assets": assets, "parse_status": "empty"}
+        try:
+            from clipwright import prompts
+
+            system_prompt = getattr(prompts, "HARNESS_INTAKE_PARSE_SYSTEM", "")
+            output_schema = {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "script": {"type": "string"},
+                    "visual_plan": {"type": "string"},
+                    "material_constraints": {"type": "string"},
+                    "avoid_rules": {"type": "array", "items": {"type": "string"}},
+                    "instructions": {"type": "array", "items": {"type": "string"}},
+                    "source_roles": {"type": "object"},
+                    "notes": {"type": "string"},
+                },
+            }
+            resp = await self._llm.structured_output(
+                system_prompt=system_prompt,
+                user_prompt=(
+                    "用户复合输入（原文）：\n" + raw_text[:20000]
+                    + "\n\n素材列表（asset_id/kind/role 等，可选）：\n"
+                    + json.dumps(assets, ensure_ascii=False)[:8000]
+                ),
+                output_schema=output_schema,
+                pipeline_id="",
+            )
+            if not isinstance(resp, dict) or not resp:
+                raise ValueError("空响应")
+            parsed = {
+                "topic": str(resp.get("topic") or ""),
+                "script": str(resp.get("script") or ""),
+                "visual_plan": str(resp.get("visual_plan") or ""),
+                "material_constraints": str(resp.get("material_constraints") or ""),
+                "avoid_rules": [str(x) for x in (resp.get("avoid_rules") or []) if isinstance(x, (str, int, float))],
+                "instructions": [str(x) for x in (resp.get("instructions") or []) if isinstance(x, (str, int, float))],
+                "source_roles": dict(resp.get("source_roles")) if isinstance(resp.get("source_roles"), dict) else {},
+                "notes": str(resp.get("notes") or ""),
+            }
+            return {"raw": raw_text, "parsed": parsed, "source_assets": assets, "parse_status": "ready"}
+        except Exception as exc:  # noqa: BLE001 — 解析失败不丢原文
+            logger.warning("复合输入解构失败（保留原文）: %s", exc)
+            return {
+                "raw": raw_text, "parsed": {}, "source_assets": assets,
+                "parse_status": "failed", "error": str(exc)[:300],
+            }
+
+    async def apply_intake(
+        self, user_inputs: dict[str, Any], intake_text: str = "",
+        source_assets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """把新的复合输入/素材引用合并进会话 ``user_inputs.intake``，并回填旧字段。"""
+        raw_add = str(intake_text or "").strip()
+        assets_add = [dict(a) for a in (source_assets or []) if isinstance(a, dict)]
+        if not raw_add and not assets_add:
+            existing = user_inputs.get("intake")
+            return existing if isinstance(existing, dict) else {"raw": "", "parsed": {}, "source_assets": [], "parse_status": "empty"}
+        existing = user_inputs.get("intake") if isinstance(user_inputs.get("intake"), dict) else {}
+        raw = str(existing.get("raw") or "")
+        if raw_add:
+            raw = (raw + "\n\n" + raw_add).strip() if raw else raw_add
+        merged_assets = [dict(a) for a in (existing.get("source_assets") or []) if isinstance(a, dict)]
+        for a in assets_add:
+            if a not in merged_assets:
+                merged_assets.append(a)
+        if raw_add:
+            intake = await self.parse_intake(raw, merged_assets)
+        else:
+            intake = {**existing, "raw": raw, "source_assets": merged_assets}
+            if not intake.get("parsed"):
+                intake.setdefault("parsed", {})
+            intake.setdefault("parse_status", "pending")
+        user_inputs["intake"] = intake
+        parsed = intake.get("parsed") if isinstance(intake.get("parsed"), dict) else {}
+        if not str(user_inputs.get("topic") or "").strip() and parsed.get("topic"):
+            user_inputs["topic"] = str(parsed["topic"])
+        if not str(user_inputs.get("script_text") or "").strip() and parsed.get("script"):
+            user_inputs["script_text"] = str(parsed["script"])
+        # 兼容旧管线/旧流程读取的字段（原文仍在 intake.raw）
+        if raw_add and not str(user_inputs.get("intake_text") or "").strip():
+            user_inputs["intake_text"] = raw_add
+        if assets_add:
+            user_inputs["source_assets"] = merged_assets
+        return intake
 
     async def load_or_create_session(
         self, session_id: str, user_inputs: dict | None = None
@@ -1030,6 +1136,8 @@ class RequirementsService:
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
         context_refs: list[dict[str, Any]] | None = None,
+        intake_text: str = "",
+        source_assets: list[dict[str, Any]] | None = None,
     ) -> dict:
         """处理需求对话。on_delta 非空时 gathering 态通过流式回调增量推送
         reply 文本片段（token 级真流式），由 stream_chat 的 SSE 生成器消费。
@@ -1079,6 +1187,7 @@ class RequirementsService:
                 live=live, request=request, project_id=project_id,
                 visual_comments=vc_list, attached_material_paths=mat_paths,
                 context_refs=list(context_refs or []),
+                intake_text=intake_text, source_assets=list(source_assets or []),
             )
         except Exception:
             if live is not None:
@@ -1101,6 +1210,8 @@ class RequirementsService:
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
         context_refs: list[dict[str, Any]] | None = None,
+        intake_text: str = "",
+        source_assets: list[dict[str, Any]] | None = None,
     ) -> dict:
         """状态路由本体（写库/生成方案/规划书）；时间线由 `chat` 与 `_close_turn` 负责。"""
         await self._ensure_cleanup()
@@ -1113,6 +1224,12 @@ class RequirementsService:
         user_inputs = session_data.get("user_inputs", {})
         brief_data = session_data.get("creative_brief")
         plan_data = session_data.get("production_plan")
+        # #13：复合输入/素材引用（可选，通过会话 user_inputs.intake 持久化）
+        if intake_text or source_assets:
+            try:
+                await self.apply_intake(user_inputs, intake_text, source_assets)
+            except Exception as _intake_err:  # noqa: BLE001 — 解构失败不阻断对话
+                logger.warning("复合输入合并失败（保留原文）: %s", _intake_err)
 
         # 添加用户消息
         messages.append({
@@ -3172,6 +3289,8 @@ class RequirementsService:
         visual_comments: list[dict[str, Any]] | None = None,
         attached_material_paths: list[str] | None = None,
         context_refs: list[dict[str, Any]] | None = None,
+        intake_text: str = "",
+        source_assets: list[dict[str, Any]] | None = None,
     ):
         """SSE 流式推送对话结果。
 
@@ -3232,6 +3351,7 @@ class RequirementsService:
                         visual_comments=visual_comments,
                         attached_material_paths=attached_material_paths,
                         context_refs=context_refs,
+                        intake_text=intake_text, source_assets=source_assets,
                     )
                     # PRD §15.5：agent 提问 → 单独的 question 帧（前端据此立刻出问题卡），
                     # 再补 result 帧（含同一 question，刷新后从事件流也能重建）
@@ -3307,6 +3427,7 @@ class RequirementsService:
                     visual_comments=visual_comments,
                     attached_material_paths=attached_material_paths,
                     context_refs=context_refs,
+                    intake_text=intake_text, source_assets=source_assets,
                 )
                 queue_b.put_nowait({"type": "result", "data": res})
             except asyncio.CancelledError:
