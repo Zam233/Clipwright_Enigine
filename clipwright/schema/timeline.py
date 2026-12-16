@@ -108,6 +108,12 @@ class Clip(BaseModel):
     start_sec: float = Field(ge=0, description="在时间轴上的起始时间（秒）")
     duration_sec: float = Field(gt=0, description="持续时长（秒）")
     source_offset_sec: float = Field(default=0, ge=0, description="素材内的起始偏移（秒）")
+    # 口播原片剪辑溯源（#13）：源素材标识与源内区间（可选，老工程缺省 None 完全兼容）
+    source_asset_id: Optional[str] = Field(default=None, description="源素材标识（口播原片/原声）")
+    source_start_sec: Optional[float] = Field(default=None, ge=0, description="源内起点（秒）")
+    source_end_sec: Optional[float] = Field(default=None, ge=0, description="源内终点（秒）")
+    speech_edit_item_id: Optional[str] = Field(default=None, description="来自哪个口播剪辑决策 item")
+    original_audio: Optional[bool] = Field(default=None, description="是否原声（区分 TTS/外部配音）")
 
     # 速度 / 音量
     speed: float = Field(default=1.0, gt=0, description="播放速度倍率")
@@ -353,6 +359,10 @@ class Timeline(BaseModel):
     subtitle_feature_state: SubtitleFeatureState = Field(
         default_factory=SubtitleFeatureState,
         description="字幕与章节惰性按需生成及永久留存状态账本",
+    )
+    speech_edit_ref: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="口播剪辑决策引用（plan_id/version/source_asset_id/applied_at），老工程缺省 None",
     )
     metadata: dict[str, Any] = Field(
         default_factory=dict,

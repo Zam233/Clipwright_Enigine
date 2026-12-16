@@ -297,12 +297,70 @@ async def list_materials(project_id: str, kind: str = Query(default="")) -> dict
     if kind:
         items = [m for m in items if m.get("kind") == kind]
     items.sort(key=lambda m: str(m.get("indexed_at") or ""), reverse=True)
+    # #13：列表项追加识别摘要（status + preview；按 sha256/asset_id 读识别产物）
+    from clipwright.services import recognition as rec_mod
+
+    enriched: list[dict[str, Any]] = []
+    for m in items[:500]:
+        item = dict(m)
+        aid = str(item.get("sha256") or item.get("asset_id") or "")
+        try:
+            rec = rec_mod.load_recognition(ws, aid) if aid else None
+        except Exception:  # noqa: BLE001
+            rec = None
+        item["recognition_summary"] = rec_mod.recognition_summary(rec)
+        enriched.append(item)
     return {
         "project_id": project_id,
         "root": str(ws.dirs().root),
         "count": len(items),
-        "items": items[:500],
+        "items": enriched,
         "pending": ws.status()["counts"]["pending"],
+    }
+
+
+@router.get("/{project_id}/materials/{asset_id}/recognition")
+async def get_material_recognition(project_id: str, asset_id: str) -> dict[str, Any]:
+    """读取素材识别结果（#13）；尚未识别/不存在返回 404。"""
+    ws = _ws(project_id)
+    if not ws.exists:
+        raise HTTPException(status_code=404, detail="工作区不存在")
+    from clipwright.services import recognition as rec_mod
+
+    try:
+        rec = rec_mod.get_recognition(project_id, asset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"尚未识别: {asset_id}")
+    return {"project_id": project_id, **rec.model_dump()}
+
+
+@router.post("/{project_id}/materials/{asset_id}/recognize")
+async def trigger_material_recognition(project_id: str, asset_id: str,
+                                       body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    """触发/重试素材识别（#13）；不经上传也可手动重算。"""
+    ws = _ws(project_id)
+    if not ws.exists:
+        raise HTTPException(status_code=404, detail="工作区不存在")
+    from clipwright.services import recognition as rec_mod
+
+    payload = body if isinstance(body, dict) else {}
+    features = payload.get("features")
+    try:
+        res = await rec_mod.submit_recognition(
+            project_id, asset_id,
+            force=bool(payload.get("force", False)),
+            features=features if isinstance(features, list) else None,
+            role=str(payload.get("role") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "project_id": project_id,
+        "asset_id": res.get("asset_id") or asset_id,
+        "status": res.get("status"),
+        "recognition": res.get("recognition"),
     }
 
 
@@ -382,8 +440,25 @@ async def upload_material(project_id: str, file: UploadFile = File(...),
     ws_mod.add_event(project_id, "info", f"收到上传：{name}",
                      {"kind": kind, "bytes": written, "overwrite": bool(overwrite)})
     report = await scan_and_index(ws)
-    return {"project_id": project_id, "saved": str(target), "kind": kind,
-            "bytes": written, "overwritten": bool(overwrite), "scan": report}
+    # #13：上传后返回 asset_id/sha256 并异步触发自动识别（不阻塞上传响应；识别失败只记状态）
+    from clipwright.services import recognition as rec_mod
+
+    rel = str(target.relative_to(ws.dirs().materials)).replace(os.sep, "/")
+    registry = ws.load_registry()
+    sha = str(((registry.get("paths") or {}).get(rel) or {}).get("sha256") or "")
+    try:
+        rec = await rec_mod.submit_recognition(project_id, sha or rel, role="")
+        summary = rec_mod.recognition_summary(rec_mod.load_recognition(ws, str(rec.get("asset_id") or sha or rel)))
+    except Exception as exc:  # noqa: BLE001 — 识别触发失败不能让上传失败
+        logger.warning("上传后触发识别失败 %s: %s", rel, exc)
+        rec = {"asset_id": sha or rel, "status": "failed"}
+        summary = {"status": "failed", "error": str(exc)[:200], "summary": {}}
+    return {
+        "project_id": project_id, "saved": str(target), "kind": kind,
+        "bytes": written, "overwritten": bool(overwrite), "scan": report,
+        "rel_path": rel, "sha256": sha, "asset_id": str(rec.get("asset_id") or sha or rel),
+        "recognition": {"status": rec.get("status") or summary.get("status"), **summary},
+    }
 
 
 ANNOTATION_FRAME_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB / 帧图

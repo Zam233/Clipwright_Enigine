@@ -20,7 +20,10 @@ from clipwright.schema.persona import ParameterLayer
 class DigitalReviewPlugin(BaseCategoryPlugin):
     plugin_id = "digital_review"
     display_name = "数码评测"
-    description = "产品评测、数码体验类视频"
+    description = "产品开箱、参数对比与真实体验拆解，突出规格信息卡与客观视角"
+    tags = ["科技数码", "开箱评测", "对比分析"]
+    sort_order = 50
+    is_builtin = True
 
     def translate_persona(self, params: ParameterLayer) -> dict[str, Any]:
         density_map = {

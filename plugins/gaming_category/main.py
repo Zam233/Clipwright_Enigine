@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from clipwright.category.base import BaseCategoryPlugin
 from clipwright.plugins.contribution import Contribution, ContributionKind
@@ -11,6 +12,11 @@ from clipwright.schema.plugin import PluginManifest, PluginKind
 
 class GamingCategoryPlugin(BaseCategoryPlugin):
     plugin_id = "gaming_category"
+    display_name = "游戏高光集锦"
+    description = "高燃操作镜头、节奏卡点剪辑与击杀/名场面视觉强化"
+    tags = ["游戏", "高光集锦", "踩点"]
+    sort_order = 90
+    cover_path = str(Path(__file__).resolve().parent / "cover.jpg")
     manifest = PluginManifest(id="gaming_category", name="Gaming Video Type", version="1.0.0",
         kind=PluginKind.CATEGORY, description="Gaming highlight video editing strategy", author="Clipwright Team")
 

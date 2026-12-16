@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from clipwright.category.registry import CategoryRegistry
@@ -41,6 +43,16 @@ router.dependencies = [Depends(_guard_type_id)]
 
 # 用户自定义类型存储目录
 _USER_TYPES_DIR = anchor("user_types")
+_USER_COVERS_DIR = _USER_TYPES_DIR / "covers"
+_BUILTIN_COVERS_DIR = Path(__file__).resolve().parent.parent / "category" / "covers"
+_COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_COVER_MIME_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+_MAX_COVER_BYTES = 5 * 1024 * 1024  # 5 MiB
 
 # P3-14: 转场类型白名单——/preview 与 create 共用（旧实现两处字面量不一致）
 _ALLOWED_TRANSITIONS = frozenset({"cut", "fade", "dissolve", "wipe", "glitch", "pixel_dissolve", "slide"})
@@ -76,6 +88,8 @@ class TypeDefinition(BaseModel):
     persona_mapping: dict[str, PersonaMappingItem] = Field(default_factory=dict)
     post_process: dict[str, Any] = Field(default_factory=dict, description="后处理配置")
     tags: list[str] = Field(default_factory=list)
+    cover_image: str = Field(default="", description="封面图文件名或站内 URL")
+    sort_order: int = Field(default=100, description="创作台展示排序权重（越小越靠前）")
     # ── 类型规范（PRD Part I F1/F3/F14，A-06）──
     prompts: dict[str, PromptSlot] = Field(default_factory=dict, description="10 槽位提示词")
     param_rules: list[ParamRule] = Field(default_factory=list, description="机器可读参数规则")
@@ -109,6 +123,42 @@ class TypeListItem(BaseModel):
     description: str
     builtin: bool
     tags: list[str] = Field(default_factory=list)
+    cover_url: str = Field(default="", description="可直接加载的封面图 API 地址")
+    sort_order: int = Field(default=100)
+
+
+def _resolve_cover_file(type_id: str) -> Optional[Path]:
+    """三层优先级定位类型封面图：用户封面 → 插件自带封面 → 内置核心封面。"""
+    # 1. 用户自定义/覆盖封面
+    if _USER_COVERS_DIR.exists():
+        for ext in _COVER_EXTS:
+            cand = _USER_COVERS_DIR / f"{type_id}{ext}"
+            if cand.is_file():
+                return cand
+    # 2. 插件显式声明的 cover_path（仅接受真实存在的受支持图片文件）
+    plugin = CategoryRegistry.get(type_id)
+    raw_plugin_cover = str(getattr(plugin, "cover_path", "") or "").strip() if plugin else ""
+    if raw_plugin_cover:
+        p = Path(raw_plugin_cover)
+        if p.is_file() and p.suffix.lower() in _COVER_EXTS:
+            return p
+    # 3. 内置核心封面
+    if _BUILTIN_COVERS_DIR.exists():
+        for ext in _COVER_EXTS:
+            cand = _BUILTIN_COVERS_DIR / f"{type_id}{ext}"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _cover_url_for(type_id: str, cover_image: str = "") -> str:
+    """为类型解析前端可直接访问的封面图 URL（天然经 /api 代理）。"""
+    if _resolve_cover_file(type_id) is not None:
+        return f"/api/type-maker/covers/{type_id}"
+    raw = str(cover_image or "").strip()
+    if raw.startswith("/api/"):
+        return raw
+    return ""
 
 
 # ── API 端点 ───────────────────────────────────
@@ -116,39 +166,112 @@ class TypeListItem(BaseModel):
 
 @router.get("/list", response_model=list[TypeListItem])
 async def list_types() -> list[TypeListItem]:
-    """列出所有视频类型（内置 + 自定义）。"""
+    """列出所有视频类型（内置 + 插件 + 自定义），按 sort_order 稳定排序。"""
     result: list[TypeListItem] = []
+    seen_ids: set[str] = set()
 
-    # 内置类型
-    builtin_ids = {"knowledge_longform", "kichiku_fastcut", "digital_review", "vlog_daily"}
     for item in CategoryRegistry.list():
-        result.append(TypeListItem(
-            id=item["id"],
-            name=item["name"],
-            description=item["description"],
-            builtin=item["id"] in builtin_ids,
-        ))
+        tid = str(item["id"])
+        seen_ids.add(tid)
+        result.append(
+            TypeListItem(
+                id=tid,
+                name=str(item.get("name") or tid),
+                description=str(item.get("description") or ""),
+                builtin=bool(item.get("builtin", False)),
+                tags=[str(t) for t in (item.get("tags") or []) if str(t).strip()],
+                cover_url=_cover_url_for(tid, str(item.get("cover_image") or "")),
+                sort_order=int(item.get("sort_order", 100) or 100),
+            )
+        )
 
-    # 自定义类型（从 YAML 文件读取 tags）
+    # 兜底补充磁盘上尚未热注册的自定义 YAML
     if _USER_TYPES_DIR.exists():
         for f in sorted(_USER_TYPES_DIR.glob("*.yaml")) + sorted(_USER_TYPES_DIR.glob("*.yml")):
             try:
                 config = yaml.safe_load(f.read_text(encoding="utf-8"))
-                if config and config.get("id") and config["id"] not in builtin_ids:
-                    if not any(r.id == config["id"] for r in result):
-                        result.append(TypeListItem(
-                            id=config["id"],
-                            name=config.get("name", config["id"]),
-                            description=config.get("description", ""),
+                tid = str(config.get("id") or "") if isinstance(config, dict) else ""
+                if tid and tid not in seen_ids:
+                    seen_ids.add(tid)
+                    result.append(
+                        TypeListItem(
+                            id=tid,
+                            name=str(config.get("name") or tid),
+                            description=str(config.get("description") or ""),
                             builtin=False,
-                            tags=config.get("tags", []),
-                        ))
+                            tags=[str(t) for t in (config.get("tags") or []) if str(t).strip()],
+                            cover_url=_cover_url_for(tid, str(config.get("cover_image") or "")),
+                            sort_order=int(config.get("sort_order", 500) or 500),
+                        )
+                    )
             except Exception:
                 # P1-16: 引用未定义的 config_path 会从 except 里抛 NameError → 整个列表 500
                 logger.warning("Failed to parse type config: %s", f.name, exc_info=True)
                 continue
 
+    result.sort(key=lambda x: (x.sort_order, x.id))
     return result
+
+
+@router.get("/covers/{type_id}")
+async def get_type_cover(type_id: str) -> FileResponse:
+    """获取视频类型封面图（三层优先级：用户封面 → 插件封面 → 内置核心封面）。"""
+    path = _resolve_cover_file(type_id)
+    if path is None:
+        raise HTTPException(status_code=404, detail=f"Cover for type '{type_id}' not found")
+    return FileResponse(
+        path=str(path),
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@router.post("/{type_id}/cover")
+async def upload_type_cover(type_id: str, file: UploadFile = File(...)) -> dict[str, str]:
+    """为指定视频类型上传/替换封面图（限制 PNG/JPEG/WEBP，≤ 5 MiB）。"""
+    if CategoryRegistry.get(type_id) is None and _find_yaml(type_id) is None:
+        raise HTTPException(status_code=404, detail=f"Type '{type_id}' not found")
+    ctype = (file.content_type or "").lower().split(";")[0].strip()
+    ext = _COVER_MIME_EXT.get(ctype)
+    if not ext:
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix in _COVER_EXTS:
+            ext = ".jpg" if suffix == ".jpeg" else suffix
+    if not ext:
+        raise HTTPException(status_code=400, detail="仅支持 PNG / JPEG / WEBP 格式封面图")
+
+    content = await file.read(_MAX_COVER_BYTES + 1)
+    if len(content) > _MAX_COVER_BYTES:
+        raise HTTPException(status_code=413, detail="封面图体积不能超过 5 MiB")
+    if not content:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+
+    _USER_COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    # 清理该 type_id 先前的不同后缀旧封面，避免扩展名遮蔽
+    for old_ext in _COVER_EXTS:
+        old = _USER_COVERS_DIR / f"{type_id}{old_ext}"
+        if old.exists() and old_ext != ext:
+            old.unlink(missing_ok=True)
+
+    target = _USER_COVERS_DIR / f"{type_id}{ext}"
+    tmp = target.with_suffix(f"{ext}.part")
+    tmp.write_bytes(content)
+    tmp.replace(target)
+
+    # 若存在自定义 YAML，顺手同步 cover_image 字段
+    yaml_path = _find_yaml(type_id)
+    if yaml_path is not None:
+        try:
+            cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                cfg["cover_image"] = target.name
+                yaml_path.write_text(
+                    yaml.dump(cfg, allow_unicode=True, default_flow_style=False, sort_keys=False),
+                    encoding="utf-8",
+                )
+        except Exception:
+            logger.warning("同步类型 %s 的 cover_image 到 YAML 失败", type_id, exc_info=True)
+
+    return {"cover_url": f"/api/type-maker/covers/{type_id}?v={int(time.time())}"}
 
 
 @router.get("/{type_id}")
@@ -163,9 +286,10 @@ async def get_type(type_id: str) -> dict:
     if yaml_path:
         config = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         config["_source_file"] = str(yaml_path)
+        config["cover_url"] = _cover_url_for(type_id, str(config.get("cover_image") or ""))
         return config
 
-    # 内置类型：返回基本信息 + 插件声明的 Prompt/规则/指标（详情页可读）
+    # 内置/插件类型：返回基本信息 + 插件声明的 Prompt/规则/指标（详情页可读）
     bundle = plugin.get_prompt_bundle()
     # 内置插件的镜头参数由 translate_persona 推导；默认 Persona 只用于展示。
     from clipwright.schema.persona import ParameterLayer
@@ -184,9 +308,12 @@ async def get_type(type_id: str) -> dict:
     }
     return {
         "id": plugin.plugin_id,
-        "name": plugin.display_name,
+        "name": plugin.display_name or plugin.plugin_id,
         "description": plugin.description,
-        "builtin": True,
+        "builtin": bool(getattr(plugin, "is_builtin", False)),
+        "tags": list(getattr(plugin, "tags", []) or []),
+        "cover_url": _cover_url_for(plugin.plugin_id, str(getattr(plugin, "cover_image", "") or "")),
+        "sort_order": int(getattr(plugin, "sort_order", 100) or 100),
         "shot_params": shot_params,
         "prompts": {k: v.model_dump(mode="json") for k, v in (bundle.slots or {}).items()},
         "param_rules": [r.model_dump(mode="json") for r in plugin.get_param_rules()],

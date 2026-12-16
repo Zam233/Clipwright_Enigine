@@ -40,6 +40,7 @@ from .loop import *  # noqa: F401,F403
 from .mg import *  # noqa: F401,F403
 from .material import *  # noqa: F401,F403
 from .chat import CHAT_TITLE_SYSTEM  # noqa: F401
+from .harness_entry import HARNESS_INTAKE_PARSE_SYSTEM  # noqa: F401
 from .m4_workflow import (  # noqa: F401
     ANIMATION_STAGE_A_PLAN_SYSTEM,
     ANIMATION_STAGE_B_CODEGEN_SYSTEM,

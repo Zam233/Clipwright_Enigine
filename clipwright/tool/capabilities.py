@@ -61,6 +61,7 @@ CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
     "tts": ("text_to_speech",),
     "voice_clone": ("voice_clone",),
     "transcribe": ("whisper_transcribe",),
+    "speech_activity": ("speech_activity",),
     # PV 引擎（插件贡献；无插件时下面这些能力就是"不可用"，调用方必须降级）
     "pv_authoring": ("pv_engine_init",),
     "pv_audit": ("pv_engine_audit",),

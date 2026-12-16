@@ -24,10 +24,15 @@ from clipwright.schema.timeline import Clip, Timeline
 class BaseCategoryPlugin(BasePlugin):
     """视频类型插件基类。"""
 
-    # 插件标识
+    # 插件标识与展示元数据（创作台卡片网格消费）
     plugin_id: str = ""
     display_name: str = ""
     description: str = ""
+    tags: list[str] = []
+    cover_image: str = ""
+    cover_path: str = ""
+    sort_order: int = 100
+    is_builtin: bool = False
 
     def initialize(self) -> None:
         """默认初始化（注册到 CategoryRegistry）。子类可覆盖。"""

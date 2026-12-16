@@ -30,7 +30,10 @@ from clipwright.schema.persona import ParameterLayer
 class LyricMvPlugin(BaseCategoryPlugin):
     plugin_id = "lyric_mv"
     display_name = "歌词 MV / PV"
-    description = "歌词驱动的音乐影像：一句词一镜，切点落拍，文字与版画质感为主"
+    description = "歌词驱动的音乐影像，一句词一镜、切点落拍，主打版式与视觉氛围"
+    tags = ["AI MV", "音乐", "视觉排版"]
+    sort_order = 60
+    is_builtin = True
 
     # ── 旧接口（保持兼容：参数翻译）────────────────────────────────────
 

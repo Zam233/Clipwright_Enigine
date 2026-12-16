@@ -69,6 +69,9 @@ class InitRequest(BaseModel):
     script_text: str = ""
     audio_duration_sec: float = 0
     extra: dict[str, Any] = {}
+    # #13：主输入框复合内容原文 + 原素材引用（asset_id/path/role），均由模型解构后归档
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 from clipwright.schema.visual_comment import (
@@ -91,6 +94,9 @@ class ChatRequest(BaseModel):
     attached_material_paths: list[str] = Field(default_factory=list)
     # R4-BE-1（#5）：用户在 Copilot 输入栏通过 @幕/@片段/@轨道 显式引用的上下文实体
     context_refs: list[dict[str, Any]] = Field(default_factory=list)
+    # #13：复合内容原文 + 原素材引用（可选）
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class EditRequest(BaseModel):
@@ -146,6 +152,9 @@ class ProceedRequest(BaseModel):
     # 但此前全仓无任何写入方，功能永久禁用
     cut_on_beat: bool = False
     beat_bpm: float = Field(default=0, ge=0, le=300)
+    # #13：入口复合文本与口播原片/素材引用（原样透传到任务上下文/黑板）
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ── API 端点 ─────────────────────────────────
@@ -161,6 +170,24 @@ async def init_session(req: InitRequest, request: Request) -> dict:
         "audio_duration_sec": req.audio_duration_sec,
         **req.extra,
     }
+    # #13：主输入框复合输入 + 原素材引用 → 模型解构（保留原文）
+    if req.intake_text.strip() or req.source_assets:
+        try:
+            intake = await _service.parse_intake(req.intake_text, req.source_assets)
+        except Exception as _intake_err:  # noqa: BLE001 — 解析失败不阻断建会话
+            logger.warning("复合输入解构失败（保留原文）: %s", _intake_err)
+            intake = {
+                "raw": req.intake_text, "parsed": {}, "source_assets": req.source_assets,
+                "parse_status": "failed", "error": str(_intake_err)[:300],
+            }
+        user_inputs["intake"] = intake
+        user_inputs["intake_text"] = req.intake_text
+        user_inputs["source_assets"] = req.source_assets
+        parsed = intake.get("parsed") if isinstance(intake.get("parsed"), dict) else {}
+        if not str(user_inputs.get("topic") or "").strip() and parsed.get("topic"):
+            user_inputs["topic"] = str(parsed["topic"])
+        if not str(user_inputs.get("script_text") or "").strip() and parsed.get("script"):
+            user_inputs["script_text"] = str(parsed["script"])
     session = await asyncio.to_thread(_service.create_session, user_inputs)
     # 登记会话归属（jwt 模式下其余端点据此校验）
     from clipwright.authz import current_user_id
@@ -363,6 +390,8 @@ async def chat_message(req: ChatRequest, request: Request) -> dict:
                 visual_comments=[c.model_dump(mode="json") for c in req.visual_comments],
                 attached_material_paths=list(req.attached_material_paths),
                 context_refs=list(req.context_refs),
+                intake_text=req.intake_text,
+                source_assets=list(req.source_assets),
             ),
             CHAT_HARD_TIMEOUT,
         )
@@ -400,6 +429,8 @@ async def chat_stream(
     visual_comments_json: str = Form(""),
     attached_material_paths_json: str = Form(""),
     context_refs_json: str = Form(""),
+    intake_text: str = Form(""),
+    source_assets_json: str = Form(""),
     request: Request = None,
 ):
     _require_session_owner(request, session_id)
@@ -435,6 +466,15 @@ async def chat_stream(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"无效的 context_refs_json: {exc}") from exc
 
+    parsed_source_assets: list[dict[str, Any]] = []
+    if source_assets_json.strip():
+        try:
+            raw_assets = json.loads(source_assets_json)
+            if isinstance(raw_assets, list):
+                parsed_source_assets = [dict(x) for x in raw_assets if isinstance(x, dict)]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"无效的 source_assets_json: {exc}") from exc
+
     """SSE 流式对话 — 逐块推送状态和结果。"""
     async def event_stream():
         try:
@@ -446,6 +486,8 @@ async def chat_stream(
                 visual_comments=parsed_comments,
                 attached_material_paths=parsed_materials,
                 context_refs=parsed_context_refs,
+                intake_text=intake_text,
+                source_assets=parsed_source_assets,
             ):
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
         except Exception as e:
@@ -979,6 +1021,30 @@ async def _proceed_as_task(*, session: dict, req: "ProceedRequest", request: Req
         # Task 执行侧唯一读的口径（见 agent_kernel._run_tool_loop）
         "dry_run": _dry_run,
     })
+    # #13：原素材识别摘要注入任务上下文（口播原片/素材 → 主 Agent 可自主决定如何使用）
+    try:
+        from clipwright.services import recognition as _rec_mod
+
+        _source_media: list[dict[str, Any]] = []
+        for _asset in (extra.get("source_assets") or [])[:30]:
+            if not isinstance(_asset, dict):
+                continue
+            _ref = str(_asset.get("asset_id") or _asset.get("rel_path") or _asset.get("path") or "").strip()
+            if not _ref:
+                continue
+            _rec = None
+            try:
+                _rec = _rec_mod.get_recognition(ws.project_id, _ref)
+            except Exception:  # noqa: BLE001 — 识别读取失败不阻断开工
+                _rec = None
+            _item = {"asset_id": _ref, "recognition": _rec_mod.recognition_summary(_rec)}
+            if _asset.get("role"):
+                _item["role"] = str(_asset.get("role"))
+            _source_media.append(_item)
+        if _source_media:
+            extra["source_media"] = _source_media
+    except Exception as _rec_err:  # noqa: BLE001
+        logger.warning("任务上下文注入识别摘要失败（继续）: %s", _rec_err)
     task_req = TaskRequest(
         topic=str(pipeline_req.topic or req.session_id),
         persona_id=pipeline_req.persona_id,
@@ -1147,6 +1213,9 @@ async def proceed_to_pipeline(req: ProceedRequest, request: Request) -> dict:
             "animation_intents": animation_intents,
             "creative_brief": session.get("creative_brief"),
             "production_plan": session.get("production_plan"),
+            # #13：入口复合输入 + 素材引用（任务上下文/黑板可见）
+            "intake": user_inputs.get("intake") if isinstance(user_inputs.get("intake"), dict) else {},
+            "source_assets": user_inputs.get("source_assets") or [],
             # V58：管线带上会话 id，结构阶段的规划偏离才能写回本会话的规划书
             "session_id": req.session_id,
             "pipeline_timeout_sec": _pipeline_timeout,

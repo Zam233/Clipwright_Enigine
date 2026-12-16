@@ -1,0 +1,10 @@
+id: "speech_edit_builtin"
+name: "口播剪辑执行能力（SpeechEditPlan → Timeline）"
+version: "1.0.0"
+kind: "capability"
+description: "把口播剪辑决策（SpeechEditPlan）落到 Timeline：源内裁切视频/原声音频同步、删除段跳剪、字幕时间重映射；第三方插件声明更高 capability_priority 即可热接管"
+author: "Clipwright Team"
+entry_point: "speech_edit_builtin.main"
+api_version: "2"
+contributions:
+  - { kind: tool, id: speech_edit_apply }

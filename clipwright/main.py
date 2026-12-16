@@ -104,10 +104,13 @@ from clipwright.api import workspace as workspace_api
 from clipwright.api import diagnostics as diagnostics_api
 from clipwright.category import (
     CategoryRegistry,
+    CinematicStoryPlugin,
     DigitalReviewPlugin,
+    ExplainerAnimationPlugin,
     KichikuFastcutPlugin,
     KnowledgeLongformPlugin,
     LyricMvPlugin,
+    TalkingHeadPlugin,
     VlogDailyPlugin,
 )
 from clipwright.plugins import PluginLoader
@@ -371,12 +374,15 @@ async def lifespan(app: FastAPI):
 
 def _register_builtin_plugins() -> None:
     """注册所有内置视频类型插件。"""
-    CategoryRegistry.register(KnowledgeLongformPlugin())
-    CategoryRegistry.register(KichikuFastcutPlugin())
-    CategoryRegistry.register(DigitalReviewPlugin())
-    CategoryRegistry.register(VlogDailyPlugin())
+    CategoryRegistry.register(KnowledgeLongformPlugin(), builtin=True)
+    CategoryRegistry.register(TalkingHeadPlugin(), builtin=True)
+    CategoryRegistry.register(CinematicStoryPlugin(), builtin=True)
+    CategoryRegistry.register(ExplainerAnimationPlugin(), builtin=True)
+    CategoryRegistry.register(KichikuFastcutPlugin(), builtin=True)
+    CategoryRegistry.register(DigitalReviewPlugin(), builtin=True)
+    CategoryRegistry.register(VlogDailyPlugin(), builtin=True)
     # MV/PV 线的主类型；plan/PRD 一直在用它，但此前没有注册（V35 因此无从判起）
-    CategoryRegistry.register(LyricMvPlugin())
+    CategoryRegistry.register(LyricMvPlugin(), builtin=True)
 
 
 app = FastAPI(

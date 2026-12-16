@@ -20,7 +20,10 @@ from clipwright.schema.persona import ParameterLayer
 class KnowledgeLongformPlugin(BaseCategoryPlugin):
     plugin_id = "knowledge_longform"
     display_name = "知识区长片"
-    description = "高密度信息输出、强逻辑链条的知识类视频"
+    description = "高密度信息输出与强逻辑拆解，配结构化章节、信息卡与 B-roll"
+    tags = ["知识", "科学科普", "人文历史"]
+    sort_order = 10
+    is_builtin = True
 
     def translate_persona(self, params: ParameterLayer) -> dict[str, Any]:
         rhythm = params.rhythm
