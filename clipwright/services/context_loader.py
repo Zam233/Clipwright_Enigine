@@ -417,7 +417,7 @@ def _context_refs_digest(task: Any) -> tuple[str, int]:
 
 
 def _harness_intake_digest(task: Any) -> tuple[str, int]:
-    """#13：入口复合输入原文/解构 + 原素材识别摘要（只注入结构化摘要，不塞全文转写）。"""
+    """#13：入口复合输入原文/解构 + 原始素材清单（含未识别状态）+ 配音偏好与当前裁决。"""
     try:
         request = getattr(task, "request", task)
         extra = dict(getattr(request, "extra", {}) or {})
@@ -425,30 +425,86 @@ def _harness_intake_digest(task: Any) -> tuple[str, int]:
         return "", 0
     intake = extra.get("intake") if isinstance(extra.get("intake"), dict) else {}
     source_media = extra.get("source_media") if isinstance(extra.get("source_media"), list) else []
+    source_assets = extra.get("source_assets") if isinstance(extra.get("source_assets"), list) else []
+    tts_pref = extra.get("tts_preference") if isinstance(extra.get("tts_preference"), dict) else {}
+    audio_strategy = extra.get("audio_strategy") if isinstance(extra.get("audio_strategy"), dict) else {}
     lines: list[str] = []
-    raw = str(intake.get("raw") or "").strip()
+    raw = str(intake.get("raw") or extra.get("intake_text") or "").strip()
     if raw:
         lines.append("## 用户复合输入（原文）\n" + raw[:5000])
     parsed = intake.get("parsed") if isinstance(intake.get("parsed"), dict) else {}
     if parsed:
         lines.append("## 复合输入解构（仅参考，不得改写原文约束）\n" + json.dumps(parsed, ensure_ascii=False)[:4000])
-    if source_media:
+
+    # 合并 source_media（带识别摘要）与 source_assets（原始未识别清单）
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for m in source_media[:30]:
+        if isinstance(m, dict):
+            aid = str(m.get("asset_id") or m.get("rel_path") or "")
+            if aid:
+                seen_ids.add(aid)
+            merged.append(m)
+    for a in source_assets[:30]:
+        if not isinstance(a, dict):
+            continue
+        aid = str(a.get("asset_id") or a.get("rel_path") or a.get("path") or "")
+        if aid and aid in seen_ids:
+            continue
+        if aid:
+            seen_ids.add(aid)
+        merged.append({
+            "asset_id": aid,
+            "rel_path": str(a.get("rel_path") or ""),
+            "file_name": str(a.get("file_name") or ""),
+            "kind": str(a.get("kind") or ""),
+            "role": str(a.get("role") or ""),
+            "recognition": {"status": str(a.get("status") or "unrecognized"), "summary": {}},
+        })
+
+    if merged:
         rows: list[str] = []
-        for m in source_media[:30]:
-            if not isinstance(m, dict):
-                continue
+        has_unrecognized = False
+        for m in merged[:30]:
             rec = m.get("recognition") if isinstance(m.get("recognition"), dict) else {}
+            st = str(rec.get("status") or "unrecognized")
+            if st in ("unrecognized", "pending"):
+                has_unrecognized = True
             summ = rec.get("summary") if isinstance(rec.get("summary"), dict) else {}
-            rows.append(
-                f"- asset_id={m.get('asset_id', '')} role={m.get('role', '')} "
-                f"status={rec.get('status', 'pending')} "
-                f"summary={json.dumps(summ, ensure_ascii=False)[:400]}"
-            )
-        if rows:
-            lines.append("## 已上传素材识别摘要（口播原片/素材，可继续用工具读取详细识别结果）\n" + "\n".join(rows))
+            parts = [f"asset_id={m.get('asset_id', '')}"]
+            if m.get("rel_path"):
+                parts.append(f"rel_path={m.get('rel_path')}")
+            if m.get("file_name"):
+                parts.append(f"name={m.get('file_name')}")
+            if m.get("kind"):
+                parts.append(f"kind={m.get('kind')}")
+            if m.get("role"):
+                parts.append(f"role={m.get('role')}")
+            parts.append(f"status={st}")
+            if summ:
+                parts.append(f"summary={json.dumps(summ, ensure_ascii=False)[:400]}")
+            rows.append("- " + " ".join(parts))
+        header = (
+            "## 已上传素材清单（存在未识别素材，请先按需调用 `asset_recognize` 识别画面与口播后再做配音与规划决策）"
+            if has_unrecognized
+            else "## 已上传素材识别摘要（如需完整转写/切点请调用 `read_asset_recognition`）"
+        )
+        lines.append(header + "\n" + "\n".join(rows))
+
+    if tts_pref:
+        lines.append(
+            "## 用户配音偏好（tts_preference，需结合素材识别结果调用 `set_audio_strategy` 落账）\n"
+            + json.dumps(tts_pref, ensure_ascii=False)[:1000]
+        )
+    if audio_strategy:
+        lines.append(
+            "## 当前已落账配音策略（audio_strategy）\n"
+            + json.dumps(audio_strategy, ensure_ascii=False)[:1000]
+        )
+
     if not lines:
         return "", 0
-    return "\n\n".join(lines), len(source_media)
+    return "\n\n".join(lines), len(merged)
 
 
 def _script_digest(task: Any, root: Path | None) -> tuple[str, dict[str, Any] | None]:

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -381,19 +382,22 @@ async def workspace_media_tree(project_id: str, limit: int = Query(default=2000)
 
 @router.post("/{project_id}/materials")
 async def upload_material(project_id: str, file: UploadFile = File(...),
-                          overwrite: bool = Query(default=False)) -> dict[str, Any]:
-    """上传到 ``materials/<kind>/``，随后同步排一次索引（单文件）。
+                          overwrite: bool = Query(default=False),
+                          auto_index: bool = Query(default=True),
+                          auto_recognize: bool = Query(default=False)) -> dict[str, Any]:
+    """上传到 ``materials/<kind>/``，可选是否同步索引与触发识别。
+
+    架构修订（2026-12-16）：
+    - 默认 ``auto_recognize=False``：上传本身只负责安全流式落盘，不再抢跑多模态识别，
+      识别权统一交给点击「发送」后唤醒的主 Agent（``asset_recognize`` 语义能力工具）；
+    - ``auto_index=False``（``/create`` 发送批传使用）：写盘时流式顺带算 sha256 并写轻量未索引登记，
+      毫秒级完成落盘，把探测/视觉/转写全部交给主 Agent 按需编排。
 
     devplan 2026-11-02 T3.1 三项改动（前两项是缺陷修复）：
 
-    1. **流式写盘**：旧实现 `data = await file.read()` 把整个文件读进内存——用户传一个
-       1.8 GiB 的素材，后端进程就吃掉 1.8 GiB。现在按 1 MiB 分块写到
-       `materials/<kind>/<name>.part`，成功后 `os.replace` 原子替换成正式名。
-       为什么必须 `.part`：中途取消/断流时不能留下"看起来完整"的半截文件——目录树是按
-       磁盘真实文件扫的，半截文件会被当成可用素材拖进时间线。
-    2. **2 GiB 硬上限**：超过直接 413，并删掉 `.part`（不留垃圾）。
-    3. **同名默认 409**：拒绝覆盖（覆盖会让时间线里已引用的路径悄悄换内容）。
-       真要覆盖时显式 `?overwrite=true`。
+    1. **流式写盘**：按 1 MiB 分块写到 ``materials/<kind>/<name>.part``，成功后 ``os.replace`` 原子替换。
+    2. **2 GiB 硬上限**：超过直接 413，并删掉 ``.part``（不留垃圾）。
+    3. **同名默认 409**：拒绝覆盖；真要覆盖时显式 ``?overwrite=true``。
     """
     from clipwright.services.workspace_index import scan_and_index
 
@@ -414,6 +418,7 @@ async def upload_material(project_id: str, file: UploadFile = File(...),
     part = target.with_name(target.name + ".part")
     written = 0
     chunk_size = 1024 * 1024
+    hasher = hashlib.sha256()
     try:
         with part.open("wb") as fh:
             while True:
@@ -425,6 +430,7 @@ async def upload_material(project_id: str, file: UploadFile = File(...),
                     raise HTTPException(
                         status_code=413,
                         detail=f"文件超过上限 {UPLOAD_MAX_BYTES // (1024 ** 3)} GiB")
+                hasher.update(chunk)
                 fh.write(chunk)
     except HTTPException:
         part.unlink(missing_ok=True)
@@ -437,27 +443,62 @@ async def upload_material(project_id: str, file: UploadFile = File(...),
         part.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="空文件")
     os.replace(part, target)
+    sha = hasher.hexdigest()
+    rel = str(target.relative_to(ws.dirs().materials)).replace(os.sep, "/")
     ws_mod.add_event(project_id, "info", f"收到上传：{name}",
-                     {"kind": kind, "bytes": written, "overwrite": bool(overwrite)})
-    report = await scan_and_index(ws)
-    # #13：上传后返回 asset_id/sha256 并异步触发自动识别（不阻塞上传响应；识别失败只记状态）
+                     {"kind": kind, "bytes": written, "overwrite": bool(overwrite),
+                      "auto_index": bool(auto_index), "auto_recognize": bool(auto_recognize)})
+
+    if auto_index:
+        report = await scan_and_index(ws)
+        registry = ws.load_registry()
+        sha = str(((registry.get("paths") or {}).get(rel) or {}).get("sha256") or sha)
+    else:
+        report = {"scanned": 0, "new": 0, "indexed": 0, "deduped": 0, "failed": 0, "skipped": True}
+        # 写入轻量未索引登记：零 ffprobe/视觉开销，保证 /materials 与 resolve_asset(sha) 立即寻址
+        try:
+            st = target.stat()
+            registry = ws.load_registry()
+            registry.setdefault("materials", {})
+            registry.setdefault("paths", {})
+            registry["paths"][rel] = {"sha256": sha, "size": written, "mtime": st.st_mtime}
+            if sha not in registry["materials"]:
+                registry["materials"][sha] = {
+                    "sha256": sha,
+                    "asset_id": sha,
+                    "rel": rel,
+                    "path": str(target),
+                    "kind": kind,
+                    "size": written,
+                    "status": "unindexed",
+                    "indexed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+            ws.save_registry(registry)
+        except Exception as exc:  # noqa: BLE001 — 登记失败不阻断上传
+            logger.warning("轻量素材登记失败（继续） %s: %s", rel, exc)
+
     from clipwright.services import recognition as rec_mod
 
-    rel = str(target.relative_to(ws.dirs().materials)).replace(os.sep, "/")
-    registry = ws.load_registry()
-    sha = str(((registry.get("paths") or {}).get(rel) or {}).get("sha256") or "")
-    try:
-        rec = await rec_mod.submit_recognition(project_id, sha or rel, role="")
-        summary = rec_mod.recognition_summary(rec_mod.load_recognition(ws, str(rec.get("asset_id") or sha or rel)))
-    except Exception as exc:  # noqa: BLE001 — 识别触发失败不能让上传失败
-        logger.warning("上传后触发识别失败 %s: %s", rel, exc)
-        rec = {"asset_id": sha or rel, "status": "failed"}
-        summary = {"status": "failed", "error": str(exc)[:200], "summary": {}}
+    asset_id = sha or rel
+    if auto_recognize:
+        try:
+            rec = await rec_mod.submit_recognition(project_id, asset_id, role="")
+            asset_id = str(rec.get("asset_id") or asset_id)
+            summary = rec_mod.recognition_summary(rec_mod.load_recognition(ws, asset_id))
+            rec_payload = {"status": rec.get("status") or summary.get("status"), **summary}
+        except Exception as exc:  # noqa: BLE001 — 识别触发失败不能让上传失败
+            logger.warning("上传后触发识别失败 %s: %s", rel, exc)
+            rec_payload = {"status": "failed", "error": str(exc)[:200], "summary": {}}
+    else:
+        existing_rec = rec_mod.load_recognition(ws, asset_id)
+        summary = rec_mod.recognition_summary(existing_rec)
+        rec_payload = {"status": summary.get("status") or "unrecognized", **summary}
+
     return {
         "project_id": project_id, "saved": str(target), "kind": kind,
         "bytes": written, "overwritten": bool(overwrite), "scan": report,
-        "rel_path": rel, "sha256": sha, "asset_id": str(rec.get("asset_id") or sha or rel),
-        "recognition": {"status": rec.get("status") or summary.get("status"), **summary},
+        "rel_path": rel, "sha256": sha, "asset_id": asset_id,
+        "recognition": rec_payload,
     }
 
 

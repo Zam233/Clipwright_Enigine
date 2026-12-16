@@ -72,6 +72,19 @@ class InitRequest(BaseModel):
     # #13：主输入框复合内容原文 + 原素材引用（asset_id/path/role），均由模型解构后归档
     intake_text: str = ""
     source_assets: list[dict[str, Any]] = Field(default_factory=list)
+    tts_preference: dict[str, Any] = Field(default_factory=dict)
+
+
+class HarnessStartRequest(BaseModel):
+    """2026-12-16 真 Harness 入口：点击「发送」后直接建会话并唤醒主 Agent 自主识别与决策。"""
+    project_id: str
+    intake_text: str = ""
+    source_assets: list[dict[str, Any]] = Field(default_factory=list)
+    tts_preference: dict[str, Any] = Field(default_factory=dict)
+    category_plugin_id: str = ""
+    persona_id: str = "default"
+    material_source_ids: list[str] = Field(default_factory=list)
+    workspace_name: str = ""
 
 
 from clipwright.schema.visual_comment import (
@@ -155,6 +168,7 @@ class ProceedRequest(BaseModel):
     # #13：入口复合文本与口播原片/素材引用（原样透传到任务上下文/黑板）
     intake_text: str = ""
     source_assets: list[dict[str, Any]] = Field(default_factory=list)
+    tts_preference: dict[str, Any] = Field(default_factory=dict)
 
 
 # ── API 端点 ─────────────────────────────────
@@ -198,6 +212,32 @@ async def init_session(req: InitRequest, request: Request) -> dict:
         for _k in list(_session_owners)[: len(_session_owners) - 500]:
             _session_owners.pop(_k, None)
     return session
+
+
+@router.post("/harness-start")
+async def harness_start_session(req: HarnessStartRequest, request: Request) -> dict:
+    """真 Harness 首轮启动：点击「发送」后立即创建会话并唤醒主 Agent 自主识别素材与口播。"""
+    try:
+        res = await _service.start_harness_session(
+            project_id=req.project_id,
+            intake_text=req.intake_text,
+            source_assets=list(req.source_assets),
+            tts_preference=dict(req.tts_preference),
+            category_plugin_id=req.category_plugin_id,
+            persona_id=req.persona_id,
+            material_source_ids=list(req.material_source_ids),
+            workspace_name=req.workspace_name,
+            request=request,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from clipwright.authz import current_user_id
+
+    _session_owners[res.get("session_id", "")] = current_user_id(request) or ""
+    if len(_session_owners) > 500:
+        for _k in list(_session_owners)[: len(_session_owners) - 500]:
+            _session_owners.pop(_k, None)
+    return res
 
 
 @router.post("/edit")
@@ -1043,6 +1083,15 @@ async def _proceed_as_task(*, session: dict, req: "ProceedRequest", request: Req
             _source_media.append(_item)
         if _source_media:
             extra["source_media"] = _source_media
+        # 2026-12-16：透传用户配音偏好与主 Agent 首轮已落账的 audio_strategy（零重复识别、防误配音）
+        _tts_pref = dict(req.tts_preference or {}) or dict(user_inputs.get("tts_preference") or {})
+        if _tts_pref:
+            extra["tts_preference"] = _tts_pref
+        _saved_strategy = _rec_mod.load_audio_strategy(ws)
+        if _saved_strategy is not None:
+            extra["audio_strategy"] = _saved_strategy.model_dump()
+        elif isinstance(user_inputs.get("audio_strategy"), dict):
+            extra["audio_strategy"] = dict(user_inputs["audio_strategy"])
     except Exception as _rec_err:  # noqa: BLE001
         logger.warning("任务上下文注入识别摘要失败（继续）: %s", _rec_err)
     task_req = TaskRequest(
@@ -1060,6 +1109,17 @@ async def _proceed_as_task(*, session: dict, req: "ProceedRequest", request: Req
     kernel = AgentKernel()
     task = kernel.create(task_req, limits=TaskLimits(max_turns=160, max_tool_calls=800))
     task.session_id = str(getattr(req, "session_id", "") or "")
+    # 继承首轮 Harness 规划任务的黑板（含 audio_strategy 等已落账决策，不变量 #18）
+    try:
+        _prev_tid = str(user_inputs.get("harness_intake_task_id") or "").strip()
+        if _prev_tid and _prev_tid != task.id:
+            kernel.seed_blackboard(_prev_tid, task.id)
+        if isinstance(extra.get("audio_strategy"), dict):
+            from clipwright.services import task_blackboard as _bb_init
+
+            _bb_init.put(task.id, "audio_strategy", dict(extra["audio_strategy"]), by="master_agent")
+    except Exception as _seed_err:  # noqa: BLE001
+        logger.warning("proceed 继承黑板失败（继续）%s: %s", task.id, _seed_err)
     _register_owner(task.id, request)
     # 会话↔项目绑定：任务结束要把成片时间线写回**这个项目**。旧实现从不写这条绑定，
     # 于是 `task_project_sync.project_id_of()` 在续跑/派发任务上恒拿不到项目 id →

@@ -30,5 +30,7 @@ HARNESS_AUTONOMY_NOTE = (
     '\n- 能力/工具在运行时可能增删或未配置：调用前先了解当前可用能力；缺失时如实说明并改用其他可用能力或降级/跳过，不伪造结果；'
     '\n- 口播原片剪辑由你判断保留/删除片段（生成口播剪辑决策/计划）并通过当前可用能力执行到时间线（源内裁切、原声同步、字幕重映射等），不要在入口或提示词中写死固定静音阈值规则作为主路径。'
 )
-LOOP_NORMAL_SYSTEM += HARNESS_AUTONOMY_NOTE
-LOOP_PLAN_ONLY_SYSTEM += HARNESS_AUTONOMY_NOTE
+from clipwright.prompts.harness_entry import HARNESS_INTAKE_AGENT_GUIDE  # noqa: E402
+
+LOOP_NORMAL_SYSTEM += HARNESS_AUTONOMY_NOTE + HARNESS_INTAKE_AGENT_GUIDE
+LOOP_PLAN_ONLY_SYSTEM += HARNESS_AUTONOMY_NOTE + HARNESS_INTAKE_AGENT_GUIDE
