@@ -1243,6 +1243,7 @@ async def execute(
             "workspace_root": extra_ctx.get("workspace_root"),
             "project_id": extra_ctx.get("workspace_project_id") or extra_ctx.get("project_id"),
             "task_id": str(getattr(task, "id", "") or ""),
+            "session_id": str(extra_ctx.get("session_id") or getattr(task, "session_id", "") or ""),
         }
         try:
             entry0 = next((e for e in build_surface() if e.name == name), None)

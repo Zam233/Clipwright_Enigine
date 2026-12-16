@@ -103,6 +103,11 @@ from clipwright.tool.workspace_search import (
 from clipwright.tool.image import ImageToClipTool
 from clipwright.tool.vision import SceneDetectTool, SemanticMatchTool
 from clipwright.tool.vision_batch import ReadImageBatchTool
+from clipwright.tool.asset_recognition import (
+    ReadAssetRecognitionTool,
+    RecognizeAssetTool,
+    SetAudioStrategyTool,
+)
 
 
 def register_builtin_tools() -> None:
@@ -216,6 +221,10 @@ def register_builtin_tools() -> None:
         SubtitleBatchEditTool(),
         SubtitlePipelineActionTool(),
         ChapterManageTool(),
+        # —— 主 Agent 多模态识别与配音策略裁决工具（2026-12-16 真 Harness 重构）——
+        RecognizeAssetTool(),
+        ReadAssetRecognitionTool(),
+        SetAudioStrategyTool(),
     ]
     for tool in tools:
         ToolRegistry.register(tool)

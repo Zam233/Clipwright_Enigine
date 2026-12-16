@@ -26,6 +26,7 @@ from clipwright.config import logger
 from clipwright.schema.harness_entry import (
     AssetRecognition,
     AudioRecognition,
+    AudioStrategyDecision,
     MediaProbe,
     MusicRecognition,
     RecognitionStatus,
@@ -84,16 +85,42 @@ def save_recognition(ws: Workspace, rec: AssetRecognition) -> Path:
     return path
 
 
+def audio_strategy_path(ws: Workspace) -> Path:
+    return ws.dirs().reports / "audio-strategy.json"
+
+
+def load_audio_strategy(ws: Workspace) -> Optional[AudioStrategyDecision]:
+    path = audio_strategy_path(ws)
+    if not path.is_file():
+        return None
+    try:
+        return AudioStrategyDecision(**json.loads(path.read_text(encoding="utf-8")))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("配音策略读取失败 %s: %s", path, exc)
+        return None
+
+
+def save_audio_strategy(ws: Workspace, decision: AudioStrategyDecision) -> Path:
+    path = audio_strategy_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    decision.updated_at = _now()
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_text(decision.model_dump_json(indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
 def recognition_summary(rec: Optional[AssetRecognition]) -> dict[str, Any]:
     """给素材列表用的轻量识别摘要（不塞全文转写）。"""
     if rec is None:
-        return {"status": "pending", "summary": {}}
+        return {"status": RecognitionStatus.UNRECOGNIZED.value, "summary": {}}
     summary: dict[str, Any] = {
         "duration_sec": (rec.probe.duration_sec if rec.probe else 0.0),
         "width": (rec.probe.width if rec.probe else 0),
         "height": (rec.probe.height if rec.probe else 0),
         "vision_summary": (rec.vision.summary if rec.vision else ""),
         "vision_tags": list(rec.vision.tags) if rec.vision else [],
+        "has_speech": (rec.audio.has_speech if rec.audio else None),
         "transcript_preview": (rec.audio.transcript[:120] if rec.audio and rec.audio.transcript else ""),
         "silence_count": len(rec.audio.silences) if rec.audio else 0,
         "scene_cut_count": len(rec.video.scene_cuts_sec) if rec.video else 0,
@@ -392,12 +419,56 @@ async def run_recognition(
         media_kind = "video" if probe.has_video else ("audio" if probe.has_audio else "image")
         rec.media_kind = media_kind
 
-    # 2) 视觉摘要：复用工作区索引已生成的 vision（不重复花钱）；没有则跳过并如实标注
-    if wants("vision"):
+    # 2) 视觉摘要：优先复用工作区索引已生成的 vision；未预索引时按需通过视觉能力补齐（仅 image/video）
+    if wants("vision") and media_kind in ("image", "video"):
         vis = _vision_from_entry(entry)
         if vis is not None:
             rec.vision = vis
             rec.sources["vision"] = "workspace_index"
+        else:
+            try:
+                from clipwright.services.workspace_index import _grab_frames, _vision_for
+
+                raw_vis = await _vision_for(ws, path, media_kind, enabled=True)
+                if isinstance(raw_vis, dict) and raw_vis.get("status") not in (None, "skipped", "deferred"):
+                    rec.vision = _vision_from_entry({"vision": raw_vis})
+                    rec.sources["vision"] = "workspace_vision"
+                else:
+                    # 若 workspace vision_provider=none，尝试经语义能力 vision_score/read_image 读首帧
+                    frames = await asyncio.to_thread(_grab_frames, path, media_kind, ws.dirs().cache / "vision", 1)
+                    if frames:
+                        v_out, _v_err = await _call_capability(
+                            "vision_score",
+                            image_path=frames[0],
+                            prompt="用简洁中文描述画面主体、场景与关键文字信息（1-2句）。",
+                        )
+                        if v_out is not None:
+                            desc = str(
+                                v_out.get("description")
+                                or v_out.get("summary")
+                                or v_out.get("text")
+                                or v_out.get("content")
+                                or ""
+                            )[:2000]
+                            tags_raw = v_out.get("tags") or []
+                            rec.vision = VisionSummary(
+                                status="ready" if desc else "skipped",
+                                summary=desc,
+                                tags=[str(t)[:64] for t in tags_raw][:20] if isinstance(tags_raw, list) else [],
+                                ocr_text=str(v_out.get("ocr_text") or "")[:2000],
+                                provider=str(v_out.get("provider") or "vision_score"),
+                            )
+                            rec.sources["vision"] = "vision_score"
+                    if rec.vision is None and isinstance(raw_vis, dict):
+                        rec.vision = VisionSummary(
+                            status=str(raw_vis.get("status") or "skipped"),
+                            summary="",
+                            tags=[],
+                            provider=str(raw_vis.get("reason") or ""),
+                        )
+            except Exception as exc:  # noqa: BLE001 — 视觉失败不阻断其他模态
+                logger.warning("按需视觉识别失败 %s: %s", rel, exc)
+                rec.vision = VisionSummary(status="skipped", summary="", tags=[], provider=type(exc).__name__)
 
     # 3) 音频转写/静音（视频有音轨或音频文件）
     audio_failed = False

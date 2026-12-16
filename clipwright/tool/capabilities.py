@@ -34,6 +34,9 @@ CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
     "material_match": ("semantic_match",),
     "scene_detect": ("scene_detect",),
     "media_probe": ("media_probe",),
+    "asset_recognize": ("asset_recognize",),
+    "asset_recognition_read": ("read_asset_recognition",),
+    "audio_strategy_set": ("set_audio_strategy",),
     # 剪辑
     "video_trim": ("video_trim",),
     "video_trim_batch": ("video_trim_batch",),

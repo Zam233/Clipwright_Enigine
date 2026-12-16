@@ -53,11 +53,45 @@ class ReasonCode(str, Enum):
 
 
 class RecognitionStatus(str, Enum):
+    UNRECOGNIZED = "unrecognized"
     PENDING = "pending"
     RUNNING = "running"
     READY = "ready"
     FAILED = "failed"
     PARTIAL = "partial"
+
+
+class TtsPreferenceMode(str, Enum):
+    """创作台用户配音偏好：发送后交由主 Agent 结合识别结果自主裁决。"""
+    AUTO = "auto"                  # 默认：主 Agent 识别含口播原声则免配音，否则用所选音色
+    FORCE_TTS = "force_tts"        # 用户显式要求使用 AI 配音覆盖原声
+    UPLOADED_DUB = "uploaded_dub"  # 用户上传了独立配音音频文件
+
+
+class TtsPreference(BaseModel):
+    mode: str = TtsPreferenceMode.AUTO.value
+    voice_id: Optional[str] = None
+    auto_dub: bool = True
+    audio_path: str = ""
+
+
+class AudioStrategyMode(str, Enum):
+    """主 Agent 基于真实识别结果与用户偏好落账的最终配音策略。"""
+    USE_ORIGINAL_SPEECH = "use_original_speech"
+    GENERATE_TTS = "generate_tts"
+    USE_UPLOADED_DUB = "use_uploaded_dub"
+    BGM_OR_SILENT_ONLY = "bgm_or_silent_only"
+
+
+class AudioStrategyDecision(BaseModel):
+    mode: str = AudioStrategyMode.GENERATE_TTS.value
+    skip_tts: bool = False
+    voice_id: Optional[str] = None
+    audio_path: str = ""
+    speech_asset_ids: list[str] = Field(default_factory=list)
+    reason: str = ""
+    decided_by: str = "master_agent"
+    updated_at: str = ""
 
 
 # ── 识别产物 ────────────────────────────────────────────────────────────────

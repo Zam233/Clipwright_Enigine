@@ -42,6 +42,7 @@ TYPE_MAP: dict[str, str] = {
     "doc_write": "artifact",
     "thinking": "thinking",
     "report": "report",
+    "audio_strategy_decided": "report",
     "question": "question",
     "answer": "answer",
     "narration": "content",
@@ -108,7 +109,7 @@ def _meta_for(event: Any) -> dict[str, Any]:
     for key in ("phase", "stage", "status", "tool", "skill", "agent", "run_id",
                 "duration_ms", "step_id", "chars", "artifact", "path", "title",
                 "kind", "done", "error", "truncated", "capability",
-                "args_brief", "seq_in_run"):
+                "args_brief", "seq_in_run", "audio_strategy"):
         if key in detail and detail[key] is not None:
             meta[key] = detail[key]
     role = _ROLE.get(event.type)

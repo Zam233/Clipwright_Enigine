@@ -475,6 +475,23 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                 if _scene_scripts:
                     script_text = "\n".join(_scene_scripts)
                     notes.append(f"旁白采用规划书逐场景口播稿（{len(_scene_scripts)} 场景）")
+                # 主 Agent 裁决的配音策略（2026-12-16 真 Harness 重构）：
+                # 若 audio_strategy.skip_tts == True（例如检测到口播原声免配音），严格跳过 TTS 旁白合成
+                _audio_strategy = context.extra_params.get("audio_strategy")
+                if not isinstance(_audio_strategy, dict):
+                    _audio_strategy = (
+                        (context.shared_data or {}).get("audio_strategy")
+                        if isinstance(getattr(context, "shared_data", None), dict)
+                        else None
+                    )
+                _skip_tts_by_strategy = bool(
+                    isinstance(_audio_strategy, dict) and _audio_strategy.get("skip_tts") is True
+                )
+                if _skip_tts_by_strategy:
+                    auto_dub = False
+                    _strategy_reason = str(_audio_strategy.get("reason") or _audio_strategy.get("mode") or "")
+                    notes.append(f"遵循主 Agent 配音策略跳过 TTS：{_strategy_reason}")
+
                 # 已上传配音（audio_path）时跳过 TTS——原 has_dub（配音插入）
                 # 与 has_narration（TTS 门控）互不感知，两者同时满足会把上传配音
                 # 与整条 TTS 旁白同时混音，成片出现双语音叠加。

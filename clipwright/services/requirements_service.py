@@ -4121,11 +4121,15 @@ class RequirementsService:
                 return {"task_id": task.id, "run_id": prev.get("run_id", ""),
                         "status": "planning", "reused": True}
         user_inputs = sess.get("user_inputs") or {}
-        ws_project_id = str(user_inputs.get("workspace_name") or session_id)
+        ws_project_id = str(
+            user_inputs.get("project_id")
+            or user_inputs.get("workspace_name")
+            or session_id
+        )
         ws_root = ""
         try:
             ws, _meta = await asyncio.to_thread(
-                ensure_workspace, ws_project_id, name=ws_project_id,
+                ensure_workspace, ws_project_id, name=str(user_inputs.get("workspace_name") or ws_project_id),
             )
             ws_root = str(ws.dirs().root)
         except Exception as exc:  # noqa: BLE001 — 没有工作区就让它落 Workspace(task.id)
@@ -4136,9 +4140,16 @@ class RequirementsService:
             "creative_brief": brief,
             "plan_dispatch": True,
             "script_text": str(user_inputs.get("script_text") or ""),
-            **({"workspace_root": ws_root} if ws_root else {}),
+            **({"workspace_root": ws_root, "workspace_project_id": ws_project_id,
+                "project_id": ws_project_id} if ws_root else {}),
             "persona_id": str(user_inputs.get("persona_id") or ""),
             "category_plugin_id": str(user_inputs.get("category_plugin_id") or ""),
+            **({"intake": user_inputs.get("intake")} if isinstance(user_inputs.get("intake"), dict) else {}),
+            **({"intake_text": str(user_inputs.get("intake_text") or "")} if user_inputs.get("intake_text") else {}),
+            **({"source_assets": list(user_inputs.get("source_assets") or [])} if user_inputs.get("source_assets") else {}),
+            **({"tts_preference": dict(user_inputs.get("tts_preference") or {})} if isinstance(user_inputs.get("tts_preference"), dict) else {}),
+            **({"audio_strategy": dict(user_inputs.get("audio_strategy") or {})} if isinstance(user_inputs.get("audio_strategy"), dict) else {}),
+            **({"material_source_ids": list(user_inputs.get("material_source_ids") or [])} if user_inputs.get("material_source_ids") else {}),
         }
         task_req = TaskRequest(
             topic=str(brief.get("title") or user_inputs.get("topic") or session_id),
@@ -4290,6 +4301,299 @@ class RequirementsService:
             logger.warning("规划书时间线条目写入失败 %s: %s", session_id, exc)
         logger.info("规划书回填完成：session=%s task=%s scenes=%d",
                     session_id, getattr(task, "id", ""), len(scenes))
+
+    # ── 真 Harness 首轮启动（2026-12-16：点击发送后直接唤醒主 Agent 自主识别与决策）──
+
+    async def start_harness_session(
+        self,
+        *,
+        project_id: str,
+        intake_text: str = "",
+        source_assets: list[dict[str, Any]] | None = None,
+        tts_preference: dict[str, Any] | None = None,
+        category_plugin_id: str = "",
+        persona_id: str = "default",
+        material_source_ids: list[str] | None = None,
+        workspace_name: str = "",
+        request: Any = None,
+        schedule_task: bool = True,
+    ) -> dict[str, Any]:
+        """点击「发送」后立即建会话并启动主 Agent Harness 任务（不经无工具 gathering）。"""
+        from clipwright.api.task import _register_owner, _schedule
+        from clipwright.schema.task import TaskLimits, TaskRequest
+        from clipwright.services import session_projection
+        from clipwright.services.agent_kernel import AgentKernel
+        from clipwright.services.async_util import spawn_background
+        from clipwright.services.session_log import get_log as _get_log
+        from clipwright.services.workspace import ensure_workspace
+
+        pid = str(project_id or "").strip()
+        if not pid:
+            raise ValueError("project_id 不能为空")
+        raw_text = str(intake_text or "").strip()
+        assets = [dict(a) for a in (source_assets or []) if isinstance(a, dict)]
+        if not raw_text and not assets:
+            raise ValueError("intake_text 与 source_assets 不能同时为空")
+
+        tts_pref = dict(tts_preference or {})
+        tts_pref.setdefault("mode", "auto")
+        mat_ids = [str(x).strip() for x in (material_source_ids or []) if str(x or "").strip()]
+        first_asset_names = [
+            str(a.get("file_name") or a.get("rel_path") or a.get("asset_id") or "").strip()
+            for a in assets[:3]
+        ]
+        first_asset_names = [n for n in first_asset_names if n]
+        topic = (
+            raw_text.splitlines()[0].strip()[:60]
+            if raw_text
+            else (f"基于素材制作视频（{'、'.join(first_asset_names)}）" if first_asset_names else "视频创作任务")
+        )
+
+        user_inputs: dict[str, Any] = {
+            "project_id": pid,
+            "topic": topic,
+            "persona_id": str(persona_id or "default"),
+            "category_plugin_id": str(category_plugin_id or "knowledge_longform"),
+            "intake_text": raw_text,
+            "source_assets": assets,
+            "intake": {
+                "raw": raw_text,
+                "parsed": {},
+                "source_assets": assets,
+                "parse_status": "deferred_to_master_agent",
+            },
+            "tts_preference": tts_pref,
+            "material_source_ids": mat_ids,
+            "workspace_name": str(workspace_name or topic or pid),
+            "harness_entry": True,
+            "auto_dub": bool(tts_pref.get("auto_dub", True)),
+            "voice_id": tts_pref.get("voice_id") or None,
+            **({"audio_path": str(tts_pref.get("audio_path") or "")} if tts_pref.get("audio_path") else {}),
+        }
+
+        sess = await asyncio.to_thread(self.create_session, user_inputs)
+        session_id = str(sess.get("session_id") or "")
+        messages = list(sess.get("messages") or [])
+        if raw_text:
+            user_msg = raw_text
+        else:
+            joined = "、".join(first_asset_names) or f"{len(assets)} 个素材"
+            user_msg = f"已上传 {len(assets)} 个素材（{joined}），请识别素材内容、判断是否含口播原声并规划制作方案。"
+
+        messages.append({
+            "role": "user",
+            "content": truncate_message(user_msg),
+            "timestamp": datetime.now(tz=TIME_ZONE).isoformat(),
+            "metadata": {
+                "harness_entry": True,
+                "source_assets": assets,
+                "tts_preference": tts_pref,
+            },
+        })
+
+        ws_root = ""
+        try:
+            ws, _meta = await asyncio.to_thread(
+                ensure_workspace, pid, name=str(workspace_name or pid),
+            )
+            ws_root = str(ws.dirs().root)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("harness-start 工作区准备失败（继续）%s: %s", pid, exc)
+
+        extra: dict[str, Any] = {
+            "session_id": session_id,
+            "project_id": pid,
+            "workspace_project_id": pid,
+            "proceed_project_id": pid,
+            **({"workspace_root": ws_root} if ws_root else {}),
+            "harness_intake": True,
+            "plan_dispatch": True,
+            "intake": user_inputs["intake"],
+            "intake_text": raw_text,
+            "source_assets": assets,
+            "tts_preference": tts_pref,
+            "material_source_ids": mat_ids,
+            "persona_id": user_inputs["persona_id"],
+            "category_plugin_id": user_inputs["category_plugin_id"],
+        }
+        task_req = TaskRequest(
+            topic=topic,
+            persona_id=user_inputs["persona_id"],
+            category_plugin_id=user_inputs["category_plugin_id"],
+            duration_sec=0.0,
+            plan_only=True,
+            extra=extra,
+        )
+        kernel = AgentKernel()
+        task = kernel.create(task_req, limits=TaskLimits(max_turns=60, max_tool_calls=160))
+        task.session_id = session_id
+        if request is not None:
+            try:
+                _register_owner(task.id, request)
+            except Exception:  # noqa: BLE001
+                pass
+
+        user_inputs["harness_intake_task_id"] = task.id
+        try:
+            log = _get_log(session_id, project_id=pid)
+            log.append(
+                type="content",
+                content=truncate_message(user_msg),
+                source="requirements",
+                turn=1,
+                meta={"role": "user", "harness_entry": True, "source_assets": assets},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("harness-start 写用户时间线失败 %s: %s", session_id, exc)
+
+        try:
+            session_projection.bind(session_id, task.id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("harness-start 绑定时间线失败 %s: %s", session_id, exc)
+
+        await asyncio.to_thread(
+            self._persist,
+            session_id,
+            "planning",
+            messages,
+            sess.get("creative_brief"),
+            sess.get("production_plan"),
+            user_inputs,
+        )
+        await kernel.plan(task)
+        if schedule_task:
+            _schedule(task.id)
+            spawn_background(
+                self._watch_harness_intake_task(session_id, task.id),
+                name=f"harness-intake-watch-{task.id}",
+            )
+        logger.info("harness-start：project=%s session=%s → task=%s (assets=%d)",
+                    pid, session_id, task.id, len(assets))
+        return {
+            "session_id": session_id,
+            "task_id": task.id,
+            "status": "planning",
+            "project_id": pid,
+            "workspace_root": ws_root,
+        }
+
+    async def _watch_harness_intake_task(self, session_id: str, task_id: str) -> None:
+        """监听主 Agent 首轮 Harness 识别与规划任务，终态自动回填并释放会话（不变量 #14）。"""
+        from clipwright.services.agent_kernel import AgentKernel
+
+        kernel = AgentKernel()
+        missing = 0
+        for _ in range(3600):
+            await asyncio.sleep(1.0)
+            task = kernel.get(task_id)
+            if task is None:
+                missing += 1
+                if missing >= 5:
+                    await self._finalize_harness_intake_task(session_id, None)
+                    return
+                continue
+            missing = 0
+            if not task.terminal:
+                continue
+            try:
+                await self._finalize_harness_intake_task(session_id, task)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("harness-intake 回填失败 %s/%s: %s", session_id, task_id, exc)
+            return
+
+    async def _finalize_harness_intake_task(self, session_id: str, task: Any) -> None:
+        sess = await asyncio.to_thread(self.get_session, session_id) or {}
+        if not sess:
+            return
+        messages = list(sess.get("messages") or [])
+        brief = sess.get("creative_brief")
+        plan = sess.get("production_plan")
+        user_inputs = dict(sess.get("user_inputs") or {})
+        log = _timeline(session_id)
+        turn_no = log.user_turns() or 1
+
+        extra = dict(getattr(getattr(task, "request", None), "extra", None) or {}) if task is not None else {}
+        root = str(extra.get("workspace_root") or "")
+        pid = str(extra.get("workspace_project_id") or extra.get("project_id") or user_inputs.get("project_id") or "")
+
+        # 1) 同步主 Agent 落盘的 audio_strategy（如有）
+        if pid:
+            try:
+                from clipwright.services import recognition as _rec_mod
+                from clipwright.services.workspace import Workspace
+
+                ws = Workspace(pid)
+                if ws.exists:
+                    dec = _rec_mod.load_audio_strategy(ws)
+                    if dec is not None:
+                        user_inputs["audio_strategy"] = dec.model_dump()
+                        user_inputs["auto_dub"] = not dec.skip_tts
+                        if dec.skip_tts and dec.mode == "use_original_speech":
+                            user_inputs["voice_id"] = None
+                        elif dec.voice_id:
+                            user_inputs["voice_id"] = dec.voice_id
+                        if dec.audio_path:
+                            user_inputs["audio_path"] = dec.audio_path
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("harness-intake 同步 audio_strategy 失败 %s: %s", session_id, exc)
+
+        # 2) 回填规划书（若主 Agent 产出了 reports/plan.json）
+        scenes: list[Any] = []
+        if root:
+            try:
+                from pathlib import Path
+
+                p_file = Path(root) / "reports" / "plan.json"
+                if p_file.is_file():
+                    payload = json.loads(p_file.read_text(encoding="utf-8"))
+                    scenes = list(payload.get("scenes") or [])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("harness-intake 读取 plan.json 失败 %s: %s", session_id, exc)
+
+        if scenes:
+            translated = await self._translate_plan(
+                scenes, brief if isinstance(brief, dict) else None,
+                str(user_inputs.get("script_text") or ""),
+            )
+            plan = (
+                translated
+                if isinstance(translated, dict) and translated
+                else {"raw_scenes": scenes, "markdown_content": self._default_markdown(scenes), "legacy": True}
+            )
+            note = "主 Agent 已完成素材识别与制作规划，请审阅确认实施或继续提出修改。"
+            messages.append({
+                "role": "assistant",
+                "content": note,
+                "timestamp": datetime.now(tz=TIME_ZONE).isoformat(),
+                "metadata": {"plan_ready": True, "generated_by": "kernel", "task_released": True},
+            })
+            await asyncio.to_thread(self._persist, session_id, "plan_ready", messages, brief, plan, user_inputs)
+            try:
+                plan_scenes = plan.get("raw_scenes") or plan.get("scenes") or []
+                log.append(
+                    type="plan", content=plan, source="requirements", turn=turn_no,
+                    meta={"role": "assistant", "kind": "production_plan",
+                          "title": str(plan.get("title") or ""),
+                          "scene_count": len(plan_scenes) if isinstance(plan_scenes, list) else 0,
+                          "generated_by": "kernel", "task_id": str(getattr(task, "id", ""))},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        # 3) 未产出 plan.json（例如主 Agent 仅完成识别汇报 / 任务被中止 / capped）：释放会话到 plan_ready 可继续对话
+        task_status = str(getattr(task, "status", "") or "missing")
+        finish = getattr(task, "finish", None)
+        finish_text = str(getattr(finish, "summary", "") or getattr(finish, "reason", "") or "").strip()
+        if task_status != "cancelled":
+            note = finish_text or "主 Agent 已完成本轮处理，可以继续补充要求或确认推进。"
+            messages.append({
+                "role": "assistant",
+                "content": note,
+                "timestamp": datetime.now(tz=TIME_ZONE).isoformat(),
+                "metadata": {"task_released": True, "harness_intake_status": task_status},
+            })
+        await asyncio.to_thread(self._persist, session_id, "plan_ready", messages, brief, plan, user_inputs)
 
 
 def _hdr(name: str) -> str:

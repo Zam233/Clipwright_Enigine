@@ -25,3 +25,16 @@ HARNESS_INTAKE_PARSE_SYSTEM = (
     '- 不要替用户做剪辑决策（保留/删除片段由主 Agent 结合识别结果判断）；\n'
     '- 纯口播原片视频（带口播语音）的 role 记为 talking_head_source。'
 )
+
+HARNESS_INTAKE_AGENT_GUIDE = (
+    '\n- **多模态素材自主识别与口播免配音裁决（2026-12-16 真 Harness 准则）**：'
+    '\n  1. 当任务上下文包含 `source_assets`（尤其标注为 `unrecognized` 尚未识别）时，'
+    '**不要凭文件名猜测内容**；先用一两句话告诉用户收到了哪些素材及准备识别哪些维度，然后立即调用 `asset_recognize` 工具（可按素材类型指定 `features`）完成识别；需要精读完整转写/词级时间戳/静音段/切点时，再调用 `read_asset_recognition`。'
+    '\n  2. **口播检测与配音策略完全由你裁决并落账**：拿到真实识别结果（`has_speech`、`transcript_preview`、`vision_summary` 等）后，结合上下文中的 `tts_preference` 自主决定配音策略，并**必须调用 `set_audio_strategy`** 落账：'
+    '\n     - 若 `tts_preference.mode == "auto"`（默认）且任一上传素材识别出 `has_speech == true` → 调用 `set_audio_strategy(mode="use_original_speech", skip_tts=true, speech_asset_ids=[...], reason=...)`，**免除 TTS 配音、保留口播原声**，后续规划与剪辑以口播转写为主轴；'
+    '\n     - 若 `tts_preference.mode == "auto"` 且所有素材均无口播（纯 B-roll/图片/无上传素材） → 调用 `set_audio_strategy(mode="generate_tts", skip_tts=false, voice_id=..., reason=...)`（除非用户指令明确要求纯音乐/无配音则选 `bgm_or_silent_only`）；'
+    '\n     - 若 `tts_preference.mode == "force_tts"` → 尊重用户显式偏好，调用 `set_audio_strategy(mode="generate_tts", skip_tts=false, voice_id=..., reason=...)`；'
+    '\n     - 若 `tts_preference.mode == "uploaded_dub"` 且提供 `audio_path` → 调用 `set_audio_strategy(mode="use_uploaded_dub", skip_tts=true, audio_path=..., reason=...)`。'
+    '\n  3. 若用户没有上传任何素材（纯文本创作），跳过 `asset_recognize`，按文本意图直接决定配音策略并推进规划。'
+    '\n  4. 在向用户汇报或输出规划书时，清晰列出识别到的核心事实（画面/口播时长/关键词/切点）与最终配音决策；若用户需求存在关键歧义，使用 `ask_user` 确认，不编造。'
+)

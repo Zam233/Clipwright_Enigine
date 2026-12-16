@@ -80,9 +80,10 @@ EVENT_TYPES: tuple[str, ...] = (
     "scene_status_update",    # 单幕执行状态更新（pending / running / done / failed）
     "scene_team_merge",       # 幕并发补丁原子合入总时间线
     "delivery_summary",       # 结构化交付汇总卡（分幕改动、素材到位率、VLM 体检）
-    # ── #13 Harness 化创作入口：口播剪辑决策事件（2026-12-14，前后端同步）──
+    # ── #13 Harness 化创作入口：口播剪辑与配音裁决事件（前后端同步）──
     "speech_edit_plan_updated",  # SpeechEditPlan 新版本（用户/Agent 更新决策，draft）
     "speech_edit_plan_applied",  # SpeechEditPlan 已应用落时间线（能力执行完成）
+    "audio_strategy_decided",    # 主 Agent 识别素材后落账口播免配音 / TTS 配音策略
 )
 
 
