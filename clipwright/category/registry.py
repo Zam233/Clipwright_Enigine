@@ -19,6 +19,8 @@ class CategoryRegistry:
     _plugins: dict[str, BaseCategoryPlugin] = {}
     # category_id → loader 插件 ID（内置类型无归属，不在此表）
     _owner_plugin: dict[str, str] = {}
+    # 内置核心类型 ID 集合（由 is_builtin 或 register(..., builtin=True) 标记）
+    _builtin_ids: set[str] = set()
 
     @classmethod
     def register(cls, plugin: BaseCategoryPlugin, **kwargs) -> None:
@@ -32,25 +34,48 @@ class CategoryRegistry:
                 raise ValueError(f"Plugin already registered: {cid}")
             # 归属同一 loader 插件 → 热重载/再启用，替换实例
         cls._plugins[cid] = plugin
+        if kwargs.get("builtin") or getattr(plugin, "is_builtin", False):
+            cls._builtin_ids.add(cid)
 
     @classmethod
     def get(cls, plugin_id: str) -> Optional[BaseCategoryPlugin]:
         return cls._plugins.get(plugin_id)
 
     @classmethod
-    def list(cls) -> list[dict[str, str]]:
-        return [
-            {
-                "id": p.plugin_id,
-                "name": p.display_name,
-                "description": p.description,
-            }
-            for p in cls._plugins.values()
-        ]
+    def list(cls) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for p in cls._plugins.values():
+            manifest = getattr(p, "manifest", None)
+            name = (
+                getattr(p, "display_name", "")
+                or (getattr(manifest, "name", "") if manifest is not None else "")
+                or p.plugin_id
+            )
+            desc = (
+                getattr(p, "description", "")
+                or (getattr(manifest, "description", "") if manifest is not None else "")
+            )
+            items.append(
+                {
+                    "id": p.plugin_id,
+                    "name": name,
+                    "description": desc,
+                    "tags": list(getattr(p, "tags", []) or []),
+                    "cover_image": str(getattr(p, "cover_image", "") or ""),
+                    "sort_order": int(getattr(p, "sort_order", 100) or 100),
+                    "builtin": bool(
+                        p.plugin_id in cls._builtin_ids
+                        or getattr(p, "is_builtin", False)
+                    ),
+                }
+            )
+        items.sort(key=lambda x: (int(x.get("sort_order", 100)), str(x.get("id", ""))))
+        return items
 
     @classmethod
     def unregister(cls, plugin_id: str) -> None:
         cls._plugins.pop(plugin_id, None)
+        cls._builtin_ids.discard(plugin_id)
 
     @classmethod
     def set_owner(cls, category_id: str, plugin_id: str) -> None:
@@ -64,12 +89,14 @@ class CategoryRegistry:
         for cid in removed:
             cls._plugins.pop(cid, None)
             cls._owner_plugin.pop(cid, None)
+            cls._builtin_ids.discard(cid)
         return removed
 
     @classmethod
     def clear(cls) -> None:
         cls._plugins.clear()
         cls._owner_plugin.clear()
+        cls._builtin_ids.clear()
 
 
 def resolve_category_plugin(category_plugin_id: str) -> tuple[Any, str, str]:

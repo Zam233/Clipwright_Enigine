@@ -20,7 +20,10 @@ from clipwright.schema.persona import ParameterLayer
 class KichikuFastcutPlugin(BaseCategoryPlugin):
     plugin_id = "kichiku_fastcut"
     display_name = "鬼畜快剪"
-    description = "高速节奏、密集特效的鬼畜/二创视频"
+    description = "高速节奏、密集梗图与强踩点特效，适合整活二创与高能混剪"
+    tags = ["鬼畜", "高能混剪", "节奏踩点"]
+    sort_order = 80
+    is_builtin = True
 
     def translate_persona(self, params: ParameterLayer) -> dict[str, Any]:
         density_map = {

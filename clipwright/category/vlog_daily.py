@@ -20,7 +20,10 @@ from clipwright.schema.persona import ParameterLayer
 class VlogDailyPlugin(BaseCategoryPlugin):
     plugin_id = "vlog_daily"
     display_name = "Vlog 日常"
-    description = "个人日常记录、生活分享类视频"
+    description = "个人日常记录与旅拍生活分享，轻松自然转场配轻快生活感氛围"
+    tags = ["生活日常", "旅拍记录", "轻叙事"]
+    sort_order = 70
+    is_builtin = True
 
     def translate_persona(self, params: ParameterLayer) -> dict[str, Any]:
         density_map = {

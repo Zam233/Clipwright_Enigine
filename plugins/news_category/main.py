@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from clipwright.category.base import BaseCategoryPlugin
@@ -13,6 +14,11 @@ from clipwright.schema.plugin import PluginManifest, PluginKind
 
 class NewsCategoryPlugin(BaseCategoryPlugin):
     plugin_id = "news_category"
+    display_name = "热点新闻锐评"
+    description = "快节奏资讯播报与观点拆解，适配新闻卡片、引用高亮与数据条"
+    tags = ["资讯", "观点锐评", "热点"]
+    sort_order = 110
+    cover_path = str(Path(__file__).resolve().parent / "cover.jpg")
     manifest = PluginManifest(id="news_category", name="News Commentary Type", version="1.0.0",
         kind=PluginKind.CATEGORY, description="News/commentary video editing strategy", author="Clipwright Team")
 

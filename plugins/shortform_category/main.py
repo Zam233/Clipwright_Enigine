@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from clipwright.category.base import BaseCategoryPlugin
@@ -19,6 +20,11 @@ from clipwright.schema.plugin import PluginManifest, PluginKind
 
 class ShortformCategoryPlugin(BaseCategoryPlugin):
     plugin_id = "shortform_category"
+    display_name = "竖屏爆款短片"
+    description = "适配抖音/小红书/Shorts 的 9:16 竖屏强钩子快节奏成片"
+    tags = ["短视频", "竖屏", "自媒体"]
+    sort_order = 120
+    cover_path = str(Path(__file__).resolve().parent / "cover.jpg")
     manifest = PluginManifest(
         id="shortform_category", name="Short-form Video Type", version="1.0.0",
         kind=PluginKind.CATEGORY,

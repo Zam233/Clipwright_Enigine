@@ -32,6 +32,10 @@ class DynamicCategoryPlugin(BaseCategoryPlugin):
         self.plugin_id = config.get("id", "unknown")
         self.display_name = config.get("name", self.plugin_id)
         self.description = config.get("description", "")
+        self.tags = [str(t) for t in (config.get("tags") or []) if str(t).strip()]
+        self.cover_image = str(config.get("cover_image") or "")
+        self.sort_order = int(config.get("sort_order", 500) or 500)
+        self.is_builtin = False
         self._shot_params = config.get("shot_params", {})
         self._persona_mapping = config.get("persona_mapping", {})
         # transform 规范（post_process_timeline 应用）

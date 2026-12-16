@@ -4,17 +4,23 @@
 """
 
 from .base import BaseCategoryPlugin
-from .registry import CategoryRegistry
-from .knowledge_longform import KnowledgeLongformPlugin
-from .kichiku_fastcut import KichikuFastcutPlugin
+from .cinematic_story import CinematicStoryPlugin
 from .digital_review import DigitalReviewPlugin
-from .vlog_daily import VlogDailyPlugin
+from .explainer_animation import ExplainerAnimationPlugin
+from .kichiku_fastcut import KichikuFastcutPlugin
+from .knowledge_longform import KnowledgeLongformPlugin
 from .lyric_mv import LyricMvPlugin
+from .registry import CategoryRegistry
+from .talking_head import TalkingHeadPlugin
+from .vlog_daily import VlogDailyPlugin
 
 __all__ = [
     "BaseCategoryPlugin",
     "CategoryRegistry",
     "KnowledgeLongformPlugin",
+    "TalkingHeadPlugin",
+    "CinematicStoryPlugin",
+    "ExplainerAnimationPlugin",
     "KichikuFastcutPlugin",
     "DigitalReviewPlugin",
     "VlogDailyPlugin",

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from clipwright.category.base import BaseCategoryPlugin
@@ -19,6 +20,11 @@ from clipwright.schema.plugin import PluginManifest, PluginKind
 
 class TutorialCategoryPlugin(BaseCategoryPlugin):
     plugin_id = "tutorial_category"
+    display_name = "实操教程录屏"
+    description = "分步骤教学与录屏演示，自动高亮关键操作与重点提示条"
+    tags = ["教程", "科技数码", "录屏"]
+    sort_order = 100
+    cover_path = str(Path(__file__).resolve().parent / "cover.jpg")
     manifest = PluginManifest(
         id="tutorial_category", name="Tutorial Video Type", version="1.0.0",
         kind=PluginKind.CATEGORY,
