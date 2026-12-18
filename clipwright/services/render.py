@@ -488,6 +488,35 @@ def _file_ident(p: Path) -> str:
         return str(p)
 
 
+def _media_source(clip) -> str:
+    """Resolve the same local file as the editor without changing the asset ID."""
+    from clipwright.security import assert_allowed_path
+
+    local = (clip.metadata or {}).get("local_path")
+    for candidate in (local, clip.asset_id):
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if path.is_file():
+            if candidate == local:
+                assert_allowed_path(path.resolve())
+            return str(path.resolve())
+    if local or str(clip.asset_id).startswith(("asset_", "materials/")):
+        raise ValueError(f"找不到素材 {clip.asset_id}，请重新关联文件后导出")
+    return clip.asset_id
+
+
+def _has_embedded_sound(src: str) -> bool:
+    if not src or not Path(src).is_file():
+        return False
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=index", "-of", "csv=p=0", src],
+        capture_output=True, timeout=15,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
 def _timeline_render_fingerprint(
     timeline, output, width, height, fps, bitrate,
     audio_bitrate, audio_file_path, bgm_file_path, encoder, preset, pix_fmt,
@@ -498,7 +527,7 @@ def _timeline_render_fingerprint(
     except Exception:
         canonical = str(timeline)
     payload = "|".join([
-        canonical, str(output), str(width), str(height), str(fps), bitrate,
+        "local-media-v4", canonical, str(output), str(width), str(height), str(fps), bitrate,
         audio_bitrate, audio_file_path or "", bgm_file_path or "", encoder, preset, pix_fmt,
     ])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -1256,6 +1285,14 @@ class RenderService:
         video_segments, overlay_segments, text_overlays, audio_segments, hf_ov_local = \
             self._extract_segments(timeline)
 
+        # Silent video files cannot be used as inputs to the audio filter graph.
+        embedded = {s["source_path"] for s in audio_segments if s.get("embedded")}
+        audible = await asyncio.to_thread(
+            lambda: {src for src in embedded if _has_embedded_sound(src)}
+        )
+        audio_segments = [s for s in audio_segments
+                          if not s.get("embedded") or s["source_path"] in audible]
+
         # 软字幕模式——caption 类烧入滤镜剔除（字幕走 mov_text 轨封装），
         # TEXT/动画类覆盖物仍烧入
         _soft_sub_active = bool(soft_subtitle_srt and Path(soft_subtitle_srt).exists())
@@ -1333,6 +1370,9 @@ class RenderService:
         preset = _current_preset()
         trimmed = await self._trim_segments_parallel(video_segments, width, height, fps, bitrate,
                                                      encoder, preset, progress_callback)
+
+        if self._fallback_count and self._fallback_count >= len(video_segments):
+            raise ValueError("所有视频素材均无法渲染，请检查源文件和解码日志")
 
         # Phase 3.1: 视频合成阶段缓存（pre-audio）— 命中时跳过 concat/text/MG/PIP 全量重编
         stage_fp = _video_stage_fingerprint(
@@ -1560,7 +1600,7 @@ class RenderService:
                              metadata=dict(clip.metadata or {}),
                              keyframes=list(clip.keyframes or []))
                 if k in ("video", "image"):
-                    entry["source_path"] = clip.asset_id
+                    entry["source_path"] = _media_source(clip)
                     # 轮 84（数码评测专项）：LUT 调色入口——clip.metadata.lut_path
                     # 指向 .cube 文件时在 trim 滤镜链应用 lut3d
                     _lp = (clip.metadata or {}).get("lut_path")
@@ -1572,9 +1612,20 @@ class RenderService:
                         k == "image"
                         and bool((clip.metadata or {}).get("kenburns", True))
                     )
+                    # Match preview opacity fades without consuming adjacent frames.
+                    if not is_overlay and clip.transition_in in ("fade", "hard_cut"):
+                        if clip.transition_in == "fade":
+                            duration = clip.transition_duration_sec
+                            entry["fade_in_sec"] = max(0.05, 0.5 if duration is None else duration)
+                        entry["transition_in"] = None
+                        entry["transition_duration_sec"] = None
                     (overlay_segments if is_overlay else video_segments).append(entry)
+                    if k == "video" and not track.muted and clip.volume != 0:
+                        audio_segments.append(dict(entry, embedded=True))
                 elif k == "audio":
-                    entry["source_path"] = clip.asset_id
+                    if track.muted or clip.volume == 0:
+                        continue
+                    entry["source_path"] = _media_source(clip)
                     # 音源角色标记——供混音阶段做 BGM 自动避让（ducking）
                     _am = clip.metadata or {}
                     entry["is_bgm"] = bool(_am.get("bgm"))
@@ -1856,6 +1907,8 @@ class RenderService:
                                             "op": bool(_kfs_raw and any(
                                                 "opacity" in (kf.get("properties") or {}) for kf in _kfs_raw)),
                                         }, sort_keys=True, default=str) if seg.get("mask_type") else "")
+            if seg.get("fade_in_sec"):
+                cache_key = hashlib.sha256(f"{cache_key}|fade:{seg['fade_in_sec']}".encode()).hexdigest()
             with _trim_cache_lock:
                 cached = _trim_cache.get(cache_key)
                 if cached:
@@ -1898,6 +1951,8 @@ class RenderService:
                     fit_scale = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                                  f"crop={width}:{height},setsar=1")
                 vf = speed_prefix + fit_scale
+                if seg.get("fade_in_sec"):
+                    vf += f",fade=t=in:st=0:d={seg['fade_in_sec']:.6f}"
                 # 本片段是否带 alpha（蒙版 / opacity 关键帧）——决定后面是否强制走 overlay 合成
                 _mask_alpha_pending = False
                 if _kb:
@@ -2589,7 +2644,9 @@ class RenderService:
             # 精确集合校验——原 regex 形状校验放行任意合法形状名（如 LLM
             # 语义名 crossfade/zoom_in），ffmpeg EINVAL 后 _xfade_pair 静默回退
             # 硬切，LLM 转场决策从未生效；非法名降级 fade 并记录
-            if tt_raw and str(tt_raw) in XFADE_VALUES:
+            if not tt_raw or tt_raw == "hard_cut":
+                tt = "fade"
+            elif str(tt_raw) in XFADE_VALUES:
                 tt = str(tt_raw)
             else:
                 self._final_ffmpeg_log.append(f"transition({str(tt_raw)[:40]!r}) 不在 xfade 白名单，降级 fade")
@@ -2602,7 +2659,7 @@ class RenderService:
                 "path": p,
                 "acc": _get_actual_duration(p),
                 "tt": tt,
-                "td": max(0.0, min(td, 60.0)),
+                "td": max(0.0, min(td, 60.0)) if tt_raw and tt_raw != "hard_cut" else 0.0,
             })
 
         round_no = 0
@@ -2621,7 +2678,7 @@ class RenderService:
                         encoder, preset, f"cc{round_no}_{uuid.uuid4().hex[:6]}.{{ext}}")
                     if _is_valid_video(out, require_streams=True):
                         return {"path": out, "acc": left["acc"] + right["acc"],
-                                "tt": right["tt"], "td": right["td"]}
+                                "tt": left["tt"], "td": left["td"]}
                     self._final_ffmpeg_log.append(
                         f"concat({Path(left['path']).name}+{Path(right['path']).name}): 硬切失败，保留右块")
                     return right
@@ -2632,8 +2689,8 @@ class RenderService:
                 return {
                     "path": out,
                     "acc": left["acc"] + right["acc"] - right["td"],
-                    "tt": right["tt"],
-                    "td": right["td"],
+                    "tt": left["tt"],
+                    "td": left["td"],
                 }
 
             merged = await asyncio.gather(*(_merge(p) for p in pairs))
@@ -3846,6 +3903,10 @@ class RenderService:
                         trim_dur = max(0.5, vdur - v["start"])
                     if trim_dur > 0:
                         parts.append(f"atrim=start={atrim_start}:duration={trim_dur * sp:.6f}")
+                    elif atrim_start > 0:
+                        parts.append(f"atrim=start={atrim_start}")
+                    # atrim retains source timestamps. Apply delays and fades in timeline time.
+                    parts.append("asetpts=PTS-STARTPTS")
                     # 轮 85：语音去噪——v.get("denoise") 为真时用 afftdn（FFT 降噪，
                     # 对人声友好；上传配音/嘈杂环境录制的旁白显著受益）
                     if v.get("denoise"):
