@@ -1612,6 +1612,13 @@ class RenderService:
                         k == "image"
                         and bool((clip.metadata or {}).get("kenburns", True))
                     )
+                    # Match preview opacity fades without consuming adjacent frames.
+                    if not is_overlay and clip.transition_in in ("fade", "hard_cut"):
+                        if clip.transition_in == "fade":
+                            duration = clip.transition_duration_sec
+                            entry["fade_in_sec"] = max(0.05, 0.5 if duration is None else duration)
+                        entry["transition_in"] = None
+                        entry["transition_duration_sec"] = None
                     (overlay_segments if is_overlay else video_segments).append(entry)
                     if k == "video" and not track.muted and clip.volume != 0:
                         audio_segments.append(dict(entry, embedded=True))
@@ -1900,6 +1907,8 @@ class RenderService:
                                             "op": bool(_kfs_raw and any(
                                                 "opacity" in (kf.get("properties") or {}) for kf in _kfs_raw)),
                                         }, sort_keys=True, default=str) if seg.get("mask_type") else "")
+            if seg.get("fade_in_sec"):
+                cache_key = hashlib.sha256(f"{cache_key}|fade:{seg['fade_in_sec']}".encode()).hexdigest()
             with _trim_cache_lock:
                 cached = _trim_cache.get(cache_key)
                 if cached:
@@ -1942,6 +1951,8 @@ class RenderService:
                     fit_scale = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                                  f"crop={width}:{height},setsar=1")
                 vf = speed_prefix + fit_scale
+                if seg.get("fade_in_sec"):
+                    vf += f",fade=t=in:st=0:d={seg['fade_in_sec']:.6f}"
                 # 本片段是否带 alpha（蒙版 / opacity 关键帧）——决定后面是否强制走 overlay 合成
                 _mask_alpha_pending = False
                 if _kb:
@@ -2633,7 +2644,9 @@ class RenderService:
             # 精确集合校验——原 regex 形状校验放行任意合法形状名（如 LLM
             # 语义名 crossfade/zoom_in），ffmpeg EINVAL 后 _xfade_pair 静默回退
             # 硬切，LLM 转场决策从未生效；非法名降级 fade 并记录
-            if tt_raw and str(tt_raw) in XFADE_VALUES:
+            if not tt_raw or tt_raw == "hard_cut":
+                tt = "fade"
+            elif str(tt_raw) in XFADE_VALUES:
                 tt = str(tt_raw)
             else:
                 self._final_ffmpeg_log.append(f"transition({str(tt_raw)[:40]!r}) 不在 xfade 白名单，降级 fade")
@@ -2646,7 +2659,7 @@ class RenderService:
                 "path": p,
                 "acc": _get_actual_duration(p),
                 "tt": tt,
-                "td": max(0.0, min(td, 60.0)),
+                "td": max(0.0, min(td, 60.0)) if tt_raw and tt_raw != "hard_cut" else 0.0,
             })
 
         round_no = 0
@@ -2665,7 +2678,7 @@ class RenderService:
                         encoder, preset, f"cc{round_no}_{uuid.uuid4().hex[:6]}.{{ext}}")
                     if _is_valid_video(out, require_streams=True):
                         return {"path": out, "acc": left["acc"] + right["acc"],
-                                "tt": right["tt"], "td": right["td"]}
+                                "tt": left["tt"], "td": left["td"]}
                     self._final_ffmpeg_log.append(
                         f"concat({Path(left['path']).name}+{Path(right['path']).name}): 硬切失败，保留右块")
                     return right
@@ -2676,8 +2689,8 @@ class RenderService:
                 return {
                     "path": out,
                     "acc": left["acc"] + right["acc"] - right["td"],
-                    "tt": right["tt"],
-                    "td": right["td"],
+                    "tt": left["tt"],
+                    "td": left["td"],
                 }
 
             merged = await asyncio.gather(*(_merge(p) for p in pairs))
