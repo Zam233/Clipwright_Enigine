@@ -488,6 +488,24 @@ def _file_ident(p: Path) -> str:
         return str(p)
 
 
+def _media_source(clip) -> str:
+    """Resolve the same local file as the editor without changing the asset ID."""
+    from clipwright.security import assert_allowed_path
+
+    local = (clip.metadata or {}).get("local_path")
+    for candidate in (local, clip.asset_id):
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if path.is_file():
+            if candidate == local:
+                assert_allowed_path(path.resolve())
+            return str(path.resolve())
+    if local or str(clip.asset_id).startswith(("asset_", "materials/")):
+        raise ValueError(f"找不到素材 {clip.asset_id}，请重新关联文件后导出")
+    return clip.asset_id
+
+
 def _timeline_render_fingerprint(
     timeline, output, width, height, fps, bitrate,
     audio_bitrate, audio_file_path, bgm_file_path, encoder, preset, pix_fmt,
@@ -498,7 +516,7 @@ def _timeline_render_fingerprint(
     except Exception:
         canonical = str(timeline)
     payload = "|".join([
-        canonical, str(output), str(width), str(height), str(fps), bitrate,
+        "local-media-v4", canonical, str(output), str(width), str(height), str(fps), bitrate,
         audio_bitrate, audio_file_path or "", bgm_file_path or "", encoder, preset, pix_fmt,
     ])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -1334,6 +1352,9 @@ class RenderService:
         trimmed = await self._trim_segments_parallel(video_segments, width, height, fps, bitrate,
                                                      encoder, preset, progress_callback)
 
+        if self._fallback_count and self._fallback_count >= len(video_segments):
+            raise ValueError("所有视频素材均无法渲染，请检查源文件和解码日志")
+
         # Phase 3.1: 视频合成阶段缓存（pre-audio）— 命中时跳过 concat/text/MG/PIP 全量重编
         stage_fp = _video_stage_fingerprint(
             trimmed, text_overlays, overlay_segments, hf_ov_local,
@@ -1560,7 +1581,7 @@ class RenderService:
                              metadata=dict(clip.metadata or {}),
                              keyframes=list(clip.keyframes or []))
                 if k in ("video", "image"):
-                    entry["source_path"] = clip.asset_id
+                    entry["source_path"] = _media_source(clip)
                     # 轮 84（数码评测专项）：LUT 调色入口——clip.metadata.lut_path
                     # 指向 .cube 文件时在 trim 滤镜链应用 lut3d
                     _lp = (clip.metadata or {}).get("lut_path")
