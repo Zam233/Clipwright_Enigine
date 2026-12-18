@@ -506,6 +506,17 @@ def _media_source(clip) -> str:
     return clip.asset_id
 
 
+def _has_embedded_sound(src: str) -> bool:
+    if not src or not Path(src).is_file():
+        return False
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=index", "-of", "csv=p=0", src],
+        capture_output=True, timeout=15,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
 def _timeline_render_fingerprint(
     timeline, output, width, height, fps, bitrate,
     audio_bitrate, audio_file_path, bgm_file_path, encoder, preset, pix_fmt,
@@ -1274,6 +1285,14 @@ class RenderService:
         video_segments, overlay_segments, text_overlays, audio_segments, hf_ov_local = \
             self._extract_segments(timeline)
 
+        # Silent video files cannot be used as inputs to the audio filter graph.
+        embedded = {s["source_path"] for s in audio_segments if s.get("embedded")}
+        audible = await asyncio.to_thread(
+            lambda: {src for src in embedded if _has_embedded_sound(src)}
+        )
+        audio_segments = [s for s in audio_segments
+                          if not s.get("embedded") or s["source_path"] in audible]
+
         # 软字幕模式——caption 类烧入滤镜剔除（字幕走 mov_text 轨封装），
         # TEXT/动画类覆盖物仍烧入
         _soft_sub_active = bool(soft_subtitle_srt and Path(soft_subtitle_srt).exists())
@@ -1594,8 +1613,12 @@ class RenderService:
                         and bool((clip.metadata or {}).get("kenburns", True))
                     )
                     (overlay_segments if is_overlay else video_segments).append(entry)
+                    if k == "video" and not track.muted and clip.volume != 0:
+                        audio_segments.append(dict(entry, embedded=True))
                 elif k == "audio":
-                    entry["source_path"] = clip.asset_id
+                    if track.muted or clip.volume == 0:
+                        continue
+                    entry["source_path"] = _media_source(clip)
                     # 音源角色标记——供混音阶段做 BGM 自动避让（ducking）
                     _am = clip.metadata or {}
                     entry["is_bgm"] = bool(_am.get("bgm"))
