@@ -3903,6 +3903,10 @@ class RenderService:
                         trim_dur = max(0.5, vdur - v["start"])
                     if trim_dur > 0:
                         parts.append(f"atrim=start={atrim_start}:duration={trim_dur * sp:.6f}")
+                    elif atrim_start > 0:
+                        parts.append(f"atrim=start={atrim_start}")
+                    # atrim retains source timestamps. Apply delays and fades in timeline time.
+                    parts.append("asetpts=PTS-STARTPTS")
                     # 轮 85：语音去噪——v.get("denoise") 为真时用 afftdn（FFT 降噪，
                     # 对人声友好；上传配音/嘈杂环境录制的旁白显著受益）
                     if v.get("denoise"):
