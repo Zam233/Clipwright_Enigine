@@ -4335,6 +4335,13 @@ class RequirementsService:
         if not raw_text and not assets:
             raise ValueError("intake_text 与 source_assets 不能同时为空")
 
+        selected_type_id = str(category_plugin_id or "knowledge_longform").strip() or "knowledge_longform"
+        from clipwright.services.type_plugin_requirements import check_type_plugin_requirements
+
+        plugin_check = check_type_plugin_requirements(selected_type_id)
+        if not plugin_check.ok:
+            raise ValueError(plugin_check.message)
+
         tts_pref = dict(tts_preference or {})
         tts_pref.setdefault("mode", "auto")
         mat_ids = [str(x).strip() for x in (material_source_ids or []) if str(x or "").strip()]
