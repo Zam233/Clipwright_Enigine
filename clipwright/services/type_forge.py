@@ -17,8 +17,15 @@ from clipwright.services.llm import LLMService
 
 
 def _default_draft() -> dict[str, Any]:
+    from clipwright.schema.creative_bundle import CreativeBundle
+
     return {
-        "id": "", "name": "", "description": "",
+        "id": "",
+        "name": "",
+        "description": "",
+        "tags": [],
+        "bundle": CreativeBundle().model_dump(mode="json"),
+        "forged_skills": [],
         "shot_params": {
             "min_shot_sec": 1.0, "max_shot_sec": 4.0,
             "transition_type": "cut", "transition_duration_sec": 0.5,
@@ -126,19 +133,43 @@ class TypeForge:
         return {}
 
     def _merge(self, draft: dict[str, Any], update: dict[str, Any]) -> None:
+        from clipwright.services.creative_bundle_forge import (
+            merge_bundle_draft,
+            normalize_forged_skills,
+        )
+
         allowed_transitions = {"cut", "fade", "dissolve", "wipe", "glitch", "pixel_dissolve", "slide"}
         sp = update.get("shot_params")
         if isinstance(sp, dict) and sp.get("transition_type") not in allowed_transitions:
             sp["transition_type"] = "cut"
         if isinstance(update.get("signature_traits"), list):
             update["signature_traits"] = [t for t in update["signature_traits"] if isinstance(t, dict)]
+
+        if isinstance(update.get("bundle"), dict):
+            draft["bundle"] = merge_bundle_draft(draft.get("bundle"), update["bundle"])
+        if "forged_skills" in update:
+            draft["forged_skills"] = normalize_forged_skills(update.get("forged_skills"))
+
         for key, value in update.items():
+            if key in ("bundle", "forged_skills"):
+                continue
             if key not in draft:
                 continue
             if isinstance(value, dict) and isinstance(draft.get(key), dict):
                 draft[key].update(value)
             elif value is not None:
                 draft[key] = value
+
+    def patch_draft(self, session_id: str, draft_patch: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """同步前端右侧 SixElementBundleEditor 与 forged_skills 的人工勾选修订。"""
+        s = self.get(session_id)
+        if not s:
+            return None
+        self._merge(s.draft, dict(draft_patch or {}))
+        s.revision += 1
+        s.updated_at = datetime.now(timezone.utc)
+        self._persist(s)
+        return self.detail(session_id)
 
     async def message(self, session_id: str, text: str, attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         s = self.get(session_id)
@@ -178,7 +209,10 @@ class TypeForge:
         yield {"type": "done", **result}
 
     async def _process(self, s: TypeForgeSession) -> dict[str, Any]:
-        msgs = [{"role": "system", "content": TYPE_FORGE_SYSTEM}]
+        from clipwright.services.creative_bundle_forge import build_catalog_context_prompt
+
+        sys_prompt = TYPE_FORGE_SYSTEM + "\n" + build_catalog_context_prompt()
+        msgs = [{"role": "system", "content": sys_prompt}]
         msgs += [{"role": m["role"], "content": m.get("content", "")} for m in s.messages]
         try:
             resp = await self._llm.generate(messages=msgs)
@@ -258,6 +292,11 @@ class TypeForge:
             logger.debug("TypeForge title failed: %s", e)
 
     async def commit(self, session_id: str, type_id: str = "", definition: dict[str, Any] | None = None) -> dict[str, Any]:
+        from clipwright.services.creative_bundle_forge import (
+            commit_forged_skills,
+            merge_bundle_draft,
+        )
+
         s = self.get(session_id)
         if not s:
             raise KeyError(session_id)
@@ -266,6 +305,21 @@ class TypeForge:
             payload["id"] = type_id
         if not payload.get("id"):
             raise ValueError("type id is required")
+
+        # 原子先落盘勾选的 AI 新建 Skill（forged_skills），并自动挂载到 bundle.skills
+        forged_list = payload.pop("forged_skills", None)
+        if forged_list is None:
+            forged_list = s.draft.get("forged_skills")
+        saved_skill_ids = commit_forged_skills(forged_list)
+        if saved_skill_ids:
+            merged_bundle = merge_bundle_draft(payload.get("bundle"), None)
+            existing_skills = list(merged_bundle.get("skills") or [])
+            for sid in saved_skill_ids:
+                if sid not in existing_skills:
+                    existing_skills.append(sid)
+            merged_bundle["skills"] = existing_skills
+            payload["bundle"] = merged_bundle
+
         from clipwright.api.type_maker import TypeDefinition, create_type, spec_issues
         try:
             td = TypeDefinition(**payload)
@@ -275,6 +329,8 @@ class TypeForge:
         if errors:
             raise ValueError("；".join(errors))
         result = await create_type(td)
+        if saved_skill_ids:
+            result["forged_skill_ids"] = saved_skill_ids
         s.revision += 1
         s.updated_at = datetime.now(timezone.utc)
         self._persist(s)

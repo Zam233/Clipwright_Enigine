@@ -460,6 +460,11 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                     "cut_profile": cut_profile,
                     "shot_params": shot_params,
                     "transition_weights": transition_weights,
+                    **(
+                        {"creative_blueprint": input_data.creative_blueprint}
+                        if isinstance(getattr(input_data, "creative_blueprint", None), dict)
+                        else {}
+                    ),
                 },
                 context.category_plugin_id,
                 pipeline_id=context.pipeline_id,

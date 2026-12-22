@@ -11,9 +11,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, StrictBool, model_validator
+from clipwright.schema.creative_bundle import (
+    CreativeBundle,
+    migrate_legacy_persona_to_bundle,
+)
 
 
 # ──────────────────────────────────────────────
@@ -344,46 +348,92 @@ class KnowledgeDoc(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
-class PersonaManifest(BaseModel):
-    """Persona 复合体 — 包含三部分（YAML / Prompt / RAG）+ 四层引用。
+class PersonaExemplar(BaseModel):
+    """新版无数值真实范例条目（取代旧 ExemplarAnnotation 的 cut_count / avg_shot_ms）。"""
+    id: str = Field(default="")
+    title: str = Field(default="")
+    kind: Literal["script", "clip", "hook", "ending"] = "script"
+    content_text: str = Field(default="")
+    media_ref: str = Field(default="")
+    takeaway: str = Field(default="")
 
-    每个 Persona 由三大组成部分：
-    - YAML（parameter）：结构化参数配置，定义风格约束
-    - Prompt（prompt）：系统指令文本，定义 AI 行为和角色的引导
-    - RAG（knowledge）：知识库文档集合，作为引用素材和风格参考
-    """
+
+class PersonaManifest(BaseModel):
+    """Persona 频道基因叠加包（v2 六元组合蓝图 + 音色 + 真实范例/RAG + 旧参数兼容）。"""
+    schema_version: int = Field(default=2)
     persona_id: str
     persona_name: str = Field(default="")
-    version: str = Field(default="1.0.0")
+    version: str = Field(default="2.0.0")
     description: str = Field(default="")
     # 创建者账号 ID（jwt 模式）；空串 = 遗留/公共 persona（off/token 模式）
     owner_id: str = Field(default="")
+
+    # ── v2 频道身份与专属声画资产 ──
+    avatar_url: str = Field(default="")
+    bio: str = Field(default="")
+    positioning: str = Field(default="")
+    audience: str = Field(default="")
+    knowledge_domains: list[str] = Field(default_factory=list)
+    voice_id: str = Field(default="", description="默认绑定音色 ID（用户本轮未覆盖时生效）")
+    brand_assets: dict[str, str] = Field(
+        default_factory=dict,
+        description="专属品牌资产路径映射（intro/outro/watermark/mascot 等）",
+    )
+
+    # ── v2 六元组合叠加层（Overlay：空字段沿用所选视频类型，非空字段追加/覆写）──
+    bundle: Optional[CreativeBundle] = Field(
+        default=None,
+        description="六元组合叠加包（语义能力 / SKILL.md / 私域素材库 / CSS 视觉主题 / 动画风格 / 导演提示词）",
+    )
+    exemplars: list[PersonaExemplar] = Field(
+        default_factory=list,
+        description="真实代表作脚本/金句/片段范例（零毫秒数值）",
+    )
+    legacy_migrated_from: Optional[dict[str, Any]] = Field(default=None)
 
     # 继承与组合
     inherits: Optional[str] = Field(default=None)
     overrides: Optional[PersonaOverride] = Field(default=None)
     compose: list[PersonaComposition] = Field(default_factory=list)
 
-    # 三大组成部分
+    # ── 历史兼容层（@deprecated：保留反序列化与存量测试兼容，新 UI 不再暴露滑块）──
     parameter: Optional[ParameterLayer] = Field(
-        default=None, description="YAML 参数层：结构化风格参数"
+        default=None, description="[Deprecated] 旧版 YAML 参数层，读取时自动迁移至 bundle"
     )
     prompt: Optional[str] = Field(
         default=None, description="Prompt 指令：系统提示词/行为引导文本"
     )
     vision_prompt: Optional[str] = Field(
-        default=None, description="视觉需求提示词：贯穿结构/动画/MG 生成的画面风格与视觉约束"
+        default=None, description="视觉需求提示词（v2 收口至 bundle.prompts.animation）"
     )
     knowledge: Optional[list[KnowledgeDoc]] = Field(
         default=None, description="RAG 知识库：参考文档集合"
     )
 
-    # 四层数据（内联或引用，用于深度定制）
+    # 四层数据（内联或引用，历史兼容）
     exemplar: Optional[ExemplarLayer] = Field(default=None)
     embedding: Optional[EmbeddingLayer] = Field(default=None)
     model: Optional[ModelLayer] = Field(default=None)
 
     model_config = {"populate_by_name": True}
+
+    def effective_bundle(self) -> CreativeBundle:
+        """返回生效的六元叠加包（优先显式 bundle，缺省由旧 parameter + vision_prompt 无损迁移）。"""
+        if self.bundle is not None:
+            b = self.bundle.model_copy(deep=True)
+            if self.vision_prompt and not b.prompts.text_of("animation"):
+                from clipwright.schema.category_spec import PromptBundle, PromptSlot
+                slots = dict(b.prompts.slots)
+                slots["animation"] = PromptSlot(text=self.vision_prompt.strip())
+                b.prompts = PromptBundle(slots=slots)
+            return b.normalized()
+        param_dict = self.parameter.model_dump(mode="json") if self.parameter is not None else {}
+        migrated, _meta = migrate_legacy_persona_to_bundle(
+            param_dict,
+            legacy_prompt={"genre": self.prompt} if self.prompt else None,
+            vision_prompt=self.vision_prompt or "",
+        )
+        return migrated
 
     @model_validator(mode="before")
     @classmethod

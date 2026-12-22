@@ -140,6 +140,17 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
             "missing": False,
         })
 
+    # ①0a2c 六元组合蓝图摘要（渐进式披露：只列 Skill 摘要与触发条件，正文由 Agent 按需 read_creative_skill 读取）
+    bp_txt, bp_skills_count = _creative_blueprint_digest(task)
+    if bp_txt:
+        parts.append(("creative_blueprint", bp_txt, 0))
+        sources.append({
+            "name": "creative_blueprint",
+            "bytes": len(bp_txt),
+            "count": bp_skills_count,
+            "missing": False,
+        })
+
     # ①0b 会话对话 + 上一轮执行轨迹（工具 / 技能 / 子 agent）
     conv_txt, run_txt, sess_sources = _session_digest(task)
     for entry in sess_sources:
@@ -414,6 +425,109 @@ def _context_refs_digest(task: Any) -> tuple[str, int]:
             detail = f"（轨道类型 {tr.get('kind', '')}，含 {len(tr.get('clips') or [])} 个片段）"
         lines.append(f"- **@{kind}:{ref_id}** `{label}`{detail}")
     return "\n".join(lines), valid_count
+
+
+def _creative_blueprint_digest(task: Any) -> tuple[str, int]:
+    """将 task.request.extra['creative_blueprint']（或即时解析的蓝图）渲染为渐进式披露摘要。
+
+    关键约束：只注入 Skill 名称 + 一句话 summary + trigger_when，绝不把长 SKILL.md 全文塞进上下文，
+    引导主/子 Agent 按需调用 ``read_creative_skill(skill_id=...)``。
+    """
+    req = getattr(task, "request", None)
+    extra = getattr(req, "extra", None) if req is not None else None
+    bp = extra.get("creative_blueprint") if isinstance(extra, dict) else None
+
+    if not isinstance(bp, dict) and req is not None:
+        cid = str(getattr(req, "category_plugin_id", "") or "").strip()
+        pid = str(getattr(req, "persona_id", "") or "").strip()
+        if cid or (pid and pid != "default"):
+            try:
+                from clipwright.services.blueprint_resolver import resolve_creative_blueprint
+
+                bp = resolve_creative_blueprint(cid or "knowledge_longform", pid or None).model_dump(mode="json")
+            except Exception:
+                bp = None
+
+    if not isinstance(bp, dict) or not bp.get("type_id"):
+        return "", 0
+
+    lines: list[str] = ["## 生效创作工艺蓝图（VideoType × Persona 六元合成）"]
+    type_label = f"{bp.get('type_name') or bp.get('type_id')} (`{bp.get('type_id')}`)"
+    if bp.get("persona_id"):
+        persona_label = f"{bp.get('persona_name') or bp.get('persona_id')} (`{bp.get('persona_id')}`)"
+        lines.append(f"- 生效组合：{type_label} + 创作人格 {persona_label}")
+    else:
+        lines.append(f"- 生效类型：{type_label}（未叠加个人 Persona）")
+
+    if bp.get("positioning"):
+        lines.append(f"- 频道定位：{bp['positioning']}")
+    if bp.get("voice_id"):
+        lines.append(f"- 绑定音色：`{bp['voice_id']}`（若素材含清晰原声口播，仍遵循原声优先原则）")
+
+    # 1. 语义能力
+    caps = bp.get("capabilities") if isinstance(bp.get("capabilities"), dict) else {}
+    pref = caps.get("preferred") or []
+    dis = caps.get("disabled") or []
+    if pref:
+        lines.append(f"- 优先语义能力：{', '.join(str(x) for x in pref[:12])}")
+    if dis:
+        lines.append(f"- 明确禁用能力：{', '.join(str(x) for x in dis[:12])}")
+
+    # 2. 渐进式 Skill 目录
+    skills = bp.get("skills") if isinstance(bp.get("skills"), list) else []
+    if skills:
+        lines.append("- 已挂载创作方法论 Skill（**按需调用 `read_creative_skill(skill_id=...)` 阅读完整 SKILL.md**）：")
+        for s in skills[:10]:
+            if isinstance(s, dict):
+                sid = s.get("id", "")
+                sname = s.get("name", sid)
+                trig = s.get("trigger_when") or s.get("summary") or ""
+                lines.append(f"  - `{sid}`（{sname}）：{str(trig)[:120]}")
+
+    # 3. 绑定素材库
+    sources = bp.get("media_sources") or []
+    if sources:
+        lines.append(f"- 素材库优先级：{' > '.join(str(s) for s in sources[:8])}")
+
+    # 4. CSS 视觉主题与动画语言
+    vtheme = bp.get("visual_theme") if isinstance(bp.get("visual_theme"), dict) else None
+    if vtheme:
+        lines.append(
+            f"- 视频视觉主题：{vtheme.get('name', vtheme.get('id', ''))} (`{vtheme.get('id', '')}`) — "
+            f"{str(vtheme.get('description') or '')[:100]}"
+        )
+    anim = bp.get("animation_style") if isinstance(bp.get("animation_style"), dict) else {}
+    if anim.get("genre") or anim.get("motion_temperament"):
+        anim_desc = " / ".join(
+            x for x in [anim.get("genre"), anim.get("motion_temperament")] if x
+        )
+        lines.append(f"- 动效语言：{anim_desc}")
+    if anim.get("visual_metaphors"):
+        lines.append(f"- 偏好视觉隐喻：{'、'.join(str(x) for x in anim['visual_metaphors'][:6])}")
+    if anim.get("forbidden_effects"):
+        lines.append(f"- 禁用特效：{'、'.join(str(x) for x in anim['forbidden_effects'][:6])}")
+
+    # 5. 核心导演提示词与反模式
+    prompts = bp.get("prompts") if isinstance(bp.get("prompts"), dict) else {}
+    slots = prompts.get("slots") if isinstance(prompts.get("slots"), dict) else prompts
+    for key, label in (("genre", "工艺总纲"), ("anti_patterns", "反模式红线"), ("lexicon", "表达口吻")):
+        slot = slots.get(key)
+        txt = slot.get("text", "") if isinstance(slot, dict) else (slot if isinstance(slot, str) else "")
+        if txt.strip():
+            lines.append(f"- {label}：{txt.strip()[:280]}")
+
+    # 6. Persona 真实范例摘录
+    exemplars = bp.get("exemplars") if isinstance(bp.get("exemplars"), list) else []
+    if exemplars:
+        lines.append(f"- 创作者代表作范例（共 {len(exemplars)} 条，节选前 2 条）：")
+        for ex in exemplars[:2]:
+            if isinstance(ex, dict):
+                title = ex.get("title") or ex.get("kind") or "范例"
+                snippet = str(ex.get("content_text") or ex.get("takeaway") or "").strip()[:140]
+                if snippet:
+                    lines.append(f"  - [{title}] {snippet}")
+
+    return "\n".join(lines), len(skills)
 
 
 def _harness_intake_digest(task: Any) -> tuple[str, int]:

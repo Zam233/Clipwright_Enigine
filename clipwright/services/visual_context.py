@@ -204,6 +204,35 @@ def load(
         # vision_prompt 不从 persona 仓库编造：人格里没有这个字段就保持为空
     )
 
+    # ── v2 六元蓝图优先补齐视觉主题、动效语言与视觉指令 ──
+    bp = board.get("creative_blueprint") or extra.get("creative_blueprint")
+    if isinstance(bp, dict):
+        vtheme = bp.get("visual_theme")
+        anim_style = bp.get("animation_style")
+        if isinstance(vtheme, dict) or isinstance(anim_style, dict):
+            merged_visual = dict(visual or {})
+            if isinstance(vtheme, dict):
+                merged_visual.setdefault("visual_theme_id", vtheme.get("id", ""))
+                merged_visual.setdefault("visual_theme", vtheme)
+                tokens = vtheme.get("tokens") if isinstance(vtheme.get("tokens"), dict) else {}
+                if tokens.get("--cw-primary"):
+                    merged_visual.setdefault("primary_color", tokens["--cw-primary"])
+                if tokens.get("--cw-accent"):
+                    merged_visual.setdefault("accent_color", tokens["--cw-accent"])
+                if tokens.get("--cw-bg"):
+                    merged_visual.setdefault("background_color", tokens["--cw-bg"])
+            if isinstance(anim_style, dict) and anim_style.get("genre"):
+                merged_visual.setdefault("animation_style", anim_style["genre"])
+                merged_visual.setdefault("animation_style_guide", anim_style)
+            visual = merged_visual
+        if not vision:
+            bp_prompts = bp.get("prompts") if isinstance(bp.get("prompts"), dict) else {}
+            bp_slots = bp_prompts.get("slots") if isinstance(bp_prompts.get("slots"), dict) else bp_prompts
+            anim_slot = bp_slots.get("animation")
+            bp_vision = anim_slot.get("text", "") if isinstance(anim_slot, dict) else (anim_slot if isinstance(anim_slot, str) else "")
+            if bp_vision:
+                vision = bp_vision
+
     # 命中索引 → 来源名（0=board, 1=extra, 2=persona_store）
     _SRC = {0: "board", 1: "extra", 2: "persona_store"}
     sources = [_SRC[i] for i in (hit_p, hit_v, hit_c) if i in _SRC]

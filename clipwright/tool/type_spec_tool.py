@@ -43,7 +43,15 @@ class GetTypeSpecTool(BaseTool):
 
         spec = load_spec(cid)
         bundle = spec.prompts.normalized()
-        if not bundle.slots and not spec.rules and not spec.traits:
+        from clipwright.category.registry import CategoryRegistry
+
+        plugin = CategoryRegistry.get(cid)
+        creative_bundle = (
+            plugin.get_creative_bundle().model_dump(mode="json")
+            if plugin is not None and hasattr(plugin, "get_creative_bundle")
+            else None
+        )
+        if not bundle.slots and not spec.rules and not spec.traits and not creative_bundle:
             return ToolExecResult(
                 status=ToolStatus.SUCCESS,
                 output={"found": False, "category_id": cid, "reason": "类型未声明规范"},
@@ -52,6 +60,7 @@ class GetTypeSpecTool(BaseTool):
         payload: dict[str, Any] = {
             "found": True,
             "category_id": cid,
+            "bundle": creative_bundle,
             "prompts": {key: slot.text for key, slot in bundle.slots.items()},
             "identity_text": bundle.identity_text(),
             "param_rules": [rule.model_dump() for rule in spec.rules],

@@ -127,8 +127,18 @@ class ChatForgeAttachmentError(ValueError):
 
 
 def _default_draft() -> dict[str, Any]:
-    """生成 Persona 草稿的默认值。"""
+    """生成 Persona 草稿的默认值（v2 六元组合字段 + 历史兼容字段）。"""
+    from clipwright.schema.creative_bundle import CreativeBundle
+
     return {
+        "positioning": "",
+        "audience": "",
+        "bio": "",
+        "voice_id": "",
+        "knowledge_domains": [],
+        "bundle": CreativeBundle().model_dump(mode="json"),
+        "forged_skills": [],
+        "exemplars": [],
         "identity": {"tone": "", "knowledge_domains": [], "class_perspective": ""},
         "language": {"academic_density": 0.1, "slang_ratio": 0.05, "max_sentence_len": 30, "variance_target": 0.6},
         "rhythm": {"cut_profile": "even_flow", "base_shot_duration_ms": 5000, "cut_density_tier": "medium"},
@@ -317,6 +327,8 @@ class ChatForge:
         default = _default_draft()
         progress: dict[str, float] = {}
         for dimension, defaults in default.items():
+            if not isinstance(defaults, dict) or dimension == "bundle":
+                continue
             current = draft.get(dimension) or {}
             if not isinstance(current, dict):
                 progress[dimension] = 0.0
@@ -933,12 +945,51 @@ class ChatForge:
             for i, kb in enumerate(session.knowledge_base)
         ]
 
-        # 3. 编译参数层
+        # 3. 编译参数层 + v2 六元蓝图 & 原子落盘 forged_skills
+        from clipwright.schema.creative_bundle import CreativeBundle
+        from clipwright.schema.persona import PersonaExemplar
+        from clipwright.services.creative_bundle_forge import (
+            commit_forged_skills,
+            merge_bundle_draft,
+        )
+
         manifest = self._draft_to_manifest(
             session.persona_draft,
             target_id,
             persona_name or f"对话创建_{session.session_id[:8]}",
         )
+        manifest.schema_version = 2
+        if session.persona_draft.get("positioning"):
+            manifest.positioning = str(session.persona_draft["positioning"])
+        if session.persona_draft.get("audience"):
+            manifest.audience = str(session.persona_draft["audience"])
+        if session.persona_draft.get("bio"):
+            manifest.bio = str(session.persona_draft["bio"])
+            if not manifest.description:
+                manifest.description = manifest.bio
+        if session.persona_draft.get("voice_id"):
+            manifest.voice_id = str(session.persona_draft["voice_id"])
+        if isinstance(session.persona_draft.get("knowledge_domains"), list) and session.persona_draft["knowledge_domains"]:
+            manifest.knowledge_domains = [str(x).strip() for x in session.persona_draft["knowledge_domains"] if str(x).strip()]
+
+        saved_skill_ids = commit_forged_skills(session.persona_draft.get("forged_skills"))
+        if isinstance(session.persona_draft.get("bundle"), dict):
+            merged_bundle_dict = merge_bundle_draft(session.persona_draft.get("bundle"), None)
+            if saved_skill_ids:
+                skills_now = list(merged_bundle_dict.get("skills") or [])
+                for sid in saved_skill_ids:
+                    if sid not in skills_now:
+                        skills_now.append(sid)
+                merged_bundle_dict["skills"] = skills_now
+            manifest.bundle = CreativeBundle.model_validate(merged_bundle_dict)
+
+        raw_exemplars = session.persona_draft.get("exemplars")
+        if isinstance(raw_exemplars, list) and raw_exemplars:
+            manifest.exemplars = [
+                PersonaExemplar.model_validate(ex)
+                for ex in raw_exemplars
+                if isinstance(ex, dict) and str(ex.get("content_text") or "").strip()
+            ]
 
         # 4. 填入 Prompt + RAG；Prompt 显式写，允许空串清空旧内容
         manifest.prompt = prompt
@@ -981,8 +1032,18 @@ class ChatForge:
         session_id: str,
         parameter_patch: dict[str, Any],
         expected_revision: int | None = None,
+        *,
+        bundle_patch: dict[str, Any] | None = None,
+        forged_skills: list[dict[str, Any]] | None = None,
+        identity_patch: dict[str, Any] | None = None,
+        exemplars: list[dict[str, Any]] | None = None,
     ) -> Optional[dict[str, Any]]:
-        """人工修订草稿：只合出现过的键，允许 0/false/空串。"""
+        """人工修订草稿：支持历史 parameter_patch 与新版六元 bundle_patch / forged_skills / exemplars。"""
+        from clipwright.services.creative_bundle_forge import (
+            merge_bundle_draft,
+            normalize_forged_skills,
+        )
+
         session = self._sessions.get(session_id)
         if not session:
             return None
@@ -995,6 +1056,20 @@ class ChatForge:
                 session.persona_draft[key].update(value)
             else:
                 session.persona_draft[key] = value
+        if isinstance(bundle_patch, dict):
+            session.persona_draft["bundle"] = merge_bundle_draft(
+                session.persona_draft.get("bundle"), bundle_patch,
+            )
+        if forged_skills is not None:
+            session.persona_draft["forged_skills"] = normalize_forged_skills(forged_skills)
+        if isinstance(identity_patch, dict):
+            for k in ("positioning", "audience", "bio", "voice_id", "knowledge_domains"):
+                if k in identity_patch and identity_patch[k] is not None:
+                    session.persona_draft[k] = identity_patch[k]
+        if exemplars is not None:
+            session.persona_draft["exemplars"] = [
+                dict(x) for x in exemplars if isinstance(x, dict)
+            ]
         session.revision += 1
         session.updated_at = datetime.now(timezone.utc)
         self._persist_session(session)

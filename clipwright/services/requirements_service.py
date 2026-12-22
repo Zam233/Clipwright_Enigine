@@ -4400,6 +4400,25 @@ class RequirementsService:
         except Exception as exc:  # noqa: BLE001
             logger.warning("harness-start 工作区准备失败（继续）%s: %s", pid, exc)
 
+        # ── 解析六元组合权威蓝图（VideoType × Persona × 本轮覆盖）──
+        creative_blueprint_dict: dict[str, Any] | None = None
+        try:
+            from clipwright.services.blueprint_resolver import resolve_creative_blueprint
+
+            bp = resolve_creative_blueprint(
+                type_id=str(category_plugin_id or "knowledge_longform"),
+                persona_id=str(persona_id or "default"),
+                user_overrides={
+                    "media_sources": mat_ids,
+                    **({"voice_id": str(tts_pref.get("voice_id"))} if tts_pref.get("voice_id") else {}),
+                },
+            )
+            creative_blueprint_dict = bp.model_dump(mode="json")
+            if not tts_pref.get("voice_id") and bp.voice_id:
+                tts_pref["voice_id"] = bp.voice_id
+        except Exception as exc:  # noqa: BLE001 — 蓝图解析失败不阻断启动
+            logger.warning("harness-start 解析 CreativeBlueprint 失败（继续）: %s", exc)
+
         extra: dict[str, Any] = {
             "session_id": session_id,
             "project_id": pid,
@@ -4415,6 +4434,7 @@ class RequirementsService:
             "material_source_ids": mat_ids,
             "persona_id": user_inputs["persona_id"],
             "category_plugin_id": user_inputs["category_plugin_id"],
+            **({"creative_blueprint": creative_blueprint_dict} if creative_blueprint_dict else {}),
         }
         task_req = TaskRequest(
             topic=topic,

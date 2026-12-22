@@ -36,6 +36,10 @@ class DynamicCategoryPlugin(BaseCategoryPlugin):
         self.cover_image = str(config.get("cover_image") or "")
         self.sort_order = int(config.get("sort_order", 500) or 500)
         self.is_builtin = False
+        self.forked_from = str(config.get("forked_from") or "")
+        self._raw_config = dict(config)
+        self._raw_bundle = config.get("bundle")
+        self._legacy_compat = dict(config.get("legacy_compat") or {})
         self._shot_params = config.get("shot_params", {})
         self._persona_mapping = config.get("persona_mapping", {})
         # transform 规范（post_process_timeline 应用）
@@ -46,11 +50,28 @@ class DynamicCategoryPlugin(BaseCategoryPlugin):
         self._raw_traits = config.get("signature_traits", []) or []
         self._raw_declares = config.get("declares", {}) or {}
 
+    def get_creative_bundle(self):
+        """优先返回 YAML 中的六元 bundle；老 YAML 自动无损迁移。"""
+        from clipwright.schema.creative_bundle import (
+            CreativeBundle,
+            migrate_legacy_type_to_bundle,
+        )
+
+        if isinstance(self._raw_bundle, dict) and self._raw_bundle:
+            bundle = CreativeBundle.model_validate(self._raw_bundle)
+            if not bundle.prompts.slots and self._raw_prompts:
+                bundle.prompts = self.get_prompt_bundle()
+            return bundle.normalized()
+        return migrate_legacy_type_to_bundle(self._raw_config)
+
     # ── 类型规范（A-07）──────────────────────────────────────────────
 
     def get_prompt_bundle(self) -> PromptBundle:
-        """从 YAML 读提示词；未声明时回落到基类的旧钩子适配器。"""
+        """从 YAML 读提示词（兼容新 bundle.prompts 与老顶层 prompts）。"""
         if not self._raw_prompts:
+            if isinstance(self._raw_bundle, dict) and self._raw_bundle.get("prompts"):
+                from clipwright.schema.creative_bundle import _coerce_prompt_bundle
+                return _coerce_prompt_bundle(self._raw_bundle.get("prompts"))
             return super().get_prompt_bundle()
         slots: dict[str, PromptSlot] = {}
         for key, raw in self._raw_prompts.items():

@@ -35,6 +35,39 @@ async def list_personas() -> list[str]:
     return _repo.list_personas()
 
 
+@router.get("/summaries")
+async def list_persona_summaries() -> list[dict]:
+    """返回全部 Persona 的轻量 v2 摘要（含六元摘要与主题色块，供画廊与 /create 下拉秒开）。"""
+    from clipwright.services.visual_theme_store import get_visual_theme_store
+
+    theme_store = get_visual_theme_store()
+    out: list[dict] = []
+    for pid in _repo.list_personas():
+        try:
+            m = _repo.load_manifest(pid)
+            b = m.effective_bundle()
+            theme = theme_store.get_theme(b.visual_theme_id) if b.visual_theme_id else None
+            out.append({
+                "persona_id": m.persona_id,
+                "persona_name": m.persona_name or m.persona_id,
+                "bio": m.bio or m.description,
+                "positioning": m.positioning,
+                "audience": m.audience,
+                "voice_id": m.voice_id,
+                "knowledge_domains": list(m.knowledge_domains or []),
+                "knowledge_count": len(m.knowledge or []),
+                "exemplar_count": len(m.exemplars or []),
+                "visual_theme_id": b.visual_theme_id,
+                "preview_swatches": list(theme.preview_swatches) if theme else [],
+                "skill_ids": list(b.skills),
+                "media_sources": list(b.media_sources),
+                "capability_count": len(set(b.capabilities.preferred + b.capabilities.required)),
+            })
+        except Exception:
+            continue
+    return out
+
+
 @router.get("/{persona_id}", response_model=PersonaManifest)
 async def get_persona(persona_id: str, request: Request, response: Response) -> PersonaManifest:
     # 审计 P0 修复：读端点同样校验所有权
@@ -113,33 +146,64 @@ async def reference_style(persona_id: str, req: ReferenceStyleRequest, request: 
 
     if req.apply:
         manifest = _repo.load_manifest(persona_id)
-        param = manifest.parameter
-        # 写入参数层（P8: 参考成片风格模仿 → rhythm/visual/transition_weights）
+        # 1. 升级为六元定性风格沉淀（bundle.animation_style + bundle.prompts.animation）
+        eff_bundle = manifest.effective_bundle()
+        style_notes: list[str] = []
         if analysis.get("rhythm"):
-            # rhythm: 镜头时长均值 → base_shot_duration_ms；密度 → cut_density_tier
             rh = analysis["rhythm"]
-            _mu = rh.get("shot_duration_mu_ms")
-            if _mu is not None:  # 轮 87：缺失时不写（保持 None = 交类型插件档位）
-                param.rhythm.base_shot_duration_ms = int(_mu)
-            if rh.get("pacing_variance_per_minute", 0.3) > 0.5:
-                param.rhythm.cut_density_tier = "high"
-            elif rh.get("pacing_variance_per_minute", 0.3) < 0.2:
-                param.rhythm.cut_density_tier = "low"
+            var = float(rh.get("pacing_variance_per_minute", 0.3) or 0.3)
+            if var > 0.5:
+                style_notes.append("参考片节奏偏明快多变，善用高张力切点与信息跃迁")
+            elif var < 0.2:
+                style_notes.append("参考片节奏沉稳克制，允许观点与画面充分呼吸留白")
             else:
-                param.rhythm.cut_density_tier = "medium"
+                style_notes.append("参考片节奏张弛有度，钩子紧凑、主体稳态推进")
         if analysis.get("visual"):
             vs = analysis["visual"]
             colors = vs.get("dominant_color_cluster") or []
             if colors:
-                # 主色 → 色板（取前 1-2 簇）
                 c0 = colors[0]
-                param.visual.primary_color = f"#{c0[0]:02X}{c0[1]:02X}{c0[2]:02X}"
-                if len(colors) > 1:
-                    c1 = colors[1]
-                    param.visual.accent_color = f"#{c1[0]:02X}{c1[1]:02X}{c1[2]:02X}"
-        if analysis.get("transition_weights"):
-            param.visual.transition_weights = analysis["transition_weights"]
-        manifest.parameter = param
+                hex0 = f"#{c0[0]:02X}{c0[1]:02X}{c0[2]:02X}"
+                style_notes.append(f"参考片视觉主色调偏向 {hex0}")
+        if style_notes:
+            from clipwright.schema.category_spec import PromptBundle, PromptSlot
+            slots = dict(eff_bundle.prompts.slots)
+            prev_anim = slots.get("animation").text if slots.get("animation") else ""
+            joined_note = "；".join(style_notes) + "。"
+            slots["animation"] = PromptSlot(
+                text=f"{prev_anim}\n{joined_note}".strip() if prev_anim else joined_note
+            )
+            eff_bundle.prompts = PromptBundle(slots=slots).normalized()
+            if not eff_bundle.animation_style.motion_temperament:
+                eff_bundle.animation_style.motion_temperament = style_notes[0]
+            manifest.bundle = eff_bundle
+
+        # 2. 兼容老 parameter 字段（仅当原 manifest 存在 parameter 时写入）
+        param = manifest.parameter
+        if param is not None:
+            if analysis.get("rhythm"):
+                rh = analysis["rhythm"]
+                _mu = rh.get("shot_duration_mu_ms")
+                if _mu is not None:
+                    param.rhythm.base_shot_duration_ms = int(_mu)
+                if rh.get("pacing_variance_per_minute", 0.3) > 0.5:
+                    param.rhythm.cut_density_tier = "high"
+                elif rh.get("pacing_variance_per_minute", 0.3) < 0.2:
+                    param.rhythm.cut_density_tier = "low"
+                else:
+                    param.rhythm.cut_density_tier = "medium"
+            if analysis.get("visual"):
+                vs = analysis["visual"]
+                colors = vs.get("dominant_color_cluster") or []
+                if colors:
+                    c0 = colors[0]
+                    param.visual.primary_color = f"#{c0[0]:02X}{c0[1]:02X}{c0[2]:02X}"
+                    if len(colors) > 1:
+                        c1 = colors[1]
+                        param.visual.accent_color = f"#{c1[0]:02X}{c1[1]:02X}{c1[2]:02X}"
+            if analysis.get("transition_weights"):
+                param.visual.transition_weights = analysis["transition_weights"]
+            manifest.parameter = param
         _repo.save_manifest(manifest)
         from clipwright import audit
         audit.record("persona_reference_style", current_user_id(request),
@@ -303,18 +367,31 @@ class SaveVisionPromptRequest(BaseModel):
 
 @router.get("/{persona_id}/vision-prompt")
 async def get_vision_prompt(persona_id: str, request: Request) -> dict:
-    """获取 Persona 的视觉需求 Prompt。"""
-    _load_owned(request, persona_id)  # 审计 P0 修复：读端点校验所有权
-    vision_path = _repo.persona_path(persona_id) / "vision_prompt.md"
-    text = vision_path.read_text(encoding="utf-8") if vision_path.exists() else ""
+    """获取 Persona 的视觉需求 Prompt（统一收口：优先 bundle.prompts.animation，回退旧 vision_prompt.md）。"""
+    manifest = _load_owned(request, persona_id)
+    text = manifest.effective_bundle().prompts.text_of("animation")
+    if not text:
+        vision_path = _repo.persona_path(persona_id) / "vision_prompt.md"
+        text = vision_path.read_text(encoding="utf-8") if vision_path.exists() else ""
     return {"persona_id": persona_id, "vision_prompt": text}
 
 
 @router.put("/{persona_id}/vision-prompt")
 async def save_vision_prompt(persona_id: str, req: SaveVisionPromptRequest, request: Request) -> dict:
-    """保存/更新 Persona 的视觉需求 Prompt（显式编辑，允许覆盖）。"""
-    _load_owned(request, persona_id)  # 审计 P2 修复：写端点校验所有权
+    """保存/更新 Persona 的视觉需求 Prompt（同步落盘至 bundle.prompts.animation 与 vision_prompt.md）。"""
+    manifest = _load_owned(request, persona_id)
     _repo.save_vision_prompt(persona_id, req.vision_prompt)
+    from clipwright.schema.category_spec import PromptBundle, PromptSlot
+    eff = manifest.effective_bundle()
+    slots = dict(eff.prompts.slots)
+    if (req.vision_prompt or "").strip():
+        slots["animation"] = PromptSlot(text=req.vision_prompt.strip())
+    else:
+        slots.pop("animation", None)
+    eff.prompts = PromptBundle(slots=slots).normalized()
+    manifest.bundle = eff
+    manifest.vision_prompt = req.vision_prompt
+    _repo.save_manifest(manifest)
     return {"status": "ok", "persona_id": persona_id}
 
 

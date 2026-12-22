@@ -482,6 +482,30 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
                 system_prompt += f"\n\n## Persona Prompt\n{input_data.persona_prompt}\n"
             if input_data.vision_prompt:
                 system_prompt += f"\n\n## Vision Prompt\n{input_data.vision_prompt}\n"
+            if isinstance(getattr(input_data, "creative_blueprint", None), dict):
+                bp = input_data.creative_blueprint
+                bp_prompts = (bp.get("prompts") or {}).get("slots") or {}
+                bp_lines: list[str] = []
+                if bp.get("positioning"):
+                    bp_lines.append(f"- 频道定位：{bp['positioning']}")
+                for slot_key, title in (
+                    ("genre", "工艺总纲"),
+                    ("structure", "叙事骨架"),
+                    ("anti_patterns", "反模式禁区"),
+                    ("lexicon", "表达口吻"),
+                ):
+                    slot_val = bp_prompts.get(slot_key)
+                    txt = slot_val.get("text", "") if isinstance(slot_val, dict) else ""
+                    if txt.strip():
+                        bp_lines.append(f"- {title}：{txt.strip()}")
+                skills = bp.get("skills") or []
+                if skills:
+                    bp_lines.append(
+                        "- 挂载方法论 Skill："
+                        + "、".join(str(s.get("name") or s.get("id")) for s in skills if isinstance(s, dict))
+                    )
+                if bp_lines:
+                    system_prompt += "\n\n## 六元创作蓝图（VideoType × Persona）\n" + "\n".join(bp_lines) + "\n"
             if input_data.rag_context:
                 system_prompt += f"\n\n## 参考知识\n{input_data.rag_context}\n"
 

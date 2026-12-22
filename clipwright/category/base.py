@@ -140,6 +140,32 @@ class BaseCategoryPlugin(BasePlugin):
             search_hint="",
         )
 
+    def get_creative_bundle(self):
+        """返回本视频类型的六元组合蓝图（CreativeBundle）。
+
+        优先级：
+        1. 官方 12 类专属六元预设（builtin_bundles）融合插件自身 PromptBundle；
+        2. 兜底通过旧钩子与 PromptBundle 自动构造，确保第三方插件零修改即可融入六元体系。
+        """
+        from clipwright.category.builtin_bundles import get_builtin_type_bundle
+        from clipwright.schema.creative_bundle import CreativeBundle
+
+        preset = get_builtin_type_bundle(self.plugin_id)
+        plugin_prompts = self.get_prompt_bundle().normalized()
+        if preset is not None:
+            merged_slots = dict(preset.prompts.slots)
+            for k, slot in plugin_prompts.slots.items():
+                if k not in merged_slots or not merged_slots[k].text.strip():
+                    merged_slots[k] = slot
+            preset.prompts = PromptBundle(slots=merged_slots).normalized()
+            return preset.normalized()
+
+        declares = self.get_declares()
+        return CreativeBundle(
+            prompts=plugin_prompts,
+            capabilities={"required": list(declares.requires or [])},
+        ).normalized()
+
 
 def with_slots(legacy: PromptBundle, **slots: PromptSlot) -> PromptBundle:
     """把新声明的槽位并入旧钩子合成的槽位（同键以新声明为准）。

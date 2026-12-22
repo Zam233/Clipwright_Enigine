@@ -43,12 +43,22 @@ class RemoteCategoryPlugin(BaseCategoryPlugin):
         self._prompts = _build_prompts(meta.get("prompts") or {})
         self._rules = _build_models(ParamRule, meta.get("rules") or [])
         self._traits = _build_models(SignatureTrait, meta.get("traits") or [])
+        self._raw_bundle = meta.get("bundle")
         try:
             self._declares = TypeDeclares(**(meta.get("declares") or {}))
         except Exception:  # noqa: BLE001 — 声明坏掉不应中断注册
             self._declares = TypeDeclares()
 
     # ── 静态声明 ──────────────────────────────────────
+    def get_creative_bundle(self):
+        from clipwright.schema.creative_bundle import CreativeBundle
+        if isinstance(self._raw_bundle, dict) and self._raw_bundle:
+            bundle = CreativeBundle.model_validate(self._raw_bundle)
+            if not bundle.prompts.slots and self._prompts.slots:
+                bundle.prompts = self._prompts
+            return bundle.normalized()
+        return super().get_creative_bundle()
+
     def get_prompt_bundle(self) -> PromptBundle:
         return self._prompts
 
