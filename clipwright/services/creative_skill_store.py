@@ -112,6 +112,7 @@ def _load_skill_dir(skill_dir: Path, source: SkillSource) -> Optional[CreativeSk
             examples=[str(e).strip() for e in (meta.get("examples") or []) if str(e).strip()],
             references=references,
             source=source,
+            plugin_id=str(meta.get("plugin_id") or "").strip(),
         )
     except Exception as exc:
         logger.warning("加载 CreativeSkill 失败 (%s): %s", skill_dir, exc)
@@ -134,8 +135,11 @@ class CreativeSkillStore:
     def user_dir(self) -> Path:
         return self._user_dir
 
-    def register_plugin_skill(self, skill: CreativeSkill) -> None:
-        self._plugin_skills[skill.id] = skill.model_copy(update={"source": "plugin"})
+    def register_plugin_skill(self, skill: CreativeSkill, plugin_id: str = "") -> None:
+        resolved_pid = str(plugin_id or skill.plugin_id or "").strip()
+        self._plugin_skills[skill.id] = skill.model_copy(
+            update={"source": "plugin", "plugin_id": resolved_pid},
+        )
 
     def unregister_plugin_skill(self, skill_id: str) -> None:
         self._plugin_skills.pop(skill_id, None)
