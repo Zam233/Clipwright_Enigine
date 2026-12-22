@@ -47,6 +47,7 @@ class CreativeSkillSummary(BaseModel):
     trigger_when: str = ""
     required_capabilities: list[str] = Field(default_factory=list)
     source: SkillSource = "builtin"
+    plugin_id: str = Field(default="", description="若由插件贡献，记录所属插件 ID")
 
 
 class CreativeSkill(CreativeSkillSummary):
@@ -75,6 +76,7 @@ class CreativeSkill(CreativeSkillSummary):
             trigger_when=self.trigger_when,
             required_capabilities=list(self.required_capabilities),
             source=self.source,
+            plugin_id=self.plugin_id,
         )
 
 
