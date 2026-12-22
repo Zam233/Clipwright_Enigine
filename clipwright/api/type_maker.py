@@ -36,6 +36,13 @@ from clipwright.schema.creative_bundle import (
 )
 from clipwright.security import validate_id
 from clipwright.services.creative_skill_store import get_creative_skill_store
+from clipwright.services.type_plugin_requirements import (
+    check_type_plugin_requirements,
+    delete_type_plugin_requirements,
+    read_type_plugin_requirements,
+    resolve_bundle_plugin_requirements,
+    write_type_plugin_requirements,
+)
 from clipwright.services.visual_theme_store import get_visual_theme_store
 
 router = APIRouter(prefix="/api/type-maker", tags=["type-maker"])
@@ -167,6 +174,10 @@ class TypeListItem(BaseModel):
     skill_ids: list[str] = Field(default_factory=list)
     capability_count: int = Field(default=0)
     forked_from: str = Field(default="")
+    required_plugins: list[str] = Field(default_factory=list)
+    plugins_ready: bool = Field(default=True)
+    missing_plugins: list[str] = Field(default_factory=list)
+    disabled_plugins: list[str] = Field(default_factory=list)
 
 
 def _bundle_list_summary(bundle: Optional[CreativeBundle]) -> dict[str, Any]:
@@ -237,6 +248,7 @@ async def list_types() -> list[TypeListItem]:
         plugin = CategoryRegistry.get(tid)
         cb = plugin.get_creative_bundle() if plugin is not None and hasattr(plugin, "get_creative_bundle") else None
         summary = _bundle_list_summary(cb)
+        pcheck = check_type_plugin_requirements(tid, bundle=cb, base_dir=_USER_TYPES_DIR)
         result.append(
             TypeListItem(
                 id=tid,
@@ -247,6 +259,10 @@ async def list_types() -> list[TypeListItem]:
                 cover_url=_cover_url_for(tid, str(item.get("cover_image") or "")),
                 sort_order=int(item.get("sort_order", 100) or 100),
                 forked_from=str(getattr(plugin, "forked_from", "") or ""),
+                required_plugins=[p.plugin_id for p in pcheck.required_plugins],
+                plugins_ready=pcheck.ok,
+                missing_plugins=list(pcheck.missing_plugins),
+                disabled_plugins=list(pcheck.disabled_plugins),
                 **summary,
             )
         )
@@ -261,6 +277,7 @@ async def list_types() -> list[TypeListItem]:
                     seen_ids.add(tid)
                     cb = migrate_legacy_type_to_bundle(config)
                     summary = _bundle_list_summary(cb)
+                    pcheck = check_type_plugin_requirements(tid, bundle=cb, base_dir=_USER_TYPES_DIR)
                     result.append(
                         TypeListItem(
                             id=tid,
@@ -271,6 +288,10 @@ async def list_types() -> list[TypeListItem]:
                             cover_url=_cover_url_for(tid, str(config.get("cover_image") or "")),
                             sort_order=int(config.get("sort_order", 500) or 500),
                             forked_from=str(config.get("forked_from") or ""),
+                            required_plugins=[p.plugin_id for p in pcheck.required_plugins],
+                            plugins_ready=pcheck.ok,
+                            missing_plugins=list(pcheck.missing_plugins),
+                            disabled_plugins=list(pcheck.disabled_plugins),
                             **summary,
                         )
                     )
@@ -344,6 +365,53 @@ async def upload_type_cover(type_id: str, file: UploadFile = File(...)) -> dict[
     return {"cover_url": f"/api/type-maker/covers/{type_id}?v={int(time.time())}"}
 
 
+@router.post("/resolve-plugin-requirements", response_model=dict)
+async def resolve_plugin_requirements_preview(payload: dict[str, Any]) -> dict:
+    """干跑解析六元蓝图触发的插件依赖 JSON（供创建/编辑类型页实时预览 `.plugins.json`）。"""
+    tid = str(payload.get("id") or payload.get("type_id") or "").strip()
+    tname = str(payload.get("name") or payload.get("type_name") or tid).strip()
+    raw_bundle = payload.get("bundle")
+    try:
+        cb = CreativeBundle.model_validate(raw_bundle) if isinstance(raw_bundle, dict) else CreativeBundle()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"bundle 格式非法: {exc}") from exc
+    manifest = resolve_bundle_plugin_requirements(cb, type_id=tid, type_name=tname)
+    check = check_type_plugin_requirements(tid or "_draft", bundle=cb, base_dir=_USER_TYPES_DIR)
+    return {
+        "manifest": manifest.model_dump(mode="json"),
+        "check": check.model_dump(mode="json"),
+    }
+
+
+@router.get("/{type_id}/plugin-requirements", response_model=dict)
+async def get_type_plugin_requirements(type_id: str) -> dict:
+    """获取指定视频类型的插件依赖 JSON 清单（`<type_id>.plugins.json`）与实时就绪检查。"""
+    plugin = CategoryRegistry.get(type_id)
+    yaml_path = _find_yaml(type_id)
+    if plugin is None and yaml_path is None:
+        raise HTTPException(status_code=404, detail=f"Type '{type_id}' not found")
+
+    cb: Optional[CreativeBundle] = None
+    tname = type_id
+    if yaml_path is not None:
+        cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        cb = migrate_legacy_type_to_bundle(cfg)
+        tname = str(cfg.get("name") or type_id)
+    elif plugin is not None:
+        tname = str(getattr(plugin, "display_name", type_id) or type_id)
+        if hasattr(plugin, "get_creative_bundle"):
+            cb = plugin.get_creative_bundle()
+
+    manifest = read_type_plugin_requirements(type_id, base_dir=_USER_TYPES_DIR)
+    if manifest is None:
+        manifest = resolve_bundle_plugin_requirements(cb, type_id=type_id, type_name=tname)
+    check = check_type_plugin_requirements(type_id, bundle=cb, base_dir=_USER_TYPES_DIR)
+    return {
+        "manifest": manifest.model_dump(mode="json"),
+        "check": check.model_dump(mode="json"),
+    }
+
+
 @router.get("/{type_id}")
 async def get_type(type_id: str) -> dict:
     """获取视频类型详细定义。"""
@@ -361,11 +429,21 @@ async def get_type(type_id: str) -> dict:
         config.setdefault("builtin", False)
         config["_source_file"] = str(yaml_path)
         config["cover_url"] = _cover_url_for(type_id, str(config.get("cover_image") or ""))
+        manifest = read_type_plugin_requirements(type_id, base_dir=_USER_TYPES_DIR) or resolve_bundle_plugin_requirements(
+            cb, type_id=type_id, type_name=str(config.get("name") or type_id),
+        )
+        pcheck = check_type_plugin_requirements(type_id, bundle=cb, base_dir=_USER_TYPES_DIR)
+        config["plugin_requirements"] = manifest.model_dump(mode="json")
+        config["plugin_check"] = pcheck.model_dump(mode="json")
         return config
 
     # 内置/插件类型：统一返回完整六元 CreativeBundle + 规范声明（详情页完整可读）
     bundle = plugin.get_prompt_bundle()
     creative_bundle = plugin.get_creative_bundle()
+    manifest = read_type_plugin_requirements(type_id, base_dir=_USER_TYPES_DIR) or resolve_bundle_plugin_requirements(
+        creative_bundle, type_id=type_id, type_name=str(plugin.display_name or plugin.plugin_id),
+    )
+    pcheck = check_type_plugin_requirements(type_id, bundle=creative_bundle, base_dir=_USER_TYPES_DIR)
     # 内置插件的镜头参数仅作历史兼容返回，前端不再展示滑块
     from clipwright.schema.persona import ParameterLayer
     try:
@@ -391,6 +469,8 @@ async def get_type(type_id: str) -> dict:
         "cover_url": _cover_url_for(plugin.plugin_id, str(getattr(plugin, "cover_image", "") or "")),
         "sort_order": int(getattr(plugin, "sort_order", 100) or 100),
         "bundle": creative_bundle.model_dump(mode="json"),
+        "plugin_requirements": manifest.model_dump(mode="json"),
+        "plugin_check": pcheck.model_dump(mode="json"),
         "shot_params": shot_params,
         "prompts": {k: v.model_dump(mode="json") for k, v in (bundle.slots or {}).items()},
         "param_rules": [r.model_dump(mode="json") for r in plugin.get_param_rules()],
@@ -464,11 +544,18 @@ async def fork_type(type_id: str, req: TypeForkRequest) -> dict:
         yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False),
         encoding="utf-8",
     )
+    plugin_manifest = resolve_bundle_plugin_requirements(
+        src_bundle, type_id=new_id, type_name=forked_def.name,
+    )
+    req_json_path = write_type_plugin_requirements(
+        new_id, plugin_manifest, base_dir=_USER_TYPES_DIR,
+    )
 
     try:
         _hot_register(target_yaml)
     except Exception as exc:
         target_yaml.unlink(missing_ok=True)
+        delete_type_plugin_requirements(new_id, base_dir=_USER_TYPES_DIR)
         raise HTTPException(status_code=400, detail=f"克隆类型注册失败，已回滚: {exc}") from exc
 
     logger.info("克隆视频类型: %s -> %s", type_id, new_id)
@@ -478,12 +565,14 @@ async def fork_type(type_id: str, req: TypeForkRequest) -> dict:
         "forked_from": type_id,
         "cover_url": _cover_url_for(new_id, copied_cover),
         "bundle": src_bundle.model_dump(mode="json"),
+        "plugin_requirements": plugin_manifest.model_dump(mode="json"),
+        "plugin_requirements_file": str(req_json_path),
     }
 
 
 @router.post("/create", response_model=dict)
 async def create_type(definition: TypeDefinition) -> dict:
-    """创建自定义视频类型。"""
+    """创建自定义视频类型（同步生成 `<type_id>.plugins.json` 插件依赖声明）。"""
     validate_id(definition.id, "type_id")
     _validate_definition(definition)  # B23: 引用/取值检查
     _USER_TYPES_DIR.mkdir(parents=True, exist_ok=True)
@@ -500,6 +589,14 @@ async def create_type(definition: TypeDefinition) -> dict:
         yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False),
         encoding="utf-8",
     )
+    plugin_manifest = resolve_bundle_plugin_requirements(
+        definition.effective_bundle(),
+        type_id=definition.id,
+        type_name=definition.name,
+    )
+    req_json_path = write_type_plugin_requirements(
+        definition.id, plugin_manifest, base_dir=_USER_TYPES_DIR,
+    )
 
     # 热注册到 CategoryRegistry
     try:
@@ -507,15 +604,22 @@ async def create_type(definition: TypeDefinition) -> dict:
     except Exception as e:
         # 热注册失败回滚 — 删除刚写的文件，避免半注册残留
         yaml_path.unlink(missing_ok=True)
+        delete_type_plugin_requirements(definition.id, base_dir=_USER_TYPES_DIR)
         raise HTTPException(status_code=400, detail=f"类型注册失败，已回滚: {e}") from e
 
-    logger.info("创建自定义视频类型: %s", definition.id)
-    return {"status": "created", "id": definition.id, "file": str(yaml_path)}
+    logger.info("创建自定义视频类型: %s (required_plugins=%s)", definition.id, [p.plugin_id for p in plugin_manifest.required_plugins])
+    return {
+        "status": "created",
+        "id": definition.id,
+        "file": str(yaml_path),
+        "plugin_requirements_file": str(req_json_path),
+        "plugin_requirements": plugin_manifest.model_dump(mode="json"),
+    }
 
 
 @router.put("/{type_id}", response_model=dict)
 async def update_type(type_id: str, definition: TypeDefinition) -> dict:
-    """更新自定义视频类型。"""
+    """更新自定义视频类型（同步刷新 `<type_id>.plugins.json` 插件依赖声明）。"""
     yaml_path = _find_yaml(type_id)
     if yaml_path is None:
         raise HTTPException(
@@ -529,9 +633,18 @@ async def update_type(type_id: str, definition: TypeDefinition) -> dict:
     _validate_definition(definition)  # B23
     data = _dump_type_yaml_dict(definition)
     backup = yaml_path.read_text(encoding="utf-8") if yaml_path.exists() else None
+    old_manifest = read_type_plugin_requirements(type_id, base_dir=_USER_TYPES_DIR)
     yaml_path.write_text(
         yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False),
         encoding="utf-8",
+    )
+    plugin_manifest = resolve_bundle_plugin_requirements(
+        definition.effective_bundle(),
+        type_id=type_id,
+        type_name=definition.name,
+    )
+    req_json_path = write_type_plugin_requirements(
+        type_id, plugin_manifest, base_dir=_USER_TYPES_DIR,
     )
 
     # 热更新注册表（B24: 失败回滚旧配置）
@@ -541,6 +654,10 @@ async def update_type(type_id: str, definition: TypeDefinition) -> dict:
     except Exception as e:
         if backup is not None:
             yaml_path.write_text(backup, encoding="utf-8")
+        if old_manifest is not None:
+            write_type_plugin_requirements(type_id, old_manifest, base_dir=_USER_TYPES_DIR)
+        else:
+            delete_type_plugin_requirements(type_id, base_dir=_USER_TYPES_DIR)
         try:
             _hot_register(yaml_path)
         except Exception:
@@ -548,18 +665,24 @@ async def update_type(type_id: str, definition: TypeDefinition) -> dict:
         raise HTTPException(status_code=400, detail=f"类型更新注册失败，已回滚: {e}") from e
 
     logger.info("更新自定义视频类型: %s", type_id)
-    return {"status": "updated", "id": type_id}
+    return {
+        "status": "updated",
+        "id": type_id,
+        "plugin_requirements_file": str(req_json_path),
+        "plugin_requirements": plugin_manifest.model_dump(mode="json"),
+    }
 
 
 @router.delete("/{type_id}")
 async def delete_type(type_id: str) -> dict:
-    """删除自定义视频类型。"""
+    """删除自定义视频类型（同时清理 `<type_id>.plugins.json`）。"""
     yaml_path = _find_yaml(type_id)
     if yaml_path is None:
         raise HTTPException(status_code=404, detail=f"Custom type '{type_id}' not found")
 
     CategoryRegistry.unregister(type_id)
     yaml_path.unlink()
+    delete_type_plugin_requirements(type_id, base_dir=_USER_TYPES_DIR)
     logger.info("删除自定义视频类型: %s", type_id)
     return {"status": "deleted", "id": type_id}
 
@@ -744,6 +867,10 @@ def run_switch(payload: dict[str, Any]) -> dict[str, Any]:
         reason=str(payload.get("reason") or ""),
         require_known=not bool(payload.get("allow_unknown")),
     )
+    if not bool(payload.get("skip_plugin_check")):
+        pcheck = check_type_plugin_requirements(record.to_type, base_dir=_USER_TYPES_DIR)
+        if not pcheck.ok:
+            raise ValueError(pcheck.message)
     path = payload.get("log_path")
     if path:
         append_switch(str(path), record)
