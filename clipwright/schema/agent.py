@@ -220,6 +220,9 @@ class StructureInput(BaseModel):
     creative_brief: Optional[dict[str, Any]] = Field(
         default=None, description="用户审阅确认的创作简报（来自需求对话）"
     )
+    creative_blueprint: Optional[dict[str, Any]] = Field(
+        default=None, description="EffectiveCreativeBlueprint 六元合成工艺蓝图"
+    )
     production_plan: Optional[dict[str, Any]] = Field(
         default=None, description="用户确认的制作规划书（含 markdown/scenes）"
     )
@@ -288,6 +291,9 @@ class EditInput(BaseModel):
     creative_brief: Optional[dict[str, Any]] = Field(
         default=None, description="用户审阅确认的创作简报"
     )
+    creative_blueprint: Optional[dict[str, Any]] = Field(
+        default=None, description="EffectiveCreativeBlueprint 六元合成工艺蓝图"
+    )
     production_plan: Optional[dict[str, Any]] = Field(
         default=None, description="用户确认的制作规划书（时长/结构）"
     )
@@ -317,6 +323,9 @@ class AnimationInput(BaseModel):
     )
     creative_brief: Optional[dict[str, Any]] = Field(
         default=None, description="用户审阅确认的创作简报（动画风格/字体/图标）"
+    )
+    creative_blueprint: Optional[dict[str, Any]] = Field(
+        default=None, description="EffectiveCreativeBlueprint 六元合成工艺蓝图"
     )
     production_plan: Optional[dict[str, Any]] = Field(
         default=None, description="用户确认的制作规划书"

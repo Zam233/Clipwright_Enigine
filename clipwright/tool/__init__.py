@@ -70,6 +70,7 @@ from clipwright.tool.artifacts import (
 )
 from clipwright.tool.reports import EditFileTool, ListReportsTool, ReadReportTool
 from clipwright.tool.type_spec_tool import GetTypeSpecTool
+from clipwright.tool.creative_skill_tools import ListCreativeSkillsTool, ReadCreativeSkillTool
 from clipwright.tool.subtitle import SubtitleBurnTool
 from clipwright.tool.text_video import GenerateTextVideoTool
 from clipwright.tool.text_style_apply import ApplyTextStyleTool
@@ -216,6 +217,9 @@ def register_builtin_tools() -> None:
         ReadArtifactTool(),
         # —— 类型规范查询（只读；主 agent 判断"能不能豁免"用）——
         GetTypeSpecTool(),
+        # —— 声明式 CreativeSkill 只读渐进式披露工具（2026-12-21 六元重构）——
+        ListCreativeSkillsTool(),
+        ReadCreativeSkillTool(),
         # —— 字幕与章节全能编辑工具（主 Agent / 剪辑 / 音频）——
         SubtitleConfigUpdateTool(),
         SubtitleBatchEditTool(),

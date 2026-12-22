@@ -264,6 +264,20 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     # 但主 Agent 需要能在某一阶段临时改写（例如把用户新要求塞进 constraints/brief）
     brief = data.get("creative_brief", extra.get("creative_brief"))
     plan = data.get("production_plan", extra.get("production_plan"))
+    creative_bp = data.get("creative_blueprint", extra.get("creative_blueprint"))
+    if not isinstance(creative_bp, dict) and getattr(ctx, "category_plugin_id", None):
+        try:
+            from clipwright.services.blueprint_resolver import resolve_creative_blueprint
+
+            creative_bp = resolve_creative_blueprint(
+                str(ctx.category_plugin_id),
+                str(getattr(ctx, "persona_id", "") or "") or None,
+            ).model_dump(mode="json")
+            extra["creative_blueprint"] = creative_bp
+            if isinstance(getattr(ctx, "extra_params", None), dict):
+                ctx.extra_params.setdefault("creative_blueprint", creative_bp)
+        except Exception:  # noqa: BLE001
+            creative_bp = None
 
     # ── 视觉/Persona 上下文统一装配（PRD §16 R1/R3）──
     # 旧实现：persona_prompt / persona_config / visual_config / vision_prompt 只从黑板取，
@@ -351,6 +365,7 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             vision_prompt=visual_ctx.vision_prompt or data.get("vision_prompt"),
             rag_context=data.get("rag_context", "") or extra.get("rag_context", "") or "",
             creative_brief=brief,
+            creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
             image_assets=_image_assets,
         )
@@ -386,6 +401,7 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             script_skeleton=data.get("script_skeleton", {}) or {},
             candidate_clips=data.get("candidate_clips", []) or [],
             creative_brief=brief,
+            creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
             image_assets=_image_assets,
         )
@@ -404,6 +420,7 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             retry_clip_ids=list(data.get("retry_clip_ids") or []),
             background_context=dict(data.get("background_context") or {}),
             creative_brief=brief,
+            creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
         )
 

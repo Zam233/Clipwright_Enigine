@@ -884,23 +884,79 @@ async def get_capabilities() -> dict:
     """获取系统全部能力概览（插件 + 工具 + 技能 + 素材源 + 插件 Agent）。"""
     from clipwright.agents.registry import AgentRegistry
     from clipwright.material import MaterialRegistry
+    from clipwright.plugins.contribution import BUILTIN_OWNER, ContributionKind, ContributionRegistry
     from clipwright.skill import SkillRegistry
     from clipwright.tool import ToolRegistry
 
     from clipwright.tool import capabilities as _caps
 
+    loaded_plugins = _loader.list_loaded() if _loader else []
+    plugin_names: dict[str, str] = {}
+    for meta in loaded_plugins:
+        manifest = getattr(meta, "manifest", None)
+        if manifest is not None and getattr(manifest, "id", ""):
+            plugin_names[str(manifest.id)] = str(getattr(manifest, "name", "") or manifest.id)
+
     tools_list = ToolRegistry.list()
-    sem_caps = sorted({
-        str(getattr(t, "capability", "") or "").strip()
-        for t in getattr(ToolRegistry, "_tools", {}).values()
-        if str(getattr(t, "capability", "") or "").strip() and _caps.is_usable(t)
-    })
+    cap_buckets: dict[str, list[tuple[int, str, str]]] = {}
+    for t in getattr(ToolRegistry, "_tools", {}).values():
+        cap = str(getattr(t, "capability", "") or "").strip()
+        if not cap or not _caps.is_usable(t):
+            continue
+        owner = str(getattr(t, "_plugin_id", "") or "").strip()
+        if not owner:
+            owner = str(ContributionRegistry.owner_of(ContributionKind.TOOL, getattr(t, "name", "")) or "").strip()
+        if owner == BUILTIN_OWNER:
+            owner = ""
+        prio = int(getattr(t, "capability_priority", 0) or 0)
+        cap_buckets.setdefault(cap, []).append((prio, owner, str(getattr(t, "name", "") or "")))
+
+    sem_caps = sorted(cap_buckets.keys())
+    sem_cap_details: list[dict] = []
+    for cap in sem_caps:
+        entries = sorted(cap_buckets[cap], key=lambda x: (-x[0], x[1], x[2]))
+        providers = [e[2] for e in entries if e[2]]
+        has_builtin = any(not e[1] for e in entries)
+        plugin_owners = [e[1] for e in entries if e[1]]
+        primary_plugin = "" if has_builtin else (plugin_owners[0] if plugin_owners else "")
+        sem_cap_details.append(
+            {
+                "name": cap,
+                "providers": providers,
+                "available": len(providers) > 0,
+                "builtin": has_builtin,
+                "plugin_id": primary_plugin,
+                "plugin_name": plugin_names.get(primary_plugin, primary_plugin) if primary_plugin else "",
+            }
+        )
+
+    mat_sources = MaterialRegistry.list()
+    mat_details: list[dict] = []
+    sources_map = getattr(MaterialRegistry, "_sources", {}) or {}
+    for mid, src in sorted(sources_map.items()):
+        owner = str(getattr(src, "_plugin_id", "") or "").strip()
+        if not owner:
+            owner = str(ContributionRegistry.owner_of(ContributionKind.MATERIAL_SOURCE, mid) or "").strip()
+        if owner == BUILTIN_OWNER:
+            owner = ""
+        mat_details.append(
+            {
+                "id": mid,
+                "name": str(getattr(src, "name", mid) or mid),
+                "builtin": not bool(owner),
+                "plugin_id": owner,
+                "plugin_name": plugin_names.get(owner, owner) if owner else "",
+            }
+        )
+
     return {
         "tools": tools_list,
         "semantic_capabilities": sem_caps,
+        "semantic_capability_details": sem_cap_details,
         "skills": SkillRegistry.list(),
-        "material_sources": MaterialRegistry.list(),
-        "plugins": _loader.list_loaded() if _loader else [],
+        "material_sources": mat_sources,
+        "material_source_details": mat_details,
+        "plugins": loaded_plugins,
         # SA-2: 插件 Agent 清单（名/插件/依赖/说明）
         "agents": [
             {

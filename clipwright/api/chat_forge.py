@@ -61,6 +61,10 @@ class ChatCommitRequest(BaseModel):
 class ChatDraftPatchRequest(BaseModel):
     expected_revision: int | None = None
     parameter_patch: dict[str, Any] = Field(default_factory=dict)
+    bundle_patch: Optional[dict[str, Any]] = None
+    forged_skills: Optional[list[dict[str, Any]]] = None
+    identity_patch: Optional[dict[str, Any]] = None
+    exemplars: Optional[list[dict[str, Any]]] = None
 
 
 class PromptMessage(BaseModel):
@@ -186,7 +190,13 @@ async def chat_patch_draft(
     _check_session(session_id, request)
     try:
         detail = _forge.patch_draft(
-            session_id, req.parameter_patch, expected_revision=req.expected_revision,
+            session_id,
+            req.parameter_patch,
+            expected_revision=req.expected_revision,
+            bundle_patch=req.bundle_patch,
+            forged_skills=req.forged_skills,
+            identity_patch=req.identity_patch,
+            exemplars=req.exemplars,
         )
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))

@@ -32,6 +32,10 @@ class MessageRequest(BaseModel):
     attachments: list[Attachment] = Field(default_factory=list)
 
 
+class DraftPatchRequest(BaseModel):
+    draft_patch: dict[str, Any] = Field(default_factory=dict)
+
+
 class CommitRequest(BaseModel):
     session_id: str
     type_id: str = ""
@@ -52,6 +56,15 @@ async def sessions() -> dict[str, Any]:
 @router.get("/sessions/{session_id}")
 async def detail(session_id: str) -> dict[str, Any]:
     data = _forge.detail(session_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="TypeForge session not found")
+    return data
+
+
+@router.patch("/sessions/{session_id}/draft")
+async def patch_draft(session_id: str, req: DraftPatchRequest) -> dict[str, Any]:
+    """同步前端右侧六元蓝图与 Skill 草案的人工修订。"""
+    data = _forge.patch_draft(session_id, req.draft_patch)
     if data is None:
         raise HTTPException(status_code=404, detail="TypeForge session not found")
     return data

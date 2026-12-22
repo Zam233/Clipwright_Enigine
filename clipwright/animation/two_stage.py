@@ -77,6 +77,20 @@ def _default_stage_a_plan(
     visual_direction: Optional[dict[str, Any]] = None,
 ) -> AnimationBlueprint:
     vd = dict(visual_direction or {})
+    bp = vd.get("creative_blueprint") if isinstance(vd.get("creative_blueprint"), dict) else None
+    if bp:
+        anim_style = bp.get("animation_style") if isinstance(bp.get("animation_style"), dict) else {}
+        if anim_style.get("genre") and not vd.get("animation_style"):
+            vd["animation_style"] = anim_style["genre"]
+        vtheme = bp.get("visual_theme") if isinstance(bp.get("visual_theme"), dict) else {}
+        tokens = vtheme.get("tokens") if isinstance(vtheme.get("tokens"), dict) else {}
+        if tokens and not vd.get("color_palette"):
+            vd["color_palette"] = {
+                "primary": tokens.get("--cw-primary", "#4F6BED"),
+                "accent": tokens.get("--cw-accent", "#F59E0B"),
+                "surface": tokens.get("--cw-bg", "#0E101A"),
+                "caption_text": tokens.get("--cw-text", "#FFFFFF"),
+            }
     palette = dict(vd.get("color_palette") or {
         "primary": "#4F6BED",
         "accent": "#F59E0B",

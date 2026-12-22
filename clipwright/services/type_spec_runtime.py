@@ -21,6 +21,7 @@ from clipwright.schema.category_spec import (
     SignatureTrait,
     TypeDeclares,
 )
+from clipwright.schema.creative_bundle import CreativeBundle
 from clipwright.services.prompt_authority import PromptAuthority, PromptResolution
 
 
@@ -33,6 +34,7 @@ class TypeSpec:
     rules: list[ParamRule] = field(default_factory=list)
     traits: list[SignatureTrait] = field(default_factory=list)
     declares: TypeDeclares = field(default_factory=TypeDeclares)
+    creative_bundle: Optional[CreativeBundle] = None
 
     def authority(self, *, stage: str = "", platform_rules: Optional[list[ParamRule]] = None) -> PromptAuthority:
         return PromptAuthority(
@@ -59,6 +61,11 @@ def load_spec(category_id: str) -> TypeSpec:
         return TypeSpec(category_id=category_id)
 
     bundle = _call(plugin, "get_prompt_bundle", PromptBundle())
+    creative_bundle = _call(plugin, "get_creative_bundle", None)
+    if (not isinstance(bundle, PromptBundle) or not bundle.slots) and isinstance(
+        creative_bundle, CreativeBundle
+    ):
+        bundle = creative_bundle.prompts
     rules = list(_call(plugin, "get_param_rules", []) or [])
     traits = list(_call(plugin, "get_signature_traits", []) or [])
     declares = _call(plugin, "get_declares", TypeDeclares())
@@ -68,6 +75,7 @@ def load_spec(category_id: str) -> TypeSpec:
         rules=rules,
         traits=traits,
         declares=declares if isinstance(declares, TypeDeclares) else TypeDeclares(),
+        creative_bundle=creative_bundle if isinstance(creative_bundle, CreativeBundle) else None,
     )
 
 

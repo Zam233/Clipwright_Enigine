@@ -86,6 +86,38 @@ def load_persona_manifest(persona_dir: Path) -> PersonaManifest:
         if docs:
             manifest.knowledge = docs
 
+    # ── v2 无损内存兼容迁移（绝不破坏磁盘上的旧 parameter.yaml）──
+    if manifest.bundle is None:
+        from clipwright.schema.creative_bundle import migrate_legacy_persona_to_bundle
+
+        param_dict = (
+            manifest.parameter.model_dump(mode="json")
+            if manifest.parameter is not None
+            else {}
+        )
+        migrated_bundle, meta = migrate_legacy_persona_to_bundle(
+            param_dict,
+            legacy_prompt={"genre": manifest.prompt} if manifest.prompt else None,
+            vision_prompt=manifest.vision_prompt or "",
+        )
+        manifest.bundle = migrated_bundle
+        if not manifest.positioning and meta.get("positioning"):
+            manifest.positioning = str(meta["positioning"])
+        if not manifest.voice_id and meta.get("voice_id"):
+            manifest.voice_id = str(meta["voice_id"])
+        if not manifest.knowledge_domains and meta.get("knowledge_domains"):
+            manifest.knowledge_domains = list(meta["knowledge_domains"])
+        if param_dict and manifest.legacy_migrated_from is None:
+            manifest.legacy_migrated_from = {"source": "parameter.yaml", "migrated": True}
+    elif manifest.vision_prompt and not manifest.bundle.prompts.text_of("animation"):
+        from clipwright.schema.category_spec import PromptBundle, PromptSlot
+
+        slots = dict(manifest.bundle.prompts.slots)
+        slots["animation"] = PromptSlot(text=manifest.vision_prompt.strip())
+        manifest.bundle = manifest.bundle.model_copy(
+            update={"prompts": PromptBundle(slots=slots).normalized()}
+        )
+
     return manifest
 
 
@@ -149,7 +181,7 @@ def resolve_inheritance(
     parent = load_persona_by_id(manifest.inherits, settings.persona_dir)
     parent = resolve_inheritance(parent, _visited)  # 先解析父链（多层）
 
-    for field in ("parameter", "exemplar", "embedding", "model"):
+    for field in ("bundle", "parameter", "exemplar", "embedding", "model"):
         child_val = getattr(manifest, field, None)
         parent_val = getattr(parent, field, None)
         if child_val is None and parent_val is not None:
