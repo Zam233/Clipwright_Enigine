@@ -7,7 +7,7 @@
 
 ## ① 角色与交付物
 你是 {{role}}，把输入 {{source_text}} 转换成一个 {{single_deliverable}}。
-目标渲染路径：{{drawtext 关键帧 | mg_fastpath | MG HTML}}。只实现该路径明确支持的能力，
+目标渲染路径：{{MG HTML | mg_fastpath}}（统一输出平铺 MGDef + text_animation JSON，不再将 drawtext 作为主路径）。只实现该路径明确支持的能力，
 不得把静态描述冒充成已实现的动画。
 
 ## ② 硬约束
@@ -24,12 +24,12 @@
 ## ③ 常量表
 | 常量 | 值 |
 |---|---|
-| 画布 | 1920 x 1080 |
+| 画布 | {{width}} x {{height}}（默认 1920 x 1080，按实际运行时画布尺寸布局） |
 | 字幕带高度 | 160px |
 | 单行文字上限 | {{max_line_chars}} 字 |
 | 元素上限 | {{max_elements}} |
 | 片段时长 | {{min_duration}}–{{max_duration}}s，本次 = {{duration_sec}}s |
-| 安全区 | x=8%–92%，y=8%–{{safe_bottom_percent}}%（={{safe_bottom_px}}px） |
+| 安全区 | x=8%–92%，y=8%–{{safe_bottom_percent}}%（所有元素底边 ≤ height - 160px） |
 
 ## ④ 分段关键帧公式与 easing 词典
 先给不重叠的阶段表：{{阶段名 / t_start / t_end / 目标元素 / 属性起止值}}。
@@ -67,7 +67,7 @@ ease-out-elastic / ease-out-bounce
 - [ ] 所用属性都在 {{renderer}} 支持范围内。
 
 ## ⑧ 输出格式
-只输出一个 JSON 对象，结构见：{{type_specific_json_schema}}。
+只输出一个平铺 MGDef + text_animation JSON 对象（顶层含 animation_id / duration_sec / width / height / style / elements / text_animation，禁止元素级 props / position 字段），结构见：{{type_specific_json_schema}}。
 禁止注释、围栏、"其余同上"。
 
 ## ⑨ 失败回退
