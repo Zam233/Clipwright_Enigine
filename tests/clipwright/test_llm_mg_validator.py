@@ -20,7 +20,7 @@ class TestValidateMGJson:
                     "content": "Hello",
                     "keyframes": [
                         {"time": 0, "opacity": 0},
-                        {"time": 1.0, "opacity": 1},
+                        {"time": 3.0, "opacity": 1},
                     ],
                 }
             ],
@@ -152,7 +152,7 @@ class TestValidateMGJson:
             "type": "shape", "shape": "rect", "color": "#ff0000",
             "keyframes": [
                 {"time": 0, "opacity": 0, "width": 0},
-                {"time": 1.5, "opacity": 1, "width": 200},
+                {"time": 3.0, "opacity": 1, "width": 200},
             ],
         }
         ok, errors = validate_mg_json(d)
@@ -165,7 +165,7 @@ class TestValidateMGJson:
             "type": "text", "content": "World",
             "keyframes": [
                 {"time": 0, "opacity": 0, "scale": 0.5},
-                {"time": 1, "opacity": 1, "scale": 1.0},
+                {"time": 3.0, "opacity": 1, "scale": 1.0},
             ],
         })
         ok, errors = validate_mg_json(d)
@@ -176,7 +176,7 @@ class TestValidateMGJson:
         d = self._minimal_valid()
         d["elements"][0]["keyframes"] = [
             {"time": 0, "opacity": 0, "easing": "ease-out"},
-            {"time": 1.0, "opacity": 1, "text_shadow": "0 0 30px rgba(79,140,255,0.8)",
+            {"time": 3.0, "opacity": 1, "text_shadow": "0 0 30px rgba(79,140,255,0.8)",
              "letter_spacing": 4, "font_weight": "bold", "transform_origin": "center bottom",
              "line_height": 1.5, "background": "linear-gradient(90deg, #000 0%, #fff 100%)",
              "height": 120, "border_radius": 8},
@@ -191,7 +191,7 @@ class TestValidateMGJson:
             {"time": 0, "opacity": 0},
             {"time": 0.5, "opacity": 1, "easing": "back-out"},
             {"time": 1.0, "opacity": 1, "easing": "elastic-out"},
-            {"time": 1.5, "opacity": 1, "easing": "bounce"},
+            {"time": 3.0, "opacity": 1, "easing": "bounce"},
         ]
         ok, errors = validate_mg_json(d)
         assert ok is True
@@ -201,7 +201,7 @@ class TestValidateMGJson:
         d = self._minimal_valid()
         d["elements"][0]["keyframes"] = [
             {"time": 0, "opacity": 0},
-            {"time": 1.0, "opacity": 1, "easing": [0.175, 0.885, 0.32, 1.275]},
+            {"time": 3.0, "opacity": 1, "easing": [0.175, 0.885, 0.32, 1.275]},
         ]
         ok, errors = validate_mg_json(d)
         assert ok is True
@@ -227,15 +227,15 @@ class TestValidateMGJson:
         d = self._minimal_valid()
         d["elements"] = [
             {"type": "line", "width": 360, "height": 4, "color": "#4f8cff",
-             "keyframes": [{"time": 0, "opacity": 0}, {"time": 1, "opacity": 1}]},
+             "keyframes": [{"time": 0, "opacity": 0}, {"time": 3.0, "opacity": 1}]},
             {"type": "circle", "width": 14, "height": 14, "color": "#fbbf24",
-             "keyframes": [{"time": 0, "opacity": 0}, {"time": 1, "opacity": 1}]},
+             "keyframes": [{"time": 0, "opacity": 0}, {"time": 3.0, "opacity": 1}]},
             {"type": "ring", "width": 420, "height": 420, "border_width": 2,
-             "border_color": "#4f8cff", "keyframes": [{"time": 0, "opacity": 0}, {"time": 1, "opacity": 1}]},
+             "border_color": "#4f8cff", "keyframes": [{"time": 0, "opacity": 0}, {"time": 3.0, "opacity": 1}]},
             {"type": "arc", "width": 520, "height": 520, "border_width": 3,
-             "border_color": "#fbbf24", "keyframes": [{"time": 0, "opacity": 0}, {"time": 1, "opacity": 1}]},
+             "border_color": "#fbbf24", "keyframes": [{"time": 0, "opacity": 0}, {"time": 3.0, "opacity": 1}]},
             {"type": "bg", "background": "linear-gradient(135deg, #0a0e1a 0%, #16234a 100%)",
-             "keyframes": [{"time": 0, "opacity": 0}, {"time": 0.5, "opacity": 1}]},
+             "keyframes": [{"time": 0, "opacity": 0}, {"time": 3.0, "opacity": 1}]},
         ]
         ok, errors = validate_mg_json(d)
         assert ok is True
@@ -384,7 +384,7 @@ class TestRepairMGJson:
                 "border_width": 2, "border_color": "#4f8cff",
                 "keyframes": [
                     {"time": 0, "opacity": 0},
-                    {"time": 1, "opacity": 1},
+                    {"time": 3.0, "opacity": 1},
                 ],
             }],
         })
@@ -419,7 +419,7 @@ class TestDurationKeyframeAlignment:
         }
         fixed, fixes = repair_mg_json(dict(mg))
         assert [k["time"] for k in fixed["elements"][0]["keyframes"]] == [0, 3.0]
-        assert any("Clamped" in f for f in fixes)
+        assert any("clamped" in f.lower() for f in fixes)
         ok, errors = validate_mg_json(fixed)
         assert ok, errors
 
@@ -432,3 +432,140 @@ class TestDurationKeyframeAlignment:
         }
         fixed, _ = repair_mg_json(dict(mg))
         assert fixed["duration_sec"] >= 4.5
+
+
+class TestB04ValidatorContractRegressions:
+    """B0.4 回归测试：元素白名单/别名、properties 展平顺序、单调区间端点、easing 别名与深拷贝隔离。"""
+
+    def test_element_field_whitelist_and_aliases_with_deepcopy(self) -> None:
+        raw = {
+            "animation_id": "mg_b04",
+            "duration_sec": 2.0,
+            "elements": [
+                {
+                    "type": "text",
+                    "content": "标题",
+                    "fontColor": "#ffffff",
+                    "fontSize": 56,
+                    "radius": 12,
+                    "bogus_field": "drop_me",
+                    "keyframes": [{"time": 0, "opacity": 0}, {"time": 2.0, "opacity": 1}],
+                }
+            ],
+        }
+        ok_before, errs_before = validate_mg_json(raw)
+        assert ok_before is False
+        assert any("bogus_field" in e for e in errs_before)
+
+        import copy
+        snapshot = copy.deepcopy(raw)
+        fixed, _fixes = repair_mg_json(raw)
+        assert raw == snapshot
+
+        elem = fixed["elements"][0]
+        assert elem["content"] == "标题"
+        assert elem["font_color"] == "#ffffff"
+        assert elem["font_size"] == 56
+        assert elem["border_radius"] == 12
+        assert "bogus_field" not in elem
+        ok_after, errs_after = validate_mg_json(fixed)
+        assert ok_after is True, errs_after
+
+    def test_kf_properties_flattened_before_xy_to_translate(self) -> None:
+        raw = {
+            "animation_id": "mg_props",
+            "duration_sec": 2.0,
+            "elements": [
+                {
+                    "type": "shape",
+                    "shape": "rect",
+                    "keyframes": [
+                        {"time": 0, "properties": {"x": 120, "y": -40, "opacity": 0}},
+                        {"time": 2.0, "properties": {"x": 0, "y": 0, "opacity": 1}},
+                    ],
+                }
+            ],
+        }
+        fixed, _ = repair_mg_json(raw)
+        k0, k1 = fixed["elements"][0]["keyframes"]
+        assert "properties" not in k0 and "x" not in k0 and "y" not in k0
+        assert k0["translate_x"] == 120 and k0["translate_y"] == -40
+        assert k1["translate_x"] == 0 and k1["translate_y"] == 0
+        ok, errs = validate_mg_json(fixed)
+        assert ok is True, errs
+
+    def test_monotonic_and_strict_endpoints_validation(self) -> None:
+        missing_start = {
+            "animation_id": "mg_start",
+            "duration_sec": 3.0,
+            "width": 1920,
+            "height": 1080,
+            "elements": [{
+                "type": "text",
+                "content": "hello",
+                "keyframes": [{"time": 0.4, "opacity": 0}, {"time": 3.0, "opacity": 1}],
+            }],
+        }
+        ok_start, errs_start = validate_mg_json(missing_start, strict_endpoints=True)
+        assert ok_start is False
+        assert any("first keyframe time must be 0" in e for e in errs_start)
+
+        missing_end = {
+            "animation_id": "mg_end",
+            "duration_sec": 3.0,
+            "width": 1920,
+            "height": 1080,
+            "elements": [{
+                "type": "text",
+                "content": "hello",
+                "keyframes": [{"time": 0.0, "opacity": 0}, {"time": 1.2, "opacity": 1}],
+            }],
+        }
+        ok_strict, errs_strict = validate_mg_json(missing_end, strict_endpoints=True)
+        assert ok_strict is False
+        assert any("last keyframe time must equal duration_sec" in e for e in errs_strict)
+        ok_relaxed, errs_relaxed = validate_mg_json(missing_end, strict_endpoints=False)
+        assert ok_relaxed is True, errs_relaxed
+
+        non_mono = {
+            "animation_id": "mg_mono",
+            "duration_sec": 3.0,
+            "width": 1920,
+            "height": 1080,
+            "elements": [{
+                "type": "text",
+                "content": "hello",
+                "keyframes": [
+                    {"time": 0, "opacity": 0},
+                    {"time": 1.5, "opacity": 1},
+                    {"time": 1.5, "opacity": 0.8},
+                    {"time": 3.0, "opacity": 1},
+                ],
+            }],
+        }
+        ok_mono, errs_mono = validate_mg_json(non_mono, strict_endpoints=False)
+        assert ok_mono is False
+        assert any("strictly increasing" in e for e in errs_mono)
+
+    def test_repair_synthesizes_endpoints_dedupes_and_aliases_easing(self) -> None:
+        raw = {
+            "animation_id": "mg_rep",
+            "duration_sec": 3.0,
+            "elements": [{
+                "type": "text",
+                "content": "hi",
+                "keyframes": [
+                    {"time": 0.4, "opacity": 0.2, "easing": "snap"},
+                    {"time": 4.0, "opacity": 0.5, "easing": "glide"},
+                    {"time": 5.0, "opacity": 1.0, "easing": "cubic-out"},
+                ],
+            }],
+        }
+        fixed, _ = repair_mg_json(raw)
+        kfs = fixed["elements"][0]["keyframes"]
+        times = [k["time"] for k in kfs]
+        assert times == [0, 0.4, 3.0]
+        assert kfs[1]["easing"] == "ease-out"
+        assert kfs[2]["easing"] == "ease-out"
+        ok, errs = validate_mg_json(fixed)
+        assert ok is True, errs
