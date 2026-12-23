@@ -294,8 +294,8 @@ class TextAnimationEngine:
                 _pack_id, str(meta.get("asset_id") or ""))
         base = meta.get("mg_def") if isinstance(meta.get("mg_def"), dict) else {}
         effective_params = {
-            **_flatten_params(meta.get("mg_params")),
             **_flatten_params(base.get("params")),
+            **_flatten_params(meta.get("mg_params")),
             **_flatten_params(params),
         }
         if isinstance(meta.get("motion_spec"), dict):
