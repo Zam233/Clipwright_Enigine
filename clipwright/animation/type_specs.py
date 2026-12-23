@@ -265,6 +265,46 @@ _GENERIC_CONSTRAINTS: tuple[str, ...] = (
 )
 
 
+def _read_prompt_file(type_id: str) -> str:
+    path = PROMPTS_DIR / f"{type_id}.md"
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8")
+
+
+def prompt_version_of(type_id: str) -> str:
+    body = _read_prompt_file(type_id)
+    if not body:
+        return ""
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+
+
+def load_type_prompt(type_id: str) -> dict[str, str]:
+    """读取并结构化某一类型的提示词正文。
+
+    返回 ``{"Intent": "...", "Composition": "...", ...}``；文件缺失返回 ``{}``，
+    由调用方决定是走通用提示词还是判为配置错误（注册表校验会提前告警）。
+    """
+    body = _read_prompt_file(type_id)
+    if not body.strip():
+        return {}
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for raw_line in body.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("## "):
+            current = line[3:].strip()
+            sections.setdefault(current, [])
+            continue
+        if current:
+            sections[current].append(line)
+    return {
+        name: "\n".join(lines).strip()
+        for name, lines in sections.items()
+        if name in PROMPT_SECTIONS or True  # 保留自定义段，装配时按需取
+    }
+
+
 def _parse_md_bullets(text: str) -> tuple[str, ...]:
     """将 Markdown 列表段落解析为结构化约束条目。"""
     items: list[str] = []
@@ -366,46 +406,6 @@ def all_specs() -> list[AnimationTypeSpec]:
 
 def known_type_ids() -> tuple[str, ...]:
     return tuple(sorted(REGISTRY))
-
-
-def _read_prompt_file(type_id: str) -> str:
-    path = PROMPTS_DIR / f"{type_id}.md"
-    if not path.exists():
-        return ""
-    return path.read_text(encoding="utf-8")
-
-
-def prompt_version_of(type_id: str) -> str:
-    body = _read_prompt_file(type_id)
-    if not body:
-        return ""
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
-
-
-def load_type_prompt(type_id: str) -> dict[str, str]:
-    """读取并结构化某一类型的提示词正文。
-
-    返回 ``{"Intent": "...", "Composition": "...", ...}``；文件缺失返回 ``{}``，
-    由调用方决定是走通用提示词还是判为配置错误（注册表校验会提前告警）。
-    """
-    body = _read_prompt_file(type_id)
-    if not body.strip():
-        return {}
-    sections: dict[str, list[str]] = {}
-    current = ""
-    for raw_line in body.splitlines():
-        line = raw_line.rstrip()
-        if line.startswith("## "):
-            current = line[3:].strip()
-            sections.setdefault(current, [])
-            continue
-        if current:
-            sections[current].append(line)
-    return {
-        name: "\n".join(lines).strip()
-        for name, lines in sections.items()
-        if name in PROMPT_SECTIONS or True  # 保留自定义段，装配时按需取
-    }
 
 
 def missing_prompt_files(ids: Iterable[str] | None = None) -> list[str]:
