@@ -265,6 +265,22 @@ _GENERIC_CONSTRAINTS: tuple[str, ...] = (
 )
 
 
+def _parse_md_bullets(text: str) -> tuple[str, ...]:
+    """将 Markdown 列表段落解析为结构化约束条目。"""
+    items: list[str] = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("---"):
+            continue
+        if line.startswith(("- ", "* ", "+ ")):
+            line = line[2:].strip()
+        elif len(line) > 2 and line[0].isdigit() and ". " in line[:5]:
+            line = line.split(". ", 1)[1].strip()
+        if line:
+            items.append(line)
+    return tuple(items)
+
+
 def _catalog_types() -> list[dict[str, Any]]:
     """从 AnimationCatalog 取逻辑动画清单（唯一事实来源，避免 id 漂移）。"""
     try:
@@ -278,43 +294,61 @@ def _catalog_types() -> list[dict[str, Any]]:
 
 def _build_specs() -> dict[str, AnimationTypeSpec]:
     specs: dict[str, AnimationTypeSpec] = {}
+    catalog_by_id: dict[str, dict[str, Any]] = {}
     for item in _catalog_types():
         tid = str(item.get("id") or "").strip()
-        if not tid:
+        if tid:
+            catalog_by_id[tid] = item
+
+    md_stems = {
+        p.stem for p in PROMPTS_DIR.glob("*.md")
+        if p.stem and p.stem != "_base"
+    } if PROMPTS_DIR.is_dir() else set()
+
+    all_ids = sorted(set(catalog_by_id) | set(_OVERRIDES) | md_stems)
+    for tid in all_ids:
+        # logic_animations 注册了 "mindmap" 别名而提示词文件为 mg_mindmap.md：
+        # 缺同名提示词时不强行入表，避免 missing_prompt_files() 误报。
+        if tid not in md_stems and tid not in _OVERRIDES and f"mg_{tid}" in md_stems:
             continue
+
+        item = catalog_by_id.get(tid, {})
         override = _OVERRIDES.get(tid, {})
-        intent = str(override.get("intent") or item.get("desc") or item.get("name") or tid)
+        sections = load_type_prompt(tid)
+        pv = prompt_version_of(tid)
+
+        md_intent = (sections.get("Intent") or "").strip()
+        md_constraints = _parse_md_bullets(sections.get("Semantic constraints", ""))
+        md_composition = (sections.get("Composition") or "").strip()
+        md_motion = (sections.get("Motion") or "").strip()
+        md_anti = _parse_md_bullets(sections.get("Anti-patterns", ""))
+
+        intent = (
+            md_intent
+            or str(override.get("intent") or item.get("desc") or item.get("name") or tid)
+        )
+        semantic_constraints = (
+            md_constraints
+            or tuple(override.get("semantic_constraints") or ())
+            or _GENERIC_CONSTRAINTS
+        )
+        composition = md_composition or str(override.get("composition") or "")
+        motion = md_motion or str(override.get("motion") or "")
+        anti_patterns = md_anti or tuple(override.get("anti_patterns") or ())
+
         specs[tid] = AnimationTypeSpec(
             id=tid,
-            name=str(item.get("name") or tid),
+            name=str(item.get("name") or override.get("name") or tid),
             intent=intent,
-            semantic_constraints=tuple(
-                override.get("semantic_constraints") or _GENERIC_CONSTRAINTS
-            ),
-            composition=str(override.get("composition") or ""),
-            motion=str(override.get("motion") or ""),
-            anti_patterns=tuple(override.get("anti_patterns") or ()),
+            semantic_constraints=semantic_constraints,
+            composition=composition,
+            motion=motion,
+            anti_patterns=anti_patterns,
             # 2026-11-15 用户裁定：动画类型领域只保留提示词，禁止把
             # diagram_svg preset / mg template 当作 LLM 失败后的「产物」。
-            # 失败就如实跳过并登记 degradation，不静默换成模板。
             fallback_preset="",
             fallback_template="",
-        )
-
-    # 只有手写覆盖、但 catalog 暂时取不到的类型也要在册（离线/测试环境）
-    for tid, override in _OVERRIDES.items():
-        if tid in specs:
-            continue
-        specs[tid] = AnimationTypeSpec(
-            id=tid,
-            name=str(override.get("name") or tid),
-            intent=str(override.get("intent") or tid),
-            semantic_constraints=tuple(override.get("semantic_constraints") or _GENERIC_CONSTRAINTS),
-            composition=str(override.get("composition") or ""),
-            motion=str(override.get("motion") or ""),
-            anti_patterns=tuple(override.get("anti_patterns") or ()),
-            fallback_preset="",
-            fallback_template="",
+            prompt_version=pv,
         )
     return specs
 
@@ -388,10 +422,13 @@ def validate_registry(strict: bool = False) -> list[str]:
     problems: list[str] = []
     catalog_ids = {str(i.get("id")) for i in _catalog_types() if i.get("id")}
     if catalog_ids:
-        # B8-T8.2：插件可以把新的图解类型注册进 catalog（`DIAGRAM_RENDERER_EXTEND`）。
-        # 这些类型没有手写 type spec 是**正常**的（用通用兜底），不算漂移；
-        # 只有"REGISTRY 里有、catalog 里没有"（手写规格指向已下线类型）才是问题。
-        missing = set(REGISTRY) - catalog_ids
+        # B8-T8.2 / B0.6：可选插件（logic_animations / mg_animations）未加载时，
+        # 具备完整 .md 提示词的类型视为合法延迟加载规格；只有既不在 catalog
+        # 又无提示词的规格才视作漂移。
+        missing = {
+            tid for tid in (set(REGISTRY) - catalog_ids)
+            if not _read_prompt_file(tid).strip()
+        }
         if missing:
             problems.append(f"注册表多出 catalog 未声明的类型: {sorted(missing)}")
     no_prompt = missing_prompt_files()
