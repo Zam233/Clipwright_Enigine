@@ -9,11 +9,11 @@
 - 每行 ≤14 字，最多两行（超过先摘要，不得硬塞）
 - 行与行之间语义递进或并列，禁止把一句话随机切两半
 - 文本只来自旁白/原文摘要；不新增原文没有的结论
-- `position=bottom` 禁止；两行整体底边 ≤920px
+- 禁止落入底部字幕带；两行整体底边 ≤ height - 160px（1080p 下 ≤920px）
 
 ## Composition
 
-两行左对齐或居中，行间 12–16px；整块垂直位置 y=380–560px；
+两行左对齐或居中，行间留白 ≥24px；整块底边 ≤ height - 160px；
 背景实拍可见，不加不透明底板（需要底板时走 S9 柔光玻璃，且标注「MG HTML 路径」）。
 
 ## Motion
@@ -44,55 +44,59 @@
   "width": 1920,
   "height": 1080,
   "duration_sec": 2.0,
+  "style": {
+    "background": "transparent",
+    "font_family": "system-ui, HF Symbols, sans-serif"
+  },
   "elements": [
     {
-      "id": "l1",
       "type": "text",
       "content": "先把需求说清楚",
-      "position": "center",
-      "x": 960,
-      "y": 400,
-      "props": {
-        "font_size": 72,
-        "color": "#F4F6F8"
-      },
+      "x": "center",
+      "y": 380,
+      "font_size": 72,
+      "font_color": "#F4F6F8",
+      "font_weight": "bold",
+      "line_height": 1.2,
+      "text_shadow": "0 4px 10px rgba(0,0,0,0.78)",
       "keyframes": [
         {
           "time": 0,
           "opacity": 0,
           "translate_y": 16,
-          "easing": "ease-out",
-          "scale": 1.0
+          "scale": 1.0,
+          "easing": "ease-out"
         },
         {
           "time": 0.5,
           "opacity": 1,
           "translate_y": 0,
-          "easing": "linear",
-          "scale": 1.0
+          "scale": 1.0,
+          "easing": "linear"
         },
         {
           "time": 1.1,
-          "scale": 1.0,
-          "easing": "ease-out",
           "opacity": 1,
-          "translate_y": 0
+          "translate_y": 0,
+          "scale": 1.0,
+          "easing": "ease-out"
         },
         {
           "time": 1.2,
-          "scale": 1.015,
           "opacity": 1,
-          "translate_y": 0
+          "translate_y": 0,
+          "scale": 1.015,
+          "easing": "ease-out"
         },
         {
           "time": 1.3,
-          "scale": 1.0,
-          "easing": "linear",
           "opacity": 1,
-          "translate_y": 0
+          "translate_y": 0,
+          "scale": 1.0,
+          "easing": "linear"
         },
         {
-          "time": 1.8,
+          "time": 2.0,
           "opacity": 1,
           "translate_y": 0,
           "scale": 1.0
@@ -100,16 +104,15 @@
       ]
     },
     {
-      "id": "l2",
       "type": "text",
       "content": "再谈风格与时长",
-      "position": "center",
-      "x": 960,
-      "y": 480,
-      "props": {
-        "font_size": 64,
-        "color": "#E4572E"
-      },
+      "x": "center",
+      "y": 492,
+      "font_size": 64,
+      "font_color": "#E4572E",
+      "font_weight": "bold",
+      "line_height": 1.2,
+      "text_shadow": "0 4px 10px rgba(0,0,0,0.78)",
       "keyframes": [
         {
           "time": 0,
@@ -130,7 +133,7 @@
           "easing": "linear"
         },
         {
-          "time": 1.8,
+          "time": 2.0,
           "opacity": 1,
           "translate_y": 0
         }
@@ -139,21 +142,29 @@
   ],
   "text_animation": {
     "style": {
-      "font_size": 56,
-      "fill": "#ffffff",
-      "stroke_width": 2,
-      "stroke_color": "#000000",
-      "shadow_y": 4,
-      "shadow_color": "#000000b3",
+      "font": "system-ui, HF Symbols, sans-serif",
+      "font_size": 72,
+      "font_weight": "bold",
+      "letter_spacing": 0,
+      "text_align": "center",
+      "fill": "#F4F6F8",
       "box": false,
-      "position": "center"
+      "stroke_width": 0,
+      "stroke_color": "#000000",
+      "shadow_x": 0,
+      "shadow_y": 4,
+      "shadow_blur": 10,
+      "shadow_color": "rgba(0,0,0,0.78)",
+      "position": "center",
+      "offset_x": 0,
+      "offset_y": 0
     },
     "motion": {
-      "type": "fade_in",
-      "reveal_sec": 0.4
+      "type": "slide_in",
+      "reveal_sec": 0.8
     },
     "display_sec": 2.0,
-    "duration_reason": "示例：单条关键词的阅读时间"
+    "duration_reason": "两行因果句错峰 0.3s 揭示并在 1.3s 收束，预留 0.7s 静置通读两行逻辑"
   }
 }
 ```
@@ -169,8 +180,8 @@ style_modules: [S12, S1]
 
 | 常量 | 值 |
 |---|---|
-| 画布 | 1920 x 1080（任何分辨率按 `font_size * width / 1920` 缩放） |
-| 字幕带 | 底部 160px；元素底边不得超过 y=920px |
+| 画布 | 动态画布（默认 1920 x 1080，按实际 width × height 布局；字号按 `font_size * width / 1920` 适配） |
+| 字幕带 | 底部 160px；所有元素底边 ≤ height - 160px（1080p 下 ≤920px） |
 | 单行字数上限 | ≤14 字 |
 | 元素数上限 | ≤3（含装饰） |
 | 片段时长 | min_duration=0.8，max_duration=8.0；关键帧 ≤ 实际 duration_sec |
@@ -178,13 +189,13 @@ style_modules: [S12, S1]
 
 ## Output
 
-只输出一个 JSON 对象（`animation_id` + `elements`，元素字段 `id/type/content/position/x/y/props/keyframes`）。
-关键帧为 `{"time": 秒, <属性>: 值, ...}` 的升序数组，每个元素至少 2 帧；不加围栏、不加注释、不写"其余同上"。
+只输出一个 JSON 对象（顶层含 `animation_id` / `duration_sec` / `width` / `height` / `style` / `elements` / `text_animation`；元素平铺字段 `type` / `content` / `x` / `y` / `font_size` / `font_color` / `font_weight` / `line_height` / `text_shadow` / `keyframes`，禁止使用 `props` 嵌套或 `position` 字段）。
+关键帧为 `{"time": 秒, <属性>: 值, ...}` 的升序数组，每个元素至少 2 帧（推荐 ≥3 帧），首帧 `time=0`、末帧 `time=duration_sec`；不加围栏、不加注释、不写"其余同上"。
 
 ## Self-check
 
 - [ ] 关键帧 time 全部落在 0–duration_sec，且严格升序。
-- [ ] 元素数 ≤3，单行 ≤14 字，底边 ≤920px，不压字幕带。
+- [ ] 元素数 ≤3，单行 ≤14 字，底边 ≤ height - 160px，不压字幕带。
 - [ ] 主体至少一个属性真在变（opacity/scale/translate 之一），不是只加装饰。
 - [ ] 末段静止 ≥0.6s，动画在 1.2s 内完成。
 - [ ] 每个事实值都能追到旁白/原文；同输入两次生成的关键帧时间完全一致。
