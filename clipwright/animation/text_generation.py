@@ -53,16 +53,39 @@ class TextGenerationResult:
         }
 
 
-def _extract_json(content: str) -> dict[str, Any] | None:
-    """容错解析：裸 JSON → ```json 围栏 → 首 `{` 到末 `}`。"""
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.IGNORECASE)
+
+
+def _strip_think(content: str) -> str:
     if not content:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", content)
+    m = _THINK_OPEN_RE.search(cleaned)
+    if m:
+        before = cleaned[:m.start()].strip()
+        after = cleaned[m.end():]
+        fence = re.search(r"```(?:json)?\s*\n?", after)
+        if fence:
+            cleaned = (before + "\n" + after[fence.start():]).strip()
+        elif before:
+            cleaned = before
+        else:
+            cleaned = after
+    return cleaned.strip()
+
+
+def _extract_json(content: str) -> dict[str, Any] | None:
+    """容错解析（先剥离 <think> 推理块）：裸 JSON → ```json 围栏 → 首 `{` 到末 `}`。"""
+    cleaned = _strip_think(content or "")
+    if not cleaned:
         return None
     try:
-        parsed = json.loads(content.strip())
+        parsed = json.loads(cleaned)
         return parsed if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         pass
-    fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL)
+    fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", cleaned, re.DOTALL)
     if fence:
         try:
             parsed = json.loads(fence.group(1).strip())
@@ -70,10 +93,10 @@ def _extract_json(content: str) -> dict[str, Any] | None:
                 return parsed
         except json.JSONDecodeError:
             pass
-    start, end = content.find("{"), content.rfind("}")
+    start, end = cleaned.find("{"), cleaned.rfind("}")
     if start >= 0 and end > start:
         try:
-            parsed = json.loads(content[start:end + 1])
+            parsed = json.loads(cleaned[start:end + 1])
             if isinstance(parsed, dict):
                 return parsed
         except json.JSONDecodeError:
@@ -89,8 +112,14 @@ def build_text_prompt(
     persona: dict[str, Any] | None = None,
     caption_band: bool = True,
     category_hint: str = "",
+    width: int = 1920,
+    height: int = 1080,
 ) -> tuple[str, str]:
     """组装 (system, user) 提示词：类型六段 + persona + 避让约束 + 输出契约。"""
+    w = max(1, int(width or 1920))
+    h = max(1, int(height or 1080))
+    safe_bottom = max(1, h - CAPTION_BAND_PX)
+    upper_70 = int(h * 0.7)
     sections = load_text_prompt(spec.id)
     persona = persona or {}
     palette_bits = [
@@ -116,8 +145,9 @@ def build_text_prompt(
 
     user_parts = [
         f"## 本段旁白\n{text.strip()[:600]}",
-        f"## 时长\n片段 {max(0.5, float(duration_s)):.2f} 秒；"
-        "mg_def.duration_sec 必须等于该值，关键帧时间落在 [0, 时长] 内。",
+        f"## 画布与时长\n画布尺寸 {w}x{h}px（mg_def.width={w}, mg_def.height={h}）；"
+        f"片段 {max(0.5, float(duration_s)):.2f} 秒；"
+        "mg_def.duration_sec 必须等于该值，关键帧必须以 time=0 开始、严格递增并以 time=duration_sec 结束。",
     ]
     if palette_bits:
         user_parts.append("## 创作者视觉风格（配色/字体必须一致）\n" + "\n".join(palette_bits))
@@ -127,8 +157,8 @@ def build_text_prompt(
         # 注意：这里必须用 f-string（不能用 % 格式化）——正文里的「70%」会被当成格式符。
         user_parts.append(
             "## 版面避让（强制）\n"
-            f"画面底部 {CAPTION_BAND_PX}px 是字幕带，已由字幕轨占用：\n"
-            "- 所有元素必须落在画布上部 70%（y 不超过画布高度的 70%）；\n"
+            f"画面底部 {CAPTION_BAND_PX}px 是字幕带（当前画布 {w}x{h}px，元素底边必须 ≤ {safe_bottom}px），已由字幕轨占用：\n"
+            f"- 所有元素必须落在画布上部 70%（y ≤ {upper_70}px，底边 ≤ {safe_bottom}px）；\n"
             "- 默认 anchor=center；不允许 position=bottom；\n"
             f"- 文本必须是旁白的摘要（≤{MAX_LINE_CHARS} 字/行），**禁止与字幕逐字相同**。"
         )
@@ -199,6 +229,9 @@ def _normalize_keyframes(elem: dict[str, Any], duration: float) -> list[dict[str
                     t = None
                 break
         copy = dict(kf)
+        for old_tk in _TIME_KEYS:
+            if old_tk != "time":
+                copy.pop(old_tk, None)
         if t is None:
             missing.append(idx)
         else:
@@ -215,18 +248,25 @@ def _normalize_keyframes(elem: dict[str, Any], duration: float) -> list[dict[str
             t = 0.0
         kf["time"] = round(min(max(0.0, t), duration), 3)
     out.sort(key=lambda item: float(item.get("time") or 0))
-    return out
+    deduped: list[dict[str, Any]] = []
+    for kf in out:
+        if deduped and float(kf["time"]) <= float(deduped[-1]["time"]) + 1e-9:
+            for pk, pv in kf.items():
+                if pk != "time":
+                    deduped[-1][pk] = pv
+        else:
+            deduped.append(kf)
+    return deduped
 
 
-def _normalize(mg_def: dict[str, Any], spec: TextAnimSpec, duration_s: float) -> dict[str, Any]:
-    """补齐/夹取字段：duration、元素上限、文本截断、锚点与避让标记。
-
-    2026-10-30 真实 LLM 实测：模型会给 `type: "number"` / `"counter"` 这类
-    不在 MGDef 白名单里的元素类型，还会把关键帧时间写到片段时长之外
-    （`time must be between 0 and 3.0`）——不归一化就会被校验直接判死，
-    然后整段退化成模板。文字动画的元素本质都是文字，统一收敛到 `text`，
-    并把关键帧时间夹进 [0, duration]。
-    """
+def _normalize(
+    mg_def: dict[str, Any],
+    spec: TextAnimSpec,
+    duration_s: float,
+    *,
+    apply_legacy_fallback: bool = True,
+) -> dict[str, Any]:
+    """补齐/夹取字段：duration、元素上限、文本截断、锚点与避让标记。"""
     duration = max(0.5, float(duration_s))
     mg_def["duration_sec"] = round(duration, 3)
     valid_types = {"text", "shape", "line", "circle", "ring", "arc", "bg", "image"}
@@ -234,12 +274,13 @@ def _normalize(mg_def: dict[str, Any], spec: TextAnimSpec, duration_s: float) ->
     trimmed: list[dict[str, Any]] = []
     for elem in elements[:MAX_ELEMENTS]:
         elem_type = str(elem.get("type") or "text").strip().lower()
-        if elem_type not in valid_types:
-            elem["type"] = "text"
-        # 模型常把文字放在 `text`/`label`/`title`/`value` 而不是 `content`
-        # → 校验会判 "text element missing 'content'"（真实 LLM 实测）。
-        # 统一收敛到 content；实在没有文字的 text 元素**直接丢掉**（保留纯装饰元素
-        # 不报错），而不是让整段退化成模板。
+        elem["type"] = elem_type if elem_type in valid_types else "text"
+        if elem["type"] == "text" and "color" in elem:
+            cval = elem.pop("color")
+            if "font_color" not in elem:
+                elem["font_color"] = cval
+        if elem.get("position") not in (None, "", "bottom"):
+            elem.pop("position", None)
         content = _first_text(elem)
         if content is None and elem["type"] == "text":
             continue
@@ -260,37 +301,59 @@ def _normalize(mg_def: dict[str, Any], spec: TextAnimSpec, duration_s: float) ->
         "max_line_chars": MAX_LINE_CHARS,
     })
     mg_def["text_meta"] = meta
-    # 文字动画样式/动效/时长契约（PRD M1）：缺失时从主元素推断 legacy
-    try:
-        ensure_text_animation(
-            mg_def,
-            text=str(mg_def.get("text") or mg_def.get("content") or ""),
-            host_duration=duration,
+    if apply_legacy_fallback:
+        main_text = " ".join(
+            str(e.get("content") or "").strip()
+            for e in trimmed
+            if str(e.get("type")) == "text" and str(e.get("content") or "").strip()
         )
-    except Exception as exc:  # noqa: BLE001 — 样式归一失败不阻断产物
-        logger.warning("text_generation: text_animation 归一失败: %s", exc)
+        try:
+            ensure_text_animation(
+                mg_def,
+                text=main_text or str(mg_def.get("text") or mg_def.get("content") or ""),
+                host_duration=duration,
+            )
+        except Exception as exc:  # noqa: BLE001 — 样式归一失败不阻断产物
+            logger.warning("text_generation: text_animation 归一失败: %s", exc)
     return mg_def
 
 
-def _text_easing_backup(mg_def: dict[str, Any]) -> list[tuple[int, int, Any]]:
-    backup: list[tuple[int, int, Any]] = []
+def _text_easing_backup(mg_def: dict[str, Any]) -> list[tuple[int, float, Any]]:
+    backup: list[tuple[int, float, Any]] = []
     for i, elem in enumerate(mg_def.get("elements") or []):
         if not isinstance(elem, dict):
             continue
-        for j, kf in enumerate(elem.get("keyframes") or []):
+        for kf in elem.get("keyframes") or []:
             if isinstance(kf, dict) and "easing" in kf:
-                backup.append((i, j, kf.get("easing")))
+                try:
+                    t = round(float(kf.get("time") or 0), 3)
+                except (TypeError, ValueError):
+                    t = 0.0
+                backup.append((i, t, kf.get("easing")))
     return backup
 
 
-def _restore_text_easing(mg_def: dict[str, Any], backup: list[tuple[int, int, Any]]) -> None:
-    for i, j, value in backup:
-        elems = mg_def.get("elements") or []
+def _restore_text_easing(mg_def: dict[str, Any], backup: list[tuple[int, float, Any]]) -> None:
+    elems = mg_def.get("elements") or []
+    for i, target_t, value in backup:
         if i >= len(elems) or not isinstance(elems[i], dict):
             continue
         kfs = elems[i].get("keyframes") or []
-        if j < len(kfs) and isinstance(kfs[j], dict):
-            kfs[j]["easing"] = value
+        best_kf = None
+        best_diff = 1e9
+        for kf in kfs:
+            if not isinstance(kf, dict):
+                continue
+            try:
+                t = round(float(kf.get("time") or 0), 3)
+            except (TypeError, ValueError):
+                continue
+            diff = abs(t - float(target_t))
+            if diff <= 1e-3 and diff < best_diff:
+                best_diff = diff
+                best_kf = kf
+        if best_kf is not None:
+            best_kf["easing"] = value
 
 
 def _validate_text_easing_neutral(mg_def: dict[str, Any], *, duration_s: float) -> list[str]:
@@ -346,13 +409,29 @@ def validate_text_def(
     if not isinstance(ta, dict) or not ta:
         errors.append("缺少 text_animation（样式/动效/时长契约）")
     else:
-        errors.extend(validate_style(normalize_style(ta.get("style") or {}))[:4])
+        raw_style = ta.get("style") or {}
+        if not isinstance(raw_style, dict):
+            errors.append("text_animation.style 必须是对象")
+        else:
+            if str(raw_style.get("position") or "") == "bottom":
+                errors.append("style.position=bottom 会压字幕带")
+            from clipwright.animation.text_style import _COLOR_RE
+            for ckey in ("fill", "stroke_color", "shadow_color", "box_color", "glow_color"):
+                cval = raw_style.get(ckey)
+                if isinstance(cval, str) and cval.strip() and not cval.strip().startswith("{"):
+                    if not _COLOR_RE.match(cval.strip()):
+                        errors.append(f"style.{ckey} 不是合法颜色: {cval!r}")
+            errors.extend(validate_style(normalize_style(raw_style))[:4])
         errors.extend(validate_motion(ta.get("motion") or {}, text=" ".join(
             str(e.get("content") or "") for e in elements
         ))[:4])
         if not str(ta.get("duration_reason") or "").strip():
             errors.append("text_animation.duration_reason 为空（时长必须说明内容依据）")
-        if float(ta.get("display_sec") or 0) <= 0:
+        try:
+            dsec = float(ta.get("display_sec") or 0)
+        except (TypeError, ValueError):
+            dsec = 0.0
+        if dsec <= 0:
             errors.append("text_animation.display_sec 必须 > 0")
     ok, base_errors = validate_mg_json(mg_def)
     if not ok:
@@ -378,9 +457,10 @@ async def generate_for_type(
     if spec is None:
         return TextGenerationResult(ok=False, type_id=type_id,
                                     error=f"未注册的文字动画类型: {type_id}")
-    system_prompt, user_prompt = build_text_prompt(
+    system_prompt, base_user_prompt = build_text_prompt(
         spec, text=text, duration_s=duration_s, persona=persona,
         caption_band=caption_band, category_hint=category_hint,
+        width=width, height=height,
     )
     version = text_prompt_version(spec.id)
 
@@ -389,7 +469,15 @@ async def generate_for_type(
         llm = LLMService()
 
     last_error = ""
-    for attempt in range(1, max(1, max_attempts) + 1):
+    attempts = max(1, max_attempts)
+    for attempt in range(1, attempts + 1):
+        user_prompt = base_user_prompt
+        if attempt > 1 and last_error:
+            user_prompt += (
+                f"\n\n## 上次输出错误反馈（第 {attempt - 1} 次失败原因，请逐项修正）\n"
+                f"{last_error}\n"
+                "请只输出修正后的完整 MGDef JSON。"
+            )
         try:
             from clipwright.services.llm import MAX_OUTPUT_TOKENS
 
@@ -402,28 +490,47 @@ async def generate_for_type(
                 max_tokens=MAX_OUTPUT_TOKENS,
                 timeout=300,
             )
+            if getattr(resp, "success", True) is False:
+                err_txt = str(getattr(resp, "content", "") or "LLM 返回 success=False")
+                last_error = f"第 {attempt} 次 LLM 调用失败: {err_txt[:160]}"
+                logger.warning("text_generation: %s type=%s", last_error, type_id)
+                continue
             content = getattr(resp, "content", "") or ""
             parsed = _extract_json(content)
             if not parsed:
                 last_error = f"第 {attempt} 次返回不可解析（chars={len(content)}）"
                 logger.warning("text_generation: %s type=%s", last_error, type_id)
                 continue
-            mg_def = _normalize(parsed, spec, duration_s)
+            mg_def = _normalize(parsed, spec, duration_s, apply_legacy_fallback=False)
             mg_def.setdefault("width", width)
             mg_def.setdefault("height", height)
             mg_def.setdefault("animation_id", f"text_{spec.id}")
             errors = _validate_text_easing_neutral(mg_def, duration_s=duration_s)
             if errors:
-                # 修复会归一/删除 easing；文字动画必须保留 drawtext 的 easing 名，
-                # 所以修复后按索引还原，再按“easing 中性副本”复验。
+                # 语义硬违规（如压字幕带、缺少 text_animation）在仍有重试预算时先反馈重试；
+                # 只有纯 MGDef 结构/格式错误或末次尝试才走确定性修复与 legacy 兜底。
+                has_policy_err = any(
+                    ("压字幕带" in e or "缺少 text_animation" in e or "duration_reason" in e or "display_sec" in e)
+                    for e in errors
+                )
+                if has_policy_err and attempt < attempts:
+                    last_error = "校验失败：" + "；".join(errors[:5])
+                    logger.warning("text_generation: %s type=%s", last_error, type_id)
+                    continue
+
+                # 仅在仍然非 bottom 时才做结构修复，避免 repair 抹掉 position=bottom 掩盖违规
+                if any("压字幕带" in e for e in errors):
+                    last_error = "校验失败：" + "；".join(errors[:5])
+                    logger.warning("text_generation: %s type=%s", last_error, type_id)
+                    continue
+
                 _easing = _text_easing_backup(mg_def)
-                repaired, fixes = repair_mg_json(dict(mg_def))
-                _restore_text_easing(repaired, _easing)
-                repaired = _normalize(repaired, spec, duration_s)
+                repaired, fixes = repair_mg_json(mg_def)
+                repaired = _normalize(repaired, spec, duration_s, apply_legacy_fallback=True)
                 _restore_text_easing(repaired, _easing)
                 again = _validate_text_easing_neutral(repaired, duration_s=duration_s)
                 if again:
-                    last_error = "校验失败：" + "；".join(again[:3])
+                    last_error = "校验失败：" + "；".join(again[:5])
                     logger.warning("text_generation: %s type=%s", last_error, type_id)
                     continue
                 return TextGenerationResult(
