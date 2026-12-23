@@ -63,6 +63,22 @@ class TextPlan:
     preview_ops: list[dict[str, Any]] = field(default_factory=list)
     style: dict[str, Any] = field(default_factory=dict)
     motion: dict[str, Any] = field(default_factory=dict)
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+def _flatten_params(raw: Any) -> dict[str, Any]:
+    """将 schema dict 参数（{"type": "string", "default": "..."}）解包为平面值。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            dval = v.get("default")
+            if dval is not None:
+                out[k] = dval
+        elif v is not None:
+            out[k] = v
+    return out
 
 
 class TextMotionProvider(Protocol):
@@ -167,7 +183,8 @@ class TextAnimationEngine:
              width: int, height: int, display_sec: float,
              base_mg_def: dict | None = None,
              provider_id: str | None = None,
-             style_pack_id: str | None = None) -> TextPlan:
+             style_pack_id: str | None = None,
+             params: dict[str, Any] | None = None) -> TextPlan:
         if style_pack_id:
             style = {**self.resolve_style_pack(style_pack_id), **dict(style or {})}
         normalized_style = normalize_style(style)
@@ -179,6 +196,10 @@ class TextAnimationEngine:
         _base.setdefault("duration_sec", float(display_sec))
         _base.setdefault("width", int(width))
         _base.setdefault("height", int(height))
+        resolved_params = {
+            **_flatten_params(_base.get("params")),
+            **_flatten_params(params),
+        }
         request = TextMotionRequest(
             text=str(text), style=normalized_style, motion=normalized_motion,
             width=int(width), height=int(height), duration_sec=float(display_sec),
@@ -186,18 +207,39 @@ class TextAnimationEngine:
         )
         plan = provider.plan(request)
         if isinstance(plan, MotionPlan) and isinstance(plan.mg_def, dict):
-            # provider 可能带着 base mgdef 的旧 keyframe 时间；engine 统一夹到
-            # 当前 display_sec，避免 scale/typewriter 的浮点尾差被判非法。
-            _dur = max(0.1, float(display_sec))
+            # provider 可能带着超出 display_sec 的 keyframe 时间；夹取后必须排序、
+            # 合并重叠时间戳并保持 [0, _dur] 端点完整，防止短片段被 validator 判非单调。
+            _dur = round(max(0.1, float(display_sec)), 3)
+            plan.mg_def["duration_sec"] = _dur
             for _e in plan.mg_def.get("elements") or []:
                 if not isinstance(_e, dict):
                     continue
-                for _kf in _e.get("keyframes") or []:
-                    if isinstance(_kf, dict):
-                        try:
-                            _kf["time"] = round(max(0.0, min(_dur, float(_kf.get("time") or 0))), 3)
-                        except (TypeError, ValueError):
-                            pass
+                raw_kfs = _e.get("keyframes")
+                if not isinstance(raw_kfs, list) or not raw_kfs:
+                    continue
+                kfs = [kf for kf in raw_kfs if isinstance(kf, dict)]
+                for _kf in kfs:
+                    try:
+                        _kf["time"] = round(max(0.0, min(_dur, float(_kf.get("time") or 0))), 3)
+                    except (TypeError, ValueError):
+                        _kf["time"] = 0.0
+                kfs.sort(key=lambda item: float(item["time"]))
+                deduped: list[dict[str, Any]] = []
+                for _kf in kfs:
+                    if deduped and float(_kf["time"]) <= float(deduped[-1]["time"]) + 1e-9:
+                        for pk, pv in _kf.items():
+                            if pk != "time":
+                                deduped[-1][pk] = pv
+                    else:
+                        deduped.append(_kf)
+                if deduped and float(deduped[0]["time"]) > 1e-6:
+                    deduped.insert(0, {"time": 0.0, "opacity": 0})
+                if deduped and float(deduped[-1]["time"]) < _dur - 1e-6:
+                    end_props = {k: v for k, v in deduped[-1].items() if k not in ("time", "easing")}
+                    if not end_props:
+                        end_props = {"opacity": 1}
+                    deduped.append({"time": _dur, **end_props})
+                _e["keyframes"] = deduped
         if not isinstance(plan, MotionPlan):
             raise TextMotionPlanInvalid(f"{motion_type} provider 返回非法 plan")
         from clipwright.animation.mg.validator import validate_mg_json
@@ -214,23 +256,32 @@ class TextAnimationEngine:
             duration_sec=float(display_sec), fidelity=plan.fidelity,
             preview_ops=_preview_ops,
             style=normalized_style, motion=normalized_motion,
+            params=resolved_params,
         )
 
     def compile_motion_spec(self, spec, *, width: int, height: int,
-                            fps: float = 30.0) -> TextPlan:
+                            fps: float = 30.0,
+                            params: dict[str, Any] | None = None) -> TextPlan:
         from clipwright.animation.motion_compiler import compile_motion_spec
         plan = compile_motion_spec(spec, width=width, height=height, fps=fps)
         return TextPlan(provider_id="motion_spec", mg_def=plan.mg_def, width=width,
                         height=height, duration_sec=float(spec.duration_sec),
-                        fidelity=plan.fidelity, preview_ops=plan.preview_ops)
+                        fidelity=plan.fidelity, preview_ops=plan.preview_ops,
+                        params=_flatten_params(params))
 
-    def render_html(self, plan: TextPlan, *, fps: float = 30.0) -> str:
+    def render_html(self, plan: TextPlan, *, fps: float = 30.0,
+                    params: dict[str, Any] | None = None) -> str:
         from clipwright.animation.mg_renderer import MGRenderer
-        return MGRenderer.render(plan.mg_def, params={}, width=plan.width,
+        merged_params = {
+            **_flatten_params(getattr(plan, "params", None)),
+            **_flatten_params(params),
+        }
+        return MGRenderer.render(plan.mg_def, params=merged_params, width=plan.width,
                                  height=plan.height, fps=float(fps))
 
     def apply_style(self, clip: Any, *, style: dict, motion: dict,
-                    width: int, height: int) -> Any:
+                    width: int, height: int, fps: float = 30.0,
+                    params: dict[str, Any] | None = None) -> Any:
         """所有文字 clip 的唯一写入口；无 provider 直接失败。"""
         meta = dict(getattr(clip, "metadata", None) or {})
         _pack_id = str(meta.get("asset_pack_id") or "")
@@ -238,11 +289,17 @@ class TextAnimationEngine:
             meta["resolved_asset"] = self.resolve_asset(
                 _pack_id, str(meta.get("asset_id") or ""))
         base = meta.get("mg_def") if isinstance(meta.get("mg_def"), dict) else {}
+        effective_params = {
+            **_flatten_params(meta.get("mg_params")),
+            **_flatten_params(base.get("params")),
+            **_flatten_params(params),
+        }
         if isinstance(meta.get("motion_spec"), dict):
             from clipwright.animation.motion_spec import MotionSpec
             plan = self.compile_motion_spec(
                 MotionSpec.model_validate(meta["motion_spec"]),
                 width=int(width), height=int(height),
+                fps=float(fps), params=effective_params,
             )
         else:
             plan = self.plan(
@@ -250,6 +307,7 @@ class TextAnimationEngine:
                 width=int(width), height=int(height),
                 display_sec=float(clip.duration_sec or 3), base_mg_def=base,
                 style_pack_id=str(meta.get("style_pack_id") or "") or None,
+                params=effective_params,
             )
         _asset = meta.get("resolved_asset")
         if isinstance(_asset, dict) and _asset.get("kind") == "texture":
@@ -262,10 +320,11 @@ class TextAnimationEngine:
                     "keyframes": [{"time": 0.0, "opacity": 0.9},
                                   {"time": float(clip.duration_sec or 3), "opacity": 0.9}],
                 })
-        html = self.render_html(plan)
+        html = self.render_html(plan, fps=float(fps), params=effective_params)
         meta.update({
             "style": plan.style, "motion": plan.motion, "mg_def": plan.mg_def,
-            "mg_html": html, "mg_params": {}, "renderer": "mg_hyperframes",
+            "mg_html": html, "mg_params": dict(plan.params or effective_params),
+            "renderer": "mg_hyperframes",
             "text_provider_id": plan.provider_id, "fidelity": plan.fidelity,
             "preview_ops": list(plan.preview_ops or []),
             "apply_text_style": True,
