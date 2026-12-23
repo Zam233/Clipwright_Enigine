@@ -12,9 +12,9 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 - text_content 用 `|` 分段时，单位/百分号必须并入相邻数值：`120|%` 只能是 `120%`，禁止把 `%`、`px`、`s` 单独做成元素。
 - 数据镜头：数值+单位必须在同一个 text；标签 x 对齐柱子中心，标签 y 在柱顶上方 ≥24px。
 - 对比镜头：卡片内文字 x = card.x + (card.width - text.width)/2；y 在卡片垂直中心；不得把标签放到卡片外或下沿。
-- 流程镜头：3 个节点左右安全边距 ≥240px，节点中心等距；箭头/→ 文本放在节点之间；禁止 x<240 或 x+width>1680。
+- 流程镜头：左右安全边距 ≥ 画布宽度的 12%（节点落在 [margin, width - margin] 内，不超出运行时画布 width），节点中心等距；箭头/→ 文本放在节点之间。
 - **数值 x/y：text/shape/image = 左上角；line = 线段中心；bg 忽略。** 不是基线。
-- 文字高度 = `font_size × line_height`（默认按 1.4；请显式写 `line_height`）：
+- 文字高度 = `font_size × line_height`（建议显式写 `line_height` 1.2–1.4；未写时默认按 1.2 估算）：
   - 文字纵向范围 = y .. y + font_size×line_height；
   - 下划线/连接线必须放在该范围之外，例如下划线 y = 文字 y + font_size×line_height + 24；
   - 卡片内居中文字 y = 卡片 y + (卡片 height - font_size×line_height)/2。
@@ -40,7 +40,7 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 - 数组 `elements` 内每个对象必须有 `type`；text 必须有 `content`；shape/line/circle/ring/arc/image 必须有尺寸。
 
 ## 输出骨架
-{"animation_id":"mg_generated_xxx","shot_type":"title_reveal|data_impact|comparison|flow|quote|mindmap","energy":"low|medium|high","animation":"一句话运动意图","name":"镜头名","description":"画面说明","duration_sec":4.0,"width":1920,"height":1080,"elements":[...],"params":{...},"style":{"background":"transparent","font_family":"..."}}
+{"animation_id":"mg_generated_xxx","shot_type":"title_reveal|data_impact|comparison|flow|quote|mindmap","energy":"low|medium|high","animation":"一句话运动意图","name":"镜头名","description":"画面说明","duration_sec":4.0,"width":"<运行时画布宽，如1920>","height":"<运行时画布高，如1080>","elements":[...],"params":{...},"style":{"background":"transparent","font_family":"<Persona字体或 system-ui, HF Symbols, sans-serif>"}}
 
 ## 可用元素种类
 - text: 文字元素
@@ -53,7 +53,7 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 ## 坐标、锚点与 bbox（按元素类型）
 
 ### 通用
-- 数值坐标是**画布绝对像素**，原点左上；`width/height` 是元素尺寸；画布尺寸用 `width/height` 顶层字段。
+- 数值坐标是**画布绝对像素**，原点左上；`width/height` 是元素尺寸；画布尺寸以输入/时间线传入的 `width/height` 为准，勿写死 1920×1080 边界。
 - 字符串锚点：
   - `x=center` → 元素水平中心在画布中心；`x=left` → 左边缘距画布 20px；`x=right` → 右边缘距画布 20px。
   - `y=center` → 元素垂直中心在画布中心；`y=top` → 上边缘距画布 20px；`y=bottom` → 下边缘距画布底部 60px。
@@ -64,7 +64,7 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 - `x/y` 数值 = 文字左上角；`width` 可选：
   - 不写 `width`：单行自然宽度，按内容估算（中文/全角 1em，英文/数字 0.6em，空格 0.3em）。
   - 写 `width`：固定文本框，超宽自动换行；高度按行数计算。
-- 高度 = `font_size × line_height`；**请显式写 `line_height`（建议 1.2–1.4）**；未写时按 1.4 估算。
+- 高度 = `font_size × line_height`；**请显式写 `line_height`（建议 1.2–1.4）**；未写时默认按 1.2 估算。
 - 文字 bbox 的高度不要用 `font_size` 本身估算。
 - 可用字段：`content`、`x/y/x_offset/y_offset`、`width/height`、`font_size/font_color/font_weight/font_family/font_italic`、`text_align`、`line_height`、`letter_spacing`、`text_shadow`、`box_shadow`、`opacity`、`background`、`text_gradient`、`border_radius/border_width/border_color`、`filter`、`clip_path`、`clip_inset`、`mask`、`transform_origin`、`text_stroke`、`font_stretch`、`mix_blend_mode`。
 - `text_gradient: true` 时必须同时给 `background`（渐变背景被裁成文字）；否则渐变不生效。
@@ -88,8 +88,8 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 
 ### circle / ring / arc
 - `x/y` = 左上角；`width/height` 必填；circle 用宽高画圆，ring 是空心圆环，arc 是上半圆弧。
-- 可用字段：`width/height`、`color` 或 `background`、`border_width/border_color`（矩形边框）、`stroke_width/stroke_color`（circle/ring 描边）、`box_shadow`、`filter`、`opacity`、`background_size`、`background_position`、`mix_blend_mode`。
-- ring 必须给 `stroke_width > 0` 和 `stroke_color`，否则看不见。
+- 可用字段：`width/height`、`color` 或 `background`、`border_width/border_color`（矩形边框）、`stroke_width/stroke_color`（circle/ring/arc 描边）、`box_shadow`、`filter`、`opacity`、`background_size`、`background_position`、`mix_blend_mode`。
+- ring 必须给 `stroke_width > 0` 和 `stroke_color`，否则看不见；arc 仅描边时必须写 `"background": "transparent"`，否则会画成实心填充块。
 
 ### image
 - `x/y` = 左上角；`src + width/height` 必填；`object-fit` 固定 `contain`，不接受 `object_fit`。
@@ -107,7 +107,7 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 |---|---|---|
 | text 用 `color` | `{"type":"text","content":"标题","color":"#fff"}` | 用 `font_color` |
 | line 当左上角 | `line.x=text.x` | `line.x=text.x+text.width/2`（line 的 x 是中心） |
-| line 在文字 bbox 内 | text y=440 fs=120 lh=1.4 → bbox 440..608；line y=565 | line y ≥ 608+24=632 |
+| line 在文字 bbox 内 | text y=440 fs=120 lh=1.2 → bbox 440..584；line y=560 | line y ≥ 584+24=608 |
 | 下划线先于文字写 | `[line, text]` 或 `[text, line]` 不确定 | 线下→line 在 text 前；线上→line 在 text 后 |
 | 文字渐变无 background | `{"text_gradient":true}` | 同时给 `background` 渐变 |
 | shape 用 stroke | `{"type":"shape","stroke_width":4}` | 用 `border_width/border_color` |
@@ -126,8 +126,8 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 
 ## keyframes 硬约束
 
-- 每个元素至少 3 帧；第一帧 `time=0`；`time` 严格递增；最后一帧 ≤ `duration_sec`。
-- 入场必须有 opacity 0→1（或等价可见性变化）；末帧保留或退场，不能空数组。
+- 每个元素至少 2 帧（推荐 ≥3 帧）；第一帧 `time == 0`；`time` 严格递增；最后一帧 `time == duration_sec`。
+- 入场必须有 opacity 0→1（或等价可见性变化）；末帧在 `time == duration_sec` 保留或退场；`keyframes` 不可为空数组（空数组会被渲染器直接丢弃）。
 - 属性必须属于该元素：text 可动 `font_size/letter_spacing`，shape/image 不能动 `font_size`；line 不能动 `text_*`。
 - 每个关键帧的 `easing` 只控制该帧到下一帧；允许 linear/ease/ease-in/ease-out/ease-in-out/back-out/elastic-out/bounce 或 `[x1,y1,x2,y2]`。
 - 不允许 `z_index`；层级只由 elements 顺序决定。
@@ -158,7 +158,7 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 - `mask`: `{"x":0,"y":0,"w":1,"h":1}`（0–1 比例）
 - `clip_path`: `"inset(10% 20%)"`
 - `border_radius`: number 或百分比字符串（`4` / `"50%"`）
-- `font_family`: 元素级也必须用 `system-ui, HF Symbols, sans-serif`，不要只写 sans-serif。
+- `font_family`: 优先使用 Persona 指定字体，未指定时默认 `system-ui, HF Symbols, sans-serif`（勿只写 sans-serif）。
 
 ### 静态 vs 关键帧
 - 可关键帧：opacity/scale/translate_x/translate_y/rotate/width/height/font_size/color/background/border_*/box_shadow/text_shadow/filter/letter_spacing/font_weight/font_family/line_height/transform_origin/easing。
@@ -166,7 +166,7 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 - **`x` / `y` / `content` 永远是静态字段，绝对不要写进 keyframes**。keyframes 里出现 `x`/`y` 是非法动画属性；位移必须写 `translate_x` / `translate_y`。
 - 元素布局 `x/y` 决定基准位置；想让元素从左侧滑入，元素 `x` 写最终位置，keyframes 写 `translate_x: -120 → 0`，不要写 `x: 100 → 960`。
 - 正例：`{"time":0,"opacity":0,"translate_x":-80}`；反例：`{"time":0,"x":480}` 或 `{"time":0,"content":"..."}`。
-- 若某个元素的 keyframes 为空：不要扔掉元素；补合法的 `opacity`/`scale` 关键帧，或把它作为纯静态元素保留。
+- `keyframes` 不可为空数组（空 keyframes 元素会被渲染器直接丢弃，validator 强制至少 2 帧、推荐 ≥3 帧）；即使是静止展示元素，也必须写 `time=0` 与 `time=duration_sec` 至少两帧合法关键帧。
 - `easing` 只作用于“当前帧→下一帧”；最后一帧写 easing 无效。
 
 ### 不支持字段的替代
@@ -200,7 +200,7 @@ ANIMATION_RULE_SELECTION = """## 本镜头选定规则（只执行这些）
 """
 
 ANIMATION_STYLE_CONTRACT = """## 视觉令牌
-- 颜色取自 Persona；强调色用 {accent}；字体用 system-ui, HF Symbols, sans-serif。
+- 颜色与字体优先取自 Persona 视觉风格；未指定时强调色用 {accent}，字体默认 system-ui, HF Symbols, sans-serif。
 - 类型：{category}；能量：{energy}；意图：{intent}。
 """
 
@@ -240,10 +240,34 @@ ANIMATION_PROMPT_CORE = """你是一位 Motion Graphics 动画设计师。只输
 - 输出严格 JSON；不要 markdown 围栏、解释、注释。
 
 ## 错误示例
-text y=440、font_size=120、line_height=1.4 → bbox 440..608；line y=565 是错的（穿字）；line y 必须 ≥ 632。
+text y=440、font_size=120、line_height=1.2 → bbox 440..584；line y=560 是错的（穿字）；line y 必须 ≥ 608。
 text 写 `color` 是错的，必须写 `font_color`。
 line 写 `x=text.x` 是错的；line.x 是中心，应为 `text.x + text.width/2`。
 
 ## 字段与类型
-具体元素字段、格式、静态/关键帧边界、不支持字段，全部由当前选中的 PromptSkill 提供；不要自行发明未声明字段。
+具体元素字段、格式、静态/关键帧边界、不支持字段，以下方 MG Schema 契约与当前 PromptSkill 为准；不要自行发明未声明字段。
+"""
+
+ANIMATION_SCHEMA_CONTRACT = """## MG Schema 权威契约（字段平铺，禁止嵌套 props / position）
+### 1. 顶层字段
+- 必填：`animation_id`（`mg_generated_<英文>`）、`duration_sec`（>0）、`width`/`height`（按运行时画布尺寸，勿写死 1920×1080）、`elements`（非空，1–5 项）、`params`、`style`（`{"background":"transparent","font_family":"<Persona字体或 system-ui, HF Symbols, sans-serif>"}`）。
+- 建议：`shot_type`（`title_reveal|data_impact|comparison|flow|quote|mindmap`）、`energy`（`low|medium|high`）、`animation`、`name`、`description`。
+
+### 2. 元素类型与字段边界（禁止 props / position / z_index）
+- `text`：必填 `content`、`font_color`（**禁 `color`**）；可选 `font_size`、`font_weight`、`line_height`（默认按 1.2 估算，建议显式写 1.2–1.4）、`text_shadow`、`text_stroke`（仅静态 `"2px #000000"`）、`text_gradient: true`（需同时给 `background` 渐变）；`border_*` 是文本框边框；无 `width` 为单行，写 `width` 才换行且 `text_align` 生效。
+- `shape`：必填 `shape`（`rect|ellipse`）、`width`、`height`、`background` 或 `color`；边框用 `border_*`，**禁 `stroke_*` 与 `content`**。
+- `line`：**`x`/`y` 是线段中心点**；`width` 为长度、`height` 为线宽（3–6px），`background` 或 `color`；禁 `font_*`/`text_*`/`content`。
+- `circle` / `ring` / `arc`：必填 `width`、`height`；`ring` 需 `stroke_width > 0` 与 `stroke_color`；`arc` 仅描边须写 `"background":"transparent"`（否则实心填充）；禁 `content`。
+- `image`：必填 `src`、`width`、`height`（数值 `x/y/width/height`）；`src` 仅 `data:image/*` 或媒体白名单本地路径，**禁 `http(s)://`、`alt`、`object_fit`**。
+- `bg`：全幅背景，**默认省略**；仅要求不透明背景时放 `elements[0]`。
+
+### 3. 锚点与 params
+- `x`/`y` 用数字像素或 `center|left|right|top|bottom`；`x_offset`/`y_offset` **仅静态写在元素上**，禁入 `keyframes`。
+- `params`：`{"key":{"type":"string|number|color","default":...}}`；**禁把 `color` 参数放进 `content`**。
+
+### 4. keyframes 契约
+- 每元素 **≥2 帧**（推荐 ≥3 帧），**不可为空数组**；首帧 `time==0`，末帧 `time==duration_sec`，严格递增。
+- 允许属性：`opacity, scale, scale_x, scale_y, translate_x, translate_y, rotate, rotate_x, rotate_y, rotate_z, translate_z, perspective, width, height, font_size, color, background, border_radius, border_width, border_color, box_shadow, text_shadow, filter, blur, letter_spacing, font_weight, font_family, line_height, transform_origin, easing, clip_inset, mask, clip_path`。
+- **严禁写入 keyframes 的静态字段**：`x, y, x_offset, y_offset, content, text_align, font_stretch, mix_blend_mode, text_stroke, object_position, background_size, background_position`（位移动画用 `translate_x`/`translate_y`）。
+- `easing` 曲线：`linear|ease|ease-in|ease-out|ease-in-out|back-out|elastic-out|bounce` 或 `cubic-bezier(x1,y1,x2,y2)` / `[x1,y1,x2,y2]`。
 """
