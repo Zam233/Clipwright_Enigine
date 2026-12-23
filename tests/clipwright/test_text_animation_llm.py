@@ -26,8 +26,10 @@ from clipwright.animation.text_specs import (
 
 
 class _Resp:
-    def __init__(self, content: str):
+    def __init__(self, content: str, success: bool = True, error: str = ""):
         self.content = content
+        self.success = success
+        self.error = error
 
 
 class _LLM:
@@ -37,7 +39,8 @@ class _LLM:
 
     async def generate(self, messages, **kw):  # noqa: ANN001, ANN003
         self.calls.append({"messages": messages, **kw})
-        return _Resp(self._contents.pop(0) if self._contents else "")
+        item = self._contents.pop(0) if self._contents else ""
+        return item if isinstance(item, _Resp) else _Resp(item)
 
 
 def _valid_def(duration=3.0, **over):
@@ -46,13 +49,19 @@ def _valid_def(duration=3.0, **over):
         "duration_sec": duration,
         "width": 1920,
         "height": 1080,
+        "text_animation": {
+            "style": {"font_size": 64, "font_color": "#F5C518"},
+            "motion": {"type": "scale_in", "reveal_sec": 0.35},
+            "display_sec": duration,
+            "duration_reason": "强调核心关键词",
+        },
         "elements": [{
             "id": "t0", "type": "text", "content": "没有监管要求",
-            "font_size": 64, "color": "#F5C518", "text_shadow": "0 2px 8px rgba(0,0,0,.6)",
-            "position": "center",
+            "font_size": 64, "font_color": "#F5C518", "text_shadow": "0 2px 8px rgba(0,0,0,.6)",
             "keyframes": [
                 {"time": 0.0, "opacity": 0, "scale": 0.88},
                 {"time": 0.35, "opacity": 1, "scale": 1.0, "easing": "back-out"},
+                {"time": duration, "opacity": 1, "scale": 1.0},
             ],
         }],
     }
@@ -204,3 +213,104 @@ def test_text_element_without_text_is_dropped():
     ]}
     out = tg._normalize(mg, spec, 3.0)
     assert [e["content"] for e in out["elements"]] == ["留着我"]
+
+
+# ── B0.7 回归测试 ─────────────────────────────────────────
+
+
+def test_b07_think_block_stripped_before_json_parse():
+    raw = '<think>let me draft {"bad": true} first</think>\n' + json.dumps(_valid_def(), ensure_ascii=False)
+    parsed = tg._extract_json(raw)
+    assert parsed is not None
+    assert parsed["animation_id"] == "text_emphasis"
+
+
+def test_b07_resp_success_false_fails_cleanly():
+    llm = _LLM([_Resp("", success=False, error="upstream timeout"), _Resp("", success=False, error="upstream timeout")])
+    out = asyncio.run(tg.generate_for_type(
+        "emphasis_keyword", text="核心结论", duration_s=3.0, llm=llm))
+    assert out.ok is False
+    assert out.method == "text_failed"
+    assert "upstream timeout" in (out.error or "") or "LLM" in (out.error or "")
+
+
+def test_b07_error_feedback_passed_to_retry_prompt():
+    bad = _valid_def()
+    bad["elements"][0]["position"] = "bottom"
+    good = _valid_def()
+    llm = _LLM([json.dumps(bad, ensure_ascii=False), json.dumps(good, ensure_ascii=False)])
+    out = asyncio.run(tg.generate_for_type(
+        "emphasis_keyword", text="不要放底部", duration_s=3.0, llm=llm))
+    assert out.ok is True
+    assert len(llm.calls) == 2
+    retry_user_msg = llm.calls[1]["messages"][-1]["content"]
+    assert "请只输出修正后的完整 MGDef JSON" in retry_user_msg
+    assert "字幕带" in retry_user_msg
+
+
+def test_b07_prompt_carries_canvas_dimensions_and_caption_ceiling():
+    spec = get_text_spec("emphasis_keyword")
+    _sys_h, user_h = tg.build_text_prompt(
+        spec, text="横屏测试", duration_s=3.0, width=1920, height=1080, caption_band=True,
+    )
+    _sys_v, user_v = tg.build_text_prompt(
+        spec, text="竖屏测试", duration_s=3.0, width=1080, height=1920, caption_band=True,
+    )
+    assert "1920x1080" in user_h
+    assert f"底边必须 ≤ {1080 - tg.CAPTION_BAND_PX}px" in user_h
+    assert "1080x1920" in user_v
+    assert f"底边必须 ≤ {1920 - tg.CAPTION_BAND_PX}px" in user_v
+
+
+def test_b07_time_keys_removed_and_text_color_converted():
+    spec = _spec()
+    mg = {
+        "elements": [{
+            "type": "text",
+            "content": "配色与时间键",
+            "color": "#FFD166",
+            "position": "center",
+            "keyframes": [
+                {"t": 0.0, "opacity": 0},
+                {"at": 0.8, "opacity": 1},
+                {"ts": 3.0, "opacity": 1},
+            ],
+        }]
+    }
+    out = tg._normalize(mg, spec, 3.0, apply_legacy_fallback=False)
+    elem = out["elements"][0]
+    assert elem["font_color"] == "#FFD166"
+    assert "color" not in elem
+    assert "position" not in elem
+    for kf in elem["keyframes"]:
+        assert "t" not in kf and "at" not in kf and "ts" not in kf
+        assert "time" in kf
+
+
+def test_b07_restore_text_easing_aligns_by_time_after_t0_insertion():
+    from clipwright.animation.mg.validator import repair_mg_json
+
+    raw = {
+        "animation_id": "text_emphasis",
+        "duration_sec": 3.0,
+        "width": 1920,
+        "height": 1080,
+        "elements": [{
+            "type": "text",
+            "content": "缓动对齐",
+            "font_color": "#FFFFFF",
+            "keyframes": [
+                {"time": 0.5, "opacity": 0.5, "easing": "ease-out-cubic"},
+                {"time": 3.0, "opacity": 1.0, "easing": "ease-in-out-sine"},
+            ],
+        }],
+    }
+    backup = tg._text_easing_backup(raw)
+    repaired, _ = repair_mg_json(raw)
+    # repair_mg_json 在前插入了 time=0 的关键帧，len 从 2 变 3
+    assert [k["time"] for k in repaired["elements"][0]["keyframes"]] == [0, 0.5, 3.0]
+    tg._restore_text_easing(repaired, backup)
+    kfs = repaired["elements"][0]["keyframes"]
+    assert "easing" not in kfs[0]
+    assert kfs[1]["easing"] == "ease-out-cubic"
+    assert kfs[2]["easing"] == "ease-in-out-sine"
