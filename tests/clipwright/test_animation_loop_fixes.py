@@ -213,7 +213,7 @@ def test_text_animation_accepts_drawtext_easing():
             "type": "text", "content": "关键词", "x": "center", "y": "center",
             "keyframes": [
                 {"time": 0, "opacity": 0, "easing": "ease-out-cubic"},
-                {"time": 1, "opacity": 1, "easing": "ease-out-cubic"},
+                {"time": 3, "opacity": 1, "easing": "ease-out-cubic"},
             ],
         }],
     }
