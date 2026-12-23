@@ -116,3 +116,37 @@ async def test_ass_word_by_word_and_cursor(tmp_path, monkeypatch):
     # 旧时间线的 motion 已退役：整段静态文字，无 cursor。
     assert len(lines) == 1
     assert "▍" not in ass
+
+
+def test_b07_resolve_style_placeholders_unpacks_schema_default_dict():
+    from clipwright.animation.text_style import normalize_style, resolve_style_placeholders
+
+    resolved = resolve_style_placeholders(
+        {"fill": "{accent}", "stroke_color": "{outline}"},
+        {
+            "accent": {"type": "color", "default": "#FF9900"},
+            "outline": "#112233",
+        },
+    )
+    assert resolved["fill"] == "#FF9900"
+    assert resolved["stroke_color"] == "#112233"
+    norm = normalize_style(resolved)
+    assert norm["fill"] == "#FF9900"
+    assert norm["stroke_color"] == "#112233"
+
+
+def test_b07_normalize_font_weight_handles_numeric_and_keywords():
+    from clipwright.animation.text_style import normalize_style
+
+    for weight in (600, 700, 800, 900, "700", "bolder", "semibold"):
+        assert normalize_style({"font_weight": weight})["font_weight"] == "bold"
+    for light in (400, "300", "normal", "light"):
+        assert normalize_style({"font_weight": light})["font_weight"] == "normal"
+
+
+def test_b07_ascii_char_width_uses_058_ratio():
+    import pytest
+    from clipwright.animation.text_primitives import char_width
+
+    assert char_width("A", 100) == pytest.approx(58.0)
+    assert char_width("中", 100) == pytest.approx(100.0)
