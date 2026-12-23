@@ -161,12 +161,12 @@ recipes:
         - at: 0.00
           do: 坐标底线（line）width 0→满宽，0.3s ease-out
         - at: 0.20 起
-          do: 柱体按左→右每根错峰 0.12-0.2s，设 transform_origin: bottom center 并以 scale_y 0→1 自底基线向上生长（0.5s ease-out）
+          do: "柱体按左→右每根错峰 0.12-0.2s，设 transform_origin: bottom center 并以 scale_y 0→1 自底基线向上生长（0.5s ease-out）"
         - at: 柱体落定后
           do: 该柱数值标注 opacity 0→1（0.25s）
         - at: 末柱落定后
           do: 最高柱切换 accent 色并轻微放大 1.03，hold ≥0.8s
-      layout: Y 轴从 0 起；柱体统一 bottom 基线对齐与 transform_origin: bottom center；柱间距一致；标签不压柱体
+      layout: "Y 轴从 0 起；柱体统一 bottom 基线对齐与 transform_origin: bottom center；柱间距一致；标签不压柱体"
       easing: [ease-out]
       avoid: [跳过 0 基线, 柱体与数值同时出现, 4 根以上柱体颜色各异]
     source: {repo: heygen-com/hyperframes, path: skills/hyperframes-animation/rules/stat-bars-and-fills.md, license: Apache-2.0, distilled: true}
