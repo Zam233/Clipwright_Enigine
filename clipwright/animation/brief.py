@@ -33,15 +33,15 @@ STYLE_LIBRARY: dict[str, AnimationStyle] = {
     "swiss-editorial": AnimationStyle(
         "swiss-editorial", "瑞士编辑",
         ("左对齐网格", "大留白", "单色强调", "巨大字号"),
-        ("#F7F3EA", "#111111", "#D7263D"),
-        "heavy grotesque", "snap / 硬切 / 无回弹", "snap", 0.35, 0.20, 0.04,
+        ("#F8FAFC", "#1E293B", "#D7263D"),
+        "heavy grotesque", "snap / 硬切 / 无回弹", "cubic-bezier(0.16, 1, 0.3, 1)", 0.35, 0.20, 0.04,
         ("居中大标题", "紫色渐变", "发光粒子"),
     ),
     "cinematic-title": AnimationStyle(
         "cinematic-title", "电影标题",
         ("大留白", "慢推", "强字重", "单点光"),
         ("#0B0C0F", "#F5F1E8", "#C8A96A"),
-        "high-contrast serif/sans", "slow glide / 长镜头", "glide", 0.55, 0.30, 0.08,
+        "high-contrast serif/sans", "slow glide / 长镜头", "cubic-bezier(0.22, 1, 0.36, 1)", 0.55, 0.30, 0.08,
         ("满屏粒子", "快速弹跳", "多色渐变"),
     ),
     "soft-3d": AnimationStyle(
@@ -75,8 +75,8 @@ STYLE_LIBRARY: dict[str, AnimationStyle] = {
     "comic-panel": AnimationStyle(
         "comic-panel", "漫画分格",
         ("分格", "硬切", "拟声", "高对比"),
-        ("#FFF8E7", "#111111", "#FFD400"),
-        "bold display", "snap / 冲击 / 停顿", "snap", 0.3, 0.15, 0.03,
+        ("#FFFFFF", "#1E293B", "#FFD400"),
+        "bold display", "snap / 冲击 / 停顿", "ease-out", 0.3, 0.15, 0.03,
         ("柔和渐变", "匀速漂浮"),
     ),
     "loop-minimal": AnimationStyle(
@@ -102,6 +102,7 @@ class AnimationBrief:
     takeaway: str = ""
     signature: str = ""
     palette: list[str] = field(default_factory=list)
+    palette_source: str = "fallback"
     forbidden: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
 
@@ -124,12 +125,42 @@ def pick_style_id(description: str, category_context: dict[str, Any] | None = No
     return "swiss-editorial"
 
 
+def _extract_persona_palette(persona_style: dict[str, Any] | None) -> list[str]:
+    if not isinstance(persona_style, dict) or not persona_style:
+        return []
+    raw_colors: list[str] = []
+    for key in ("primary_color", "secondary_color", "accent_color", "text_color", "font_color", "background_color"):
+        val = persona_style.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_colors.append(val.strip())
+    cp = persona_style.get("color_palette")
+    if isinstance(cp, dict):
+        for key in ("primary", "secondary", "accent", "text", "primary_color", "secondary_color", "accent_color"):
+            val = cp.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_colors.append(val.strip())
+    pal = persona_style.get("palette")
+    if isinstance(pal, (list, tuple)):
+        for val in pal:
+            if isinstance(val, str) and val.strip():
+                raw_colors.append(val.strip())
+    return list(dict.fromkeys(raw_colors))
+
+
 def build_brief(
     description: str, category_context: dict[str, Any] | None = None,
     duration_sec: float = 8.0, style_id: str | None = None,
+    persona_style: dict[str, Any] | None = None,
 ) -> AnimationBrief:
     sid = style_id or pick_style_id(description, category_context)
     style = STYLE_LIBRARY.get(sid) or STYLE_LIBRARY["swiss-editorial"]
+    persona_palette = _extract_persona_palette(persona_style)
+    if persona_palette:
+        palette = list(dict.fromkeys(persona_palette + list(style.palette)))[:3] if len(persona_palette) < 2 else persona_palette[:4]
+        palette_source = "persona"
+    else:
+        palette = list(style.palette)
+        palette_source = "fallback"
     return AnimationBrief(
         topic=description[:160],
         duration_sec=max(1.0, float(duration_sec or 8.0)),
@@ -137,7 +168,8 @@ def build_brief(
         benchmark={"reference": "", "learn": [], "avoid": []},
         takeaway=description[:80],
         signature="一个主运动 + 一个记忆点",
-        palette=list(style.palette),
+        palette=palette,
+        palette_source=palette_source,
         forbidden=list(dict.fromkeys(list(DEFAULT_FORBIDDEN) + list(style.forbidden))),
     )
 
@@ -159,12 +191,19 @@ def validate_brief(brief: AnimationBrief) -> list[str]:
 
 def style_prompt_block(brief: AnimationBrief) -> str:
     style = STYLE_LIBRARY.get(brief.style_id) or STYLE_LIBRARY["swiss-editorial"]
+    if brief.palette_source == "persona":
+        palette_line = f"- palette (Persona): {', '.join(brief.palette[:4])}"
+    else:
+        palette_line = (
+            "- palette-fallback (仅无 Persona 配色时参考；Persona 视觉风格与背景对比度永远优先): "
+            f"{', '.join(brief.palette[:3])}"
+        )
     return (
         "## Brief / 风格帧\n"
         f"- topic: {brief.topic}\n"
         f"- style: {style.id} / {style.name}\n"
         f"- signals: {', '.join(style.signals)}\n"
-        f"- palette (must 2+1): {', '.join(brief.palette[:3])}\n"
+        f"{palette_line}\n"
         f"- type: {style.display_type}\n"
         f"- motion: {style.motion_character}; easing={style.easing}; entry={style.entry_sec}s; exit={style.exit_sec}s; stagger={style.stagger_sec}s\n"
         f"- takeaway: {brief.takeaway}\n"
