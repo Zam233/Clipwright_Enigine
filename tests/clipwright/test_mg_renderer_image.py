@@ -39,6 +39,7 @@ def _image_def() -> dict:
                 "keyframes": [
                     {"time": 0, "opacity": 0, "scale": 0.5, "translate_x": -20},
                     {"time": 1.0, "opacity": 1, "scale": 1.0, "translate_x": 0},
+                    {"time": 4.0, "opacity": 1, "scale": 1.0, "translate_x": 0},
                 ],
             }
         ],
@@ -160,7 +161,7 @@ class TestImageElementValidation:
             "x": "center", "y": "center",
             "keyframes": [
                 {"time": 0, "opacity": 0},
-                {"time": 1.0, "opacity": 1},
+                {"time": 4.0, "opacity": 1},
             ],
         })
         ok, errors = validate_mg_json(d)
