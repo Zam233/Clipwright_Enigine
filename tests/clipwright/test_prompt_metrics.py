@@ -117,7 +117,7 @@ def test_mg_prompt_example_is_renderable(type_id: str) -> None:
             y = float(e.get("y") or 0)
             if y:
                 # MG 图元中心点在安全区内即可，但要给半个图元高度留余量
-                height = float(e.get("props", {}).get("height") or 0) or 0
+                height = float(e.get("height") or e.get("props", {}).get("height") or 0) or 0
                 assert y + height / 2 <= 1080 - CAPTION_BAND_PX, (type_id, y, height)
         repaired, fixes = repair_mg_json(mg_def)
         assert fixes == [], f"{type_id} 示例需要修复：{fixes}"
