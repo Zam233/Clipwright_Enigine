@@ -13,10 +13,10 @@ from clipwright.prompts.engine.animation_prompt import (
     ANIMATION_CONTINUITY_CHECK_ITEMS,
     ANIMATION_EXAMPLE,
     ANIMATION_MOTION_CONTRACT,
-    ANIMATION_PROMPT_BASE,
     ANIMATION_PROMPT_CORE,
     ANIMATION_RENDERER_CAPABILITIES,
     ANIMATION_RULE_SELECTION,
+    ANIMATION_SCHEMA_CONTRACT,
     ANIMATION_SELF_CHECK,
     ANIMATION_STYLE_CONTRACT,
 )
@@ -156,6 +156,7 @@ def infer_energy(description: str, category_context: dict[str, Any]) -> Literal[
 def build_animation_plan(
     description: str, category_context: dict[str, Any] | None = None,
     duration_sec: float = 4.0, brief: AnimationBrief | None = None,
+    persona_style: dict[str, Any] | None = None,
 ) -> AnimationPlan:
     category_context = category_context or {}
     category = _pick_category(description, category_context)
@@ -174,7 +175,9 @@ def build_animation_plan(
         "charts": "data_impact", "stat": "data_impact", "comparison": "comparison",
         "flow": "flow", "maps": "flow", "logo-reveal": "title_reveal",
     }.get(category, "title_reveal")
-    brief = brief or build_brief(description, category_context, duration_sec)
+    brief = brief or build_brief(
+        description, category_context, duration_sec, persona_style=persona_style,
+    )
     return AnimationPlan(
         category=category, intent=description[:160], energy=energy,
         duration_sec=max(1.0, float(duration_sec or 4.0)),
@@ -210,8 +213,11 @@ def compose_mg_system_prompt(
     )
     caps = ANIMATION_RENDERER_CAPABILITIES.format(width=width or 1920, height=height or 1080)
     # Engine selects only the skill packs needed by this shot; no hardcoded id list here.
+    skill_needs = set(needs or set())
+    if category_name and category_name.strip():
+        skill_needs.add(category_name.strip())
     skill_block = compose_skills(
-        category=category_name or plan.category, shot_type=plan.shot_type, needs=needs,
+        category=plan.category, shot_type=plan.shot_type, needs=skill_needs,
     )
     brief_block = style_prompt_block(brief) if brief else ""
     plan_block = (
@@ -224,14 +230,11 @@ def compose_mg_system_prompt(
         f"- rule_ids: {', '.join(plan.rule_ids)}\n"
     )
     body = "\n\n".join([
-        ANIMATION_PROMPT_CORE, ANIMATION_MOTION_CONTRACT, skill_block, brief_block, plan_block, rules, style, caps,
+        ANIMATION_PROMPT_CORE, ANIMATION_SCHEMA_CONTRACT, ANIMATION_MOTION_CONTRACT,
+        skill_block, brief_block, plan_block, rules, style, caps,
         ANIMATION_SELF_CHECK, ANIMATION_EXAMPLE,
     ])
-    from clipwright.prompts.agents import COMMON_TOOL_GUIDE
-    from clipwright.prompts.mg import MG_BATCH_CONTRACT
-
-    return (body + MG_ORCHESTRATION_CONSTRAINTS + MG_BATCH_CONTRACT
-            + COMMON_TOOL_GUIDE + MG_STRICT_JSON_OUTPUT)
+    return body + MG_ORCHESTRATION_CONSTRAINTS + MG_STRICT_JSON_OUTPUT
 
 
 def compose_critique_check_items() -> str:
