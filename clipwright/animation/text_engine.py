@@ -214,6 +214,10 @@ class TextAnimationEngine:
             for _e in plan.mg_def.get("elements") or []:
                 if not isinstance(_e, dict):
                     continue
+                if str(_e.get("type") or "").lower() == "text" and "color" in _e:
+                    _c = _e.pop("color")
+                    if "font_color" not in _e:
+                        _e["font_color"] = _c
                 raw_kfs = _e.get("keyframes")
                 if not isinstance(raw_kfs, list) or not raw_kfs:
                     continue
