@@ -1130,12 +1130,28 @@ def test_b013_workspace_tools_image_luma_dominant_and_edge_cases(tmp_path) -> No
     from PIL import Image
     from clipwright.animation.agentic.workspace_tools import read_file, workspace_tree
 
+    (tmp_path / "nested").mkdir()
     Image.new("RGBA", (60, 60), (255, 0, 0, 255)).save(tmp_path / "red.png")
     Image.new("RGBA", (1, 1), (255, 255, 255, 255)).save(tmp_path / "tiny.png")
     Image.new("RGBA", (30, 30), (0, 0, 0, 0)).save(tmp_path / "empty.png")
+    Image.new("RGBA", (16, 16), (0, 255, 0, 255)).save(tmp_path / "nested" / "sub.png")
+    (tmp_path / "bad.png").write_bytes(b"not a png")
 
     tree = workspace_tree(str(tmp_path))
     assert tree["success"] is True
+    listed = {e["path"] for e in tree["entries"]}
+    assert {"red.png", "tiny.png", "empty.png", "nested/sub.png", "bad.png"} <= listed
+
+    png_tree = workspace_tree(str(tmp_path), glob="**/*.png")
+    assert {e["path"] for e in png_tree["entries"]} == {
+        "red.png", "tiny.png", "empty.png", "nested/sub.png", "bad.png",
+    }
+
+    missing = read_file(str(tmp_path), "does_not_exist.txt")
+    assert missing["success"] is False and "not found" in missing["error"].lower()
+
+    corrupt = read_file(str(tmp_path), "bad.png", mode="image")
+    assert corrupt["success"] is False and "error" in corrupt
 
     red = read_file(str(tmp_path), "red.png", mode="image")
     assert red["success"] is True
@@ -1149,3 +1165,215 @@ def test_b013_workspace_tools_image_luma_dominant_and_edge_cases(tmp_path) -> No
 
     empty = read_file(str(tmp_path), "empty.png", mode="image")
     assert empty["success"] is True and empty["is_transparent"] is True and empty["dominant_colors"] == []
+
+
+def test_b011_sample_path_line_polyline_and_compile_endpoints() -> None:
+    from clipwright.animation.mg.validator import validate_mg_json
+    from clipwright.animation.motion_compiler import compile_motion_spec
+    from clipwright.animation.motion_interpolation import sample_path
+    from clipwright.animation.motion_spec import MotionSpec
+
+    pts2 = [{"x": 0.2, "y": 0.5}, {"x": 0.8, "y": 0.3}]
+    pts3 = [{"x": 0.1, "y": 0.1}, {"x": 0.5, "y": 0.9}, {"x": 0.9, "y": 0.2}]
+    assert sample_path("line", pts2, 1.0) == pytest.approx((0.8, 0.3))
+    assert sample_path("polyline", pts3, 1.0) == pytest.approx((0.9, 0.2))
+    assert sample_path("circle", [{"x": 0.4, "y": 0.6}], 1.0) == pytest.approx((0.4, 0.6))
+
+    for ptype, pts in (("line", pts2), ("polyline", pts3)):
+        spec = MotionSpec.model_validate({
+            "duration_sec": 2.0,
+            "layers": [{
+                "id": "t",
+                "type": "text",
+                "content": "PathTest",
+                "motion_path": {"type": ptype, "points": pts},
+                "keyframes": [{"time": 0, "opacity": 0}, {"time": 1, "opacity": 1}],
+            }],
+        })
+        plan = compile_motion_spec(spec)
+        kfs = plan.mg_def["elements"][0]["keyframes"]
+        assert kfs[-1]["time"] == pytest.approx(2.0)
+        ok, errs = validate_mg_json(plan.mg_def, strict_endpoints=True)
+        assert ok, errs
+
+
+def test_b011_mg_renderer_css_px_covers_position_transform_blur_clip_inset() -> None:
+    from clipwright.animation.mg_renderer import MGRenderer
+
+    mg = {
+        "duration_sec": 2.0,
+        "elements": [{
+            "type": "text",
+            "content": "UnitCheck",
+            "x": "100px",
+            "y": "200px",
+            "keyframes": [
+                {
+                    "time": 0.0,
+                    "perspective": "800px",
+                    "translate_x": "10px",
+                    "translate_y": "20%",
+                    "translate_z": "5px",
+                    "blur": "2px",
+                    "clip_inset": ["10px", "5%", "0", 0],
+                },
+                {
+                    "time": 2.0,
+                    "translate_x": "50%",
+                    "blur": 0,
+                },
+            ],
+        }],
+    }
+    html = MGRenderer.render(mg)
+    assert "pxpx" not in html and "%px" not in html
+    assert "left:100px;top:200px;" in html
+    assert "perspective(800px)" in html
+    assert "translateX(10px)" in html
+    assert "translateY(20%)" in html
+    assert "translateZ(5px)" in html
+    assert "translateX(50%)" in html
+    assert "filter:blur(2px);" in html
+    assert "filter:blur(0px);" in html
+    assert "clip-path:inset(10px 5% 0px 0px);" in html
+
+
+def test_b012_transition_duration_none_and_short_hard_cut_alignment() -> None:
+    from clipwright.services.render import (
+        RenderService,
+        _has_active_xfade,
+        transition_shift_ticks,
+    )
+
+    segs = [
+        {"start_sec": 0.0, "duration_sec": 3.0},
+        {"start_sec": 3.0, "duration_sec": 3.0, "transition_in": "dissolve", "transition_duration_sec": None},
+    ]
+    assert _has_active_xfade(segs) is True
+    assert transition_shift_ticks(segs) == [0, 48_000]
+    assert RenderService.expected_output_duration(6.0, segs, transitions_applied=True) == pytest.approx(5.6)
+
+    mixed = [
+        {"start_sec": 0.0, "duration_sec": 4.0},
+        {"start_sec": 4.0, "duration_sec": 4.0, "transition_in": "dissolve", "transition_duration_sec": 0.5},
+        {"start_sec": 8.0, "duration_sec": 4.0, "transition_in": "dissolve", "transition_duration_sec": 0.1},
+        {"start_sec": 12.0, "duration_sec": 4.0, "transition_in": "none", "transition_duration_sec": None},
+        {"start_sec": 16.0, "duration_sec": 4.0, "transition_in": "cut", "transition_duration_sec": 0.5},
+    ]
+    assert transition_shift_ticks(mixed) == [0, 60_000, 60_000, 60_000, 60_000]
+    assert RenderService.expected_output_duration(20.0, mixed, transitions_applied=True) == pytest.approx(19.5)
+
+
+def test_b012_extend_element_keyframes_tight_fade_and_nested_properties() -> None:
+    from clipwright.animation.mg.layout import _extend_element_keyframes
+
+    tight = {
+        "keyframes": [
+            {"time": 0.0, "opacity": 0},
+            {"time": 0.3, "opacity": 1},
+            {"time": 1.975, "opacity": 1},
+            {"time": 1.98, "opacity": 1},
+            {"time": 2.0, "opacity": 0},
+        ]
+    }
+    _extend_element_keyframes(tight, 2.0, 2.02)
+    times = [k["time"] for k in tight["keyframes"]]
+    assert times[-1] == pytest.approx(2.02)
+    assert all(times[i] < times[i + 1] for i in range(len(times) - 1)), times
+
+    nested_hold = {
+        "keyframes": [
+            {"time": 0.0, "properties": {"opacity": 0}},
+            {"time": 0.4, "properties": {"opacity": 1}},
+            {"time": 1.6, "properties": {"opacity": 1}},
+            {"time": 2.0, "properties": {"opacity": 0}},
+        ]
+    }
+    _extend_element_keyframes(nested_hold, 2.0, 4.0)
+    assert [k["time"] for k in nested_hold["keyframes"]] == [0.0, 0.4, 3.6, 4.0]
+    assert nested_hold["keyframes"][2]["properties"]["opacity"] == 1
+    assert nested_hold["keyframes"][3]["properties"]["opacity"] == 0
+
+    nested_clone = {
+        "keyframes": [
+            {"time": 0.0, "properties": {"opacity": 0}},
+            {"time": 0.4, "properties": {"opacity": 1}},
+            {"time": 2.0, "properties": {"opacity": 0}},
+        ]
+    }
+    _extend_element_keyframes(nested_clone, 2.0, 4.0)
+    assert [k["time"] for k in nested_clone["keyframes"]] == [0.0, 0.4, 2.4, 4.0]
+    assert nested_clone["keyframes"][1]["properties"] is not nested_clone["keyframes"][2]["properties"]
+
+
+def test_b013_failure_ledger_clear_resolved_findings_and_multi_sha_same_fp() -> None:
+    from clipwright.animation.agentic.contracts import Failure, Observation
+    from clipwright.animation.agentic.ledger import FailureLedger
+
+    # 1. Findings-only inspect_frames failure must not be stripped by clear_resolved()
+    ledger_findings = FailureLedger()
+    ledger_findings.add(Observation(
+        tool="inspect_frames",
+        status="ok",
+        failures=(),
+        data={"evidence_sha": "s1", "findings": [{"severity": "blocking", "category": "layout", "observation": "clipped"}]},
+    ))
+    assert len(ledger_findings.unresolved()) == 1 and not ledger_findings.can_final()
+    assert ledger_findings.clear_resolved() == 0
+    assert len(ledger_findings.unresolved()) == 1 and not ledger_findings.can_final()
+
+    # 2. Same fingerprint across resolved sha1 and unresolved sha2 must not resurrect sha1
+    ledger_sha = FailureLedger()
+    f_dup = Failure("MG_VISUAL_BLOCKING", "layout", observed="overlap")
+    ledger_sha.add(Observation(tool="inspect_frames", status="failed", failures=(f_dup,), data={"evidence_sha": "sha1"}))
+    ledger_sha.add(Observation(tool="revise_mg", status="ok", data={"mg_def": {"v": 2}, "evidence_sha": "sha2"}))
+    ledger_sha.add(Observation(tool="inspect_frames", status="failed", failures=(f_dup,), data={"evidence_sha": "sha2"}))
+    before = ledger_sha.unresolved()
+    removed = ledger_sha.clear_resolved()
+    after = ledger_sha.unresolved()
+    assert removed == 2
+    assert len(before) == 1 and len(after) == 1
+    assert len(ledger_sha.observations) == 1
+    assert ledger_sha.observations[0].data["evidence_sha"] == "sha2"
+    assert after == before
+    roundtrip = FailureLedger.from_dict(ledger_sha.to_dict())
+    assert roundtrip.unresolved() == before
+
+    # 3. Partial resolution of a multi-failure observation keeps its resolving observation
+    ledger_partial = FailureLedger()
+    f1 = Failure("MG_VISUAL_BLOCKING", "layout", observed="a")
+    f2 = Failure("MG_VISUAL_BLOCKING", "legibility", observed="b")
+    ledger_partial.add(Observation(tool="inspect_frames", status="failed", failures=(f1, f2), data={"evidence_sha": "sha1"}))
+    ledger_partial.add(Observation(tool="_resolve", status="ok", data={"resolved_fingerprints": [f1.fingerprint()]}))
+    ledger_partial.add(Observation(tool="inspect_frames", status="ok", data={"evidence_sha": "sha9"}))
+    assert [f.observed for f in ledger_partial.unresolved()] == ["b"]
+    assert ledger_partial.clear_resolved() == 1
+    assert [f.observed for f in ledger_partial.unresolved()] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_b013_capture_preview_frames_parses_data_duration_after_large_style(tmp_path, monkeypatch) -> None:
+    from clipwright.animation import agent_tool_impl
+    from clipwright.animation.agentic import frames as frames_mod
+
+    html_file = tmp_path / "large_style.html"
+    big_css = "/* " + ("a" * 9500) + " */"
+    html_file.write_text(
+        f'<html data-width="1080" data-height="1920"><head><style>{big_css}</style></head>'
+        f'<body><div id="root" data-duration="6.0"></div></body></html>',
+        encoding="utf-8",
+    )
+    captured: dict = {}
+
+    def fake_capture(html_path, times, out_dir=None, background="#111111", width=None, height=None):
+        captured["times"] = list(times)
+        return [tmp_path / "f0.png"]
+
+    monkeypatch.setattr(frames_mod, "capture_frames", fake_capture)
+    res = await agent_tool_impl.capture_preview_frames(
+        html_path=str(html_file),
+        times=[0, 0.5, 1.0],
+    )
+    assert res["success"] is True
+    assert res["duration_sec"] == pytest.approx(6.0)
+    assert captured["times"] == [0.0, 3.0, 6.0]
