@@ -692,8 +692,13 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 )
                 if _cap_outcome.changed:
                     _split_scenes: list[dict[str, Any]] = []
+                    _dur_cursor = 0
                     for _index, _count in enumerate(_cap_outcome.groups):
                         _base_scene = scenes[_index]
+                        _orig_window = sum(
+                            _unscale(_cap_outcome.durations[_dur_cursor + _k])
+                            for _k in range(_count)
+                        )
                         for _part in range(_count):
                             _scene = dict(_base_scene)
                             if _count > 1:
@@ -704,11 +709,16 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                                     f"{_base_scene.get('title', f'场景{_index + 1}')}"
                                     f"·{_part + 1}"
                                 )
+                                if _part == 0:
+                                    _scene["_scene_window_sec"] = round(_orig_window, 3)
+                                else:
+                                    _scene["_suppress_anim_markers"] = True
                             _scene["_orig_index"] = _index
                             _scene["duration_sec"] = round(
-                                _unscale(_cap_outcome.durations[len(_split_scenes)]), 6
+                                _unscale(_cap_outcome.durations[_dur_cursor + _part]), 6
                             )
                             _split_scenes.append(_scene)
+                        _dur_cursor += _count
                     scenes = _split_scenes
                     notes.append(
                         f"镜头上限策略[split]：{len(_cap_outcome.conflicts)} 段超上限，"
@@ -865,15 +875,61 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                             from clipwright.animation.xfade_map import to_xfade
                             vid_clip.transition_in = to_xfade(cut_transition)
                             vid_clip.transition_duration_sec = 0.4
-                    # 注入描述信息到 metadata（C3: 补 【过渡动画】/【转场动画】——
-                    # 原白名单缺失使场景转场意图永不透传到 AnimationAgent）
-                    if any(m in scene_desc for m in [
+                    # 注入描述信息到 metadata（B0.8：一幕多段 B-roll 或 split_to_ceiling 拆分时，
+                    # 动画标记只挂载在主段 ui==0 且 split_part==0 上，避免同幕重复触发 N 次动画；
+                    # 同时写入 scene_duration_sec 保留整幕总时长窗口）。
+                    _is_primary_anim_clip = (
+                        (ui == 0)
+                        and (int(scene_obj.get("split_part") or 0) == 0)
+                        and not bool(scene_obj.get("_suppress_anim_markers"))
+                    )
+                    _has_anim_marker = any(m in scene_desc for m in [
                         "【动画】", "【转场】", "【文字动画】", "【逻辑动画】",
                         "【过渡动画】", "【转场动画】",
-                    ]):
+                    ])
+                    if _is_primary_anim_clip and _has_anim_marker:
                         if not vid_clip.metadata:
                             vid_clip.metadata = {}
                         vid_clip.metadata["description"] = scene_desc
+                    if _is_primary_anim_clip and (
+                        _has_anim_marker
+                        or len(units) > 1
+                        or float(scene_obj.get("_scene_window_sec") or 0.0) > 0
+                    ):
+                        if not vid_clip.metadata:
+                            vid_clip.metadata = {}
+                        vid_clip.metadata["scene_duration_sec"] = round(
+                            max(
+                                scene_total_dur,
+                                float(scene_obj.get("_scene_window_sec") or 0.0),
+                            ),
+                            3,
+                        )
+                    # 透传场景语义字段（title / keywords / narration）至 vid_clip.metadata
+                    _scene_title = str(scene_obj.get("title") or "").strip()
+                    if _scene_title:
+                        if not vid_clip.metadata:
+                            vid_clip.metadata = {}
+                        vid_clip.metadata["title"] = _scene_title
+                    _scene_keywords = [
+                        str(k).strip()
+                        for k in (scene_obj.get("keywords") or [])
+                        if str(k).strip()
+                    ]
+                    if _scene_keywords:
+                        if not vid_clip.metadata:
+                            vid_clip.metadata = {}
+                        vid_clip.metadata["keywords"] = _scene_keywords
+                    _scene_narration = str(
+                        scene_obj.get("voiceover_script")
+                        or scene_obj.get("narration")
+                        or scene_obj.get("text")
+                        or ""
+                    ).strip()
+                    if _scene_narration:
+                        if not vid_clip.metadata:
+                            vid_clip.metadata = {}
+                        vid_clip.metadata["narration"] = _scene_narration
                     # 轮 83（知识区门槛）：结构 Agent 的镜头意图（visual_description）
                     # 全量透传到 clip.metadata——此前仅描述含动画标记时才透传
                     # description，"该出什么画面/素材偏好/动画意图"在剪辑产物中丢失，
@@ -1026,6 +1082,9 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 chapter_config=_chap_cfg,
                 subtitle_feature_state=_feat_state,
             )
+            if _narration_anchored:
+                timeline.metadata["narration_anchored"] = True
+                timeline.metadata["no_xfade"] = True
             timeline.duration_sec = timeline.total_duration_sec
 
             # 轮 83（知识区门槛）：跨镜头色彩统一——按时间线平均亮度把每个
