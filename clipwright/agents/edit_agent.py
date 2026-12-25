@@ -696,7 +696,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                     for _index, _count in enumerate(_cap_outcome.groups):
                         _base_scene = scenes[_index]
                         _orig_window = sum(
-                            _unscale(_cap_outcome.durations[_dur_cursor + _k])
+                            _cap_outcome.durations[_dur_cursor + _k]
                             for _k in range(_count)
                         )
                         for _part in range(_count):
