@@ -545,6 +545,7 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
             audio_duration = context.extra_params.get("audio_duration_sec", 0)
 
             user_prompt = f"选题：{context.topic}\n请生成脚本骨架。"
+            extra_annotate_parts: list[str] = []
 
             # 注入用户审阅确认的简报/规划书（人在回路审阅结果，须严格遵循）
             brief_context = self._build_brief_context(
@@ -552,6 +553,7 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
             )
             if brief_context:
                 user_prompt += brief_context
+                extra_annotate_parts.append(brief_context.strip())
 
             # 注入 animation_intents（来自 RequirementsAgent）
             anim_intents = context.extra_params.get("animation_intents", [])
@@ -567,7 +569,9 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
                             intent_lines.append(f"  文字: {text}")
                         if style:
                             intent_lines.append(f"  风格: {style}")
-                user_prompt += "\n".join(intent_lines)
+                intent_block = "\n".join(intent_lines)
+                user_prompt += intent_block
+                extra_annotate_parts.append(intent_block.strip())
 
             # 注入配音时间轴（来自 DubView，用于场景时间对齐）
             dub_segments = context.extra_params.get("dub_segments", [])
@@ -611,6 +615,7 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
             if has_api_key and len(_segments) >= _SEGMENT_ANNOTATE_MIN:
                 annotated = await self._annotate_segments(
                     _segments, system_prompt, context, float(audio_duration or 0),
+                    extra_context="\n\n".join(extra_annotate_parts),
                 )
                 if annotated:
                     scenes = annotated
@@ -743,15 +748,10 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
                 )
                 scenes = self._fallback_scenes(context.topic, tone, script_text)
 
-            # 为缺少动画标记的场景调用 LLM 补充动画标记（不硬编码），供 AnimationAgent 创建动画
-            scenes = await self._enrich_scene_animations(scenes, context)
-            # 源头剥离开场动画标记（按视频类型分支）：知识类开场是口播引入，
-            # 动画用于中段论证/数据/对比；快节奏类型（kichiku_fastcut 等）开场允许动画。
-            scenes = self._strip_opening_animation_markers(
-                scenes, context.category_plugin_id
-            )
-            # 配音时间轴对齐（voiceover 模式）：LLM 给的 duration_sec 常常与真实
-            # 配音长度差一个数量级（实测 36s 覆盖 702s 文稿），此处等比拉到配音长度。
+            # 配音时间轴对齐（voiceover 模式）与覆盖度兜底必须先于动画丰富与开场剥离：
+            # 否则覆盖度兜底替换 scenes = _scenes_from_script(...) 会把
+            # _enrich_scene_animations / _ensure_chart_coverage / _ensure_outro_animation
+            # 添加的动画标记全部清零。
             if video_mode == "voiceover":
                 scenes, _align_warning = _align_scene_durations(
                     scenes,
@@ -782,6 +782,14 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
                             f"分镜覆盖不足（{_cov * 100:.0f}%），已改用逐段切分"
                         ]
                         scenes = from_script
+
+            # 为缺少动画标记的场景调用 LLM 补充动画标记（不硬编码），供 AnimationAgent 创建动画
+            scenes = await self._enrich_scene_animations(scenes, context)
+            # 源头剥离开场动画标记（按视频类型分支）：知识类开场是口播引入，
+            # 动画用于中段论证/数据/对比；快节奏类型（kichiku_fastcut 等）开场允许动画。
+            scenes = self._strip_opening_animation_markers(
+                scenes, context.category_plugin_id
+            )
 
             # A-17：执行偏离规划 → plan_drift 留痕（JSONL + trace 事件；无 plan 时零变化）
             if plan is not None:
@@ -930,7 +938,7 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
 
     async def _annotate_segments(
         self, segments: list[str], system_prompt: str, context: AgentContext,
-        audio_duration_sec: float,
+        audio_duration_sec: float, *, extra_context: str = "",
     ) -> list[dict]:
         """逐段生成分镜：段落边界由代码定，模型只写 title/description/keywords/动画。
 
@@ -943,33 +951,36 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
         口播与时长由代码按字数分配（长段更长），不依赖任何兜底分支。
         """
         indexed = "\n".join(
-            f"{i}. {seg[:120]}{'…' if len(seg) > 120 else ''}"
+            f"{i}. {seg}"
             for i, seg in enumerate(segments)
         )
         user_prompt = (
             f"下面是文稿逐段切分后的 {len(segments)} 段（已编号）。"
             "请为**每一段**产出分镜标注，不要遗漏、不要合并、不要新增段号。\n"
             "返回 JSON 对象：{\"scenes\": [{\"index\": 0, \"title\": \"8-16 字标题\", "
-            "\"description\": \"画面描述，必须包含一个动画标记\", \"keywords\": [\"可检索关键词2-4个\"]}]}\n\n"
+            "\"description\": \"画面描述（仅在适合呈现数据对比、流程因果或核心金句时附带 1 个动画标记，普通口播叙述段落不要强行加动画）\", \"keywords\": [\"可检索关键词2-4个\"]}]}\n\n"
             f"## 文稿分段\n{indexed}"
         )
-        # 用**精简** system prompt：完整结构 prompt（动画指南 + 工具说明 + 类型规范）
-        # 太长，推理型模型会把预算全花在 reasoning 上、正文返回空
-        # （实测 result_keys=[]，原文预览为空串）。这里只留必要规范。
+        if extra_context and extra_context.strip():
+            user_prompt += "\n\n" + extra_context.strip()
         try:
             anim_guide = self._build_anim_guide()
         except Exception:  # noqa: BLE001 — 指南拿不到不影响标注
             anim_guide = ""
-        compact_system = (
-            "你是视频分镜标注助手。用户给你按段落切分好的文稿，你为每段写分镜标注：\n"
+        base_system = (system_prompt or "").strip()
+        annotation_rules = (
+            "## 逐段分镜标注模式要求\n"
+            "请严格遵循以上全部人设、视觉、简报、类型与风格约束，为每段文稿输出分镜标注：\n"
             "- title：8-16 字，概括该段论证任务\n"
-            "- description：1-3 句画面描述，**必须包含一个动画标记**"
-            "（【文字动画】名称：文字 或 【逻辑动画】mg_dynamic:{\"description\": \"...\", \"text\": \"A|B\"}）\n"
+            "- description：1-3 句画面描述；仅在适合呈现数据对比、流程因果、结构图解或核心金句时附带 1 个动画标记"
+            "（【文字动画】名称：文字 或 【逻辑动画】mg_dynamic:{\"description\": \"...\", \"text\": \"A|B\"}），"
+            "普通口播叙述段落不要强行加动画\n"
             "- keywords：2-4 个可检索的画面关键词\n"
-            "只输出 JSON 对象 {\"scenes\": [...]}，不要输出任何解释文字。\n"
+            "在本逐段标注模式下，只输出 JSON 对象 {\"scenes\": [...]}，不要输出任何解释文字。\n"
         )
+        compact_system = f"{base_system}\n\n{annotation_rules}" if base_system else annotation_rules
         if anim_guide:
-            compact_system += "\n## 可用动画（节选）\n" + anim_guide[:1500]
+            compact_system += "\n## 可用动画\n" + anim_guide
         try:
             result = await self.llm_call_with_retry(
                 lambda: self._llm.structured_output(
@@ -1166,7 +1177,7 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
         和 llm_mg 插件能力（通过 describe_llm_mg 工具动态获取）选择合适的动画标记。
         """
         import re
-        marker_re = re.compile(r"【(?:文字动画|逻辑动画|过渡动画|动画)】")
+        marker_re = re.compile(r"【(?:文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】")
         scenes_needing = [s for s in scenes if not marker_re.search(s.get("description", "") or "")]
         if not scenes_needing:
             self._ensure_chart_coverage(scenes, context.category_plugin_id)
@@ -1194,10 +1205,12 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
         except Exception as e:
             logger.debug("StructureAgent: 获取 llm_mg 模板失败: %s", e)
 
-        scenes_text = "\n".join(
-            f"场景{i}: 标题={s.get('title', '')} | 描述={s.get('description', '')}"
-            for i, s in enumerate(scenes)
-        )
+        def _scene_line(i: int, s: dict) -> str:
+            vo = str(s.get("voiceover_script") or s.get("text") or "").strip()
+            base = f"场景{i}: 标题={s.get('title', '')} | 描述={s.get('description', '')}"
+            return f"{base} | 口播={vo}" if vo else base
+
+        scenes_text = "\n".join(_scene_line(i, s) for i, s in enumerate(scenes))
         # PRD W4.4：提示词在 clipwright/prompts.py（build_anim_marker_*），此处只传运行时数据
         system_prompt = safe_builder("build_anim_marker_system")(anim_guide, mg_info)
         user_prompt = safe_builder("build_anim_marker_user")(len(scenes), scenes_text)
@@ -1343,7 +1356,9 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
 
     # 轮 93（批次 6）：片尾文字动画规则适用类型（有结构模板的内容类）
     _OUTRO_ANIMATION_CATEGORIES = {"knowledge_longform", "digital_review", "vlog_daily"}
-    _ANY_ANIMATION_MARKER_RE = re.compile(r"【(?:文字动画|逻辑动画|过渡动画|动画)】|mg_[a-z_]+")
+    _ANY_ANIMATION_MARKER_RE = re.compile(
+        r"【(?:文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】|mg_[a-z_]+"
+    )
 
     @classmethod
     def _ensure_outro_animation(cls, scenes: list[dict], category_plugin_id: str = "") -> int:
@@ -1367,7 +1382,25 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
         desc = (last.get("description") or "").strip()
         if cls._ANY_ANIMATION_MARKER_RE.search(desc):
             return -1
-        last["description"] = f"{desc} 【文字动画】text_fade_in".strip()
+
+        raw_title = str(last.get("title") or "").strip()
+        clean_title = re.sub(r"[\r\n【】：:]+", " ", raw_title).strip()
+        is_generic_title = bool(re.match(r"^(?:场景|段落)\s*\d*$", clean_title))
+        outro_text = ""
+        if clean_title and not is_generic_title:
+            outro_text = clean_title[:24].strip()
+        if not outro_text:
+            vo = str(last.get("voiceover_script") or last.get("text") or "").strip()
+            if vo:
+                first_clause = re.split(r"[。！？!?\r\n]+", vo)[0].strip()
+                first_clause = re.sub(r"[【】：:]+", " ", first_clause).strip()
+                outro_text = first_clause[:24].strip()
+        if not outro_text and clean_title:
+            outro_text = clean_title[:24].strip()
+        if not outro_text:
+            outro_text = "感谢观看"
+
+        last["description"] = f"{desc} 【文字动画】text_fade_in：{outro_text}".strip()
         logger.info(
             "StructureAgent: %s 类片尾规则生效——末场景补充收束文字动画",
             category_plugin_id,
@@ -1400,13 +1433,45 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
             category_plugin_id in _OPENING_ANIMATION_ALLOWED_PLUGIN_IDS,
         ):
             return scenes
+        import json
         import re
         if not scenes:
             return scenes
         opening = scenes[0]
         desc = opening.get("description", "") or ""
-        marker_re = re.compile(r"【(?:文字动画|逻辑动画|过渡动画|动画)】[^\n]*")
-        stripped = marker_re.sub("", desc).strip()
+        tag_re = re.compile(r"【(?:文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】")
+        out_parts: list[str] = []
+        pos = 0
+        decoder = json.JSONDecoder()
+        while pos < len(desc):
+            m = tag_re.search(desc, pos)
+            if not m:
+                out_parts.append(desc[pos:])
+                break
+            out_parts.append(desc[pos:m.start()])
+            tail = desc[m.end():]
+            # 检查标记后是否紧跟多行 JSON（如 mg_dynamic:{...}）
+            name_sep = re.match(r"([^：:—:\s【\r\n]+)(?:[ \t]*[：:—\-:][ \t]*)?", tail)
+            stripped_end = m.end()
+            if name_sep:
+                after_sep_start = m.end() + name_sep.end()
+                after_sep = desc[after_sep_start:]
+                if after_sep.startswith("{"):
+                    try:
+                        _, json_end = decoder.raw_decode(after_sep)
+                        stripped_end = after_sep_start + json_end
+                    except Exception:
+                        nl = desc.find("\n", m.end())
+                        stripped_end = nl if nl != -1 else len(desc)
+                else:
+                    nl = desc.find("\n", m.end())
+                    stripped_end = nl if nl != -1 else len(desc)
+            else:
+                nl = desc.find("\n", m.end())
+                stripped_end = nl if nl != -1 else len(desc)
+            pos = stripped_end
+
+        stripped = re.sub(r"[ \t]+", " ", "".join(out_parts)).strip()
         if stripped != desc:
             opening["description"] = stripped
             logger.info(
