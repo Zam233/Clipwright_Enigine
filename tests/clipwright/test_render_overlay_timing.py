@@ -117,7 +117,7 @@ class TestOverlayFilterString:
         fc = _filter_complex(_ffmpeg_call(calls))
         assert "enable='between(t,265,271)'" in fc
         assert "eof_action=pass" in fc
-        assert "format=yuva420p" in fc
+        assert "format=rgba" in fc
 
     def test_t_truncation_applied_when_overlay_longer(self, monkeypatch) -> None:
         """覆盖层超长时在 -i overlay 之前加 -t {dur} 截断（保留旧逻辑）。"""
