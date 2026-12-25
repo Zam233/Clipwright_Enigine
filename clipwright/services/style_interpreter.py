@@ -98,7 +98,11 @@ class StyleInterpreter:
         data: dict[str, Any], *, fallback: str | None = None,
     ) -> dict[str, Any]:
         """保持 font_color 与 text_color 双键同步（上游/下游读取口径兼容）。"""
-        tc = data.get("font_color") or data.get("text_color") or fallback
+        fc = data.get("font_color")
+        tc_raw = data.get("text_color")
+        fc_val = str(fc).strip() if fc is not None and str(fc).strip() != "" else None
+        tc_val = str(tc_raw).strip() if tc_raw is not None and str(tc_raw).strip() != "" else None
+        tc = fc_val or tc_val or fallback
         if tc:
             data["text_color"] = tc
             data["font_color"] = tc
@@ -171,7 +175,8 @@ class StyleInterpreter:
         palette = visual_config.get("palette", "")
         font_desc = visual_config.get("font", "")
         style_desc = visual_config.get("style_description", "")
-        tone = str((persona_context.get("identity") or {}).get("tone") or "")
+        _identity = persona_context.get("identity")
+        tone = str(_identity.get("tone") or "") if isinstance(_identity, dict) else ""
         vision_prompt = str(persona_context.get("vision_prompt") or "").strip()
 
         # 如果有精确的结构化字段且无自然语言/vision_prompt，直接返回（无需 LLM）
@@ -181,7 +186,11 @@ class StyleInterpreter:
             )
         )
         if has_exact and not style_desc and not palette and not vision_prompt:
-            tc = visual_config.get("font_color") or visual_config.get("text_color") or "#ffffff"
+            tc = (
+                str(visual_config.get("font_color") or "").strip()
+                or str(visual_config.get("text_color") or "").strip()
+                or "#ffffff"
+            )
             return {
                 "primary_color": visual_config.get("primary_color", "#4f8cff"),
                 "secondary_color": visual_config.get("secondary_color", "#ff6b6b"),
@@ -238,13 +247,36 @@ class StyleInterpreter:
             if resp.success and resp.content:
                 import json, re
                 content = re.sub(r"<think>.*?</think>", "", resp.content, flags=re.DOTALL).strip()
-                # 提取 JSON
-                json_match = re.search(r'\{.*\}', content, re.DOTALL)
-                if json_match:
-                    parsed = json.loads(json_match.group())
+                unclosed_think = "<think>" in content.lower()
+                if unclosed_think:
+                    # 若模型输出了未闭合的 <think>...，优先剥离含 <think> 的前导行或跳过其中的假 JSON
+                    think_idx = content.lower().find("<think>")
+                    nl_after = content.find("\n", think_idx)
+                    if nl_after != -1:
+                        content = content[nl_after + 1:].strip()
+                decoder = json.JSONDecoder()
+                parsed_dicts: list[dict[str, Any]] = []
+                scan_pos = 0
+                while scan_pos < len(content):
+                    brace = content.find("{", scan_pos)
+                    if brace == -1:
+                        break
+                    try:
+                        obj, end_off = decoder.raw_decode(content[brace:])
+                        if isinstance(obj, dict):
+                            parsed_dicts.append(obj)
+                        scan_pos = brace + max(1, end_off)
+                    except json.JSONDecodeError:
+                        scan_pos = brace + 1
+                parsed = (parsed_dicts[-1] if unclosed_think else parsed_dicts[0]) if parsed_dicts else None
+                if isinstance(parsed, dict):
                     logger.info("StyleInterpreter LLM: %s",
-                                parsed.get("reason", parsed.get("primary_color", ""))[:80])
-                    tc = parsed.get("text_color") or parsed.get("font_color") or "#ffffff"
+                                str(parsed.get("reason", parsed.get("primary_color", "")))[:80])
+                    tc = (
+                        str(parsed.get("text_color") or "").strip()
+                        or str(parsed.get("font_color") or "").strip()
+                        or "#ffffff"
+                    )
                     return {
                         "primary_color": parsed.get("primary_color", "#4f8cff"),
                         "secondary_color": parsed.get("secondary_color", "#ff6b6b"),
@@ -267,11 +299,11 @@ class StyleInterpreter:
     ) -> dict[str, Any]:
         """结构化字段覆盖 LLM/插件结果。"""
         visual_config = visual_config or {}
-        tc_override = (
-            visual_config.get("font_color")
-            if visual_config.get("font_color") is not None
-            else visual_config.get("text_color")
-        )
+        fc = visual_config.get("font_color")
+        tc = visual_config.get("text_color")
+        fc_valid = fc if (fc is not None and str(fc).strip() != "") else None
+        tc_valid = tc if (tc is not None and str(tc).strip() != "") else None
+        tc_override = fc_valid if fc_valid is not None else tc_valid
         overrides = {
             "primary_color": visual_config.get("primary_color"),
             "secondary_color": visual_config.get("secondary_color"),
