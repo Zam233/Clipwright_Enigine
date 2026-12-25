@@ -293,6 +293,7 @@ async def test_response_format_json_object_reaches_llm_generate(monkeypatch) -> 
     monkeypatch.setattr(base_mod, "llm_capabilities", lambda _impl, _model="": SimpleNamespace(json_mode=True))
 
     llm = _CaptureLLM([_valid_mg(3.0)])
+    llm.provider = "openai"
     g = _make_gen(llm)
     res = await g.generate(description="json_mode 开启", text_content="标题", duration_s=3.0, persist=False)
     assert res["success"] is True
@@ -301,6 +302,7 @@ async def test_response_format_json_object_reaches_llm_generate(monkeypatch) -> 
 
     monkeypatch.setattr(base_mod, "llm_capabilities", lambda _impl, _model="": SimpleNamespace(json_mode=False))
     llm_off = _CaptureLLM([_valid_mg(3.0)])
+    llm_off.provider = "openai"
     g_off = _make_gen(llm_off)
     res_off = await g_off.generate(description="json_mode 关闭", text_content="标题", duration_s=3.0, persist=False)
     assert res_off["success"] is True
@@ -318,6 +320,7 @@ async def test_llm_repair_applies_persona_font_override() -> None:
 
     llm = _CaptureLLM([invalid_first, repaired_second])
     g = _make_gen(llm)
+    g._config["generation"]["lint_gate"] = False
     res = await g.generate(
         description="llm_repair 字体覆盖测试",
         text_content="主标题",
