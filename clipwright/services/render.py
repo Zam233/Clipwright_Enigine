@@ -15,6 +15,7 @@ import asyncio
 import contextvars
 import functools
 import hashlib
+import math
 import os
 import json
 import re
@@ -709,21 +710,60 @@ def _fmt_sec(v: float) -> str:
 # 起点正是要跟音频/字幕逐段比较的值。
 
 
+_NO_XFADE_TRANSITIONS = frozenset({"", "none", "hard_cut", "cut"})
+
+
+def _segment_xfade_duration_sec(seg: dict | None) -> float:
+    """统一的片段边界 xfade 有效时长（秒）。
+
+    - 显式声明了活跃转场（`transition_in` 非 None/""/"none"/"hard_cut"/"cut"）且
+      `transition_duration_sec` 为 None 或非法时，与 `_has_active_xfade` / `_concat_xfade_parallel`
+      一致默认 0.4s；
+    - 未声明 `transition_in`（历史单测夹具仅传数值 `transition_duration_sec`）时，仅采纳合法正数值；
+    - 时长 < 0.2s 按硬切处理，返回 0.0s（不产生时间前移或时长侵蚀）。
+    """
+    if not isinstance(seg, dict):
+        return 0.0
+    tt = seg.get("transition_in")
+    tt_norm = str(tt).strip().lower() if tt is not None else ""
+    if tt_norm in _NO_XFADE_TRANSITIONS:
+        if tt is None or tt_norm == "":
+            raw_td = seg.get("transition_duration_sec", 0.0)
+            if raw_td is None:
+                return 0.0
+            try:
+                td = float(raw_td)
+            except (TypeError, ValueError):
+                return 0.0
+            return td if (math.isfinite(td) and td >= 0.2) else 0.0
+        return 0.0
+    raw_td = seg.get("transition_duration_sec", 0.4)
+    if raw_td is None:
+        td = 0.4
+    else:
+        try:
+            td = float(raw_td)
+        except (TypeError, ValueError):
+            td = 0.4
+    if not math.isfinite(td):
+        td = 0.4
+    return td if td >= 0.2 else 0.0
+
+
 def transition_shift_ticks(video_segments: list[dict]) -> list[int]:
     """每个片段之前累计的转场漂移（tick 整数）。
 
     `shifts[i]` = 第 i 段起点之前所有转场的时长之和（包含第 i 段自身开头的 `transition_in`，
-    因为第 i 段的 xfade 在第 i-1 段末尾提前开始）。非法/缺失时长或 `hard_cut` 按 0 计。
+    因为第 i 段的 xfade 在第 i-1 段末尾提前开始）。非法/缺失时长、`hard_cut`/`none`/`cut`
+    以及 `< 0.2s` 短转场按 0 计；活跃转场缺省时长默认 0.4s。
     """
     shifts: list[int] = []
     cumulative = 0
     for index, seg in enumerate(video_segments or []):
-        if index > 0 and (seg or {}).get("transition_in") != "hard_cut":
-            try:
-                duration = max(0.0, float((seg or {}).get("transition_duration_sec", 0) or 0))
-            except (TypeError, ValueError):
-                duration = 0.0
-            cumulative += seconds_to_ticks(duration)
+        if index > 0:
+            duration = _segment_xfade_duration_sec(seg)
+            if duration > 0.0:
+                cumulative += seconds_to_ticks(duration)
         shifts.append(cumulative)
     return shifts
 
@@ -752,20 +792,15 @@ def _plan_gap_filled_segments(video_segments: list[dict]) -> list[tuple[int | No
 
 
 def _has_active_xfade(video_segments: list[dict]) -> bool:
-    """至少 2 个有效片段且存在合法转场（td >= 0.2 且非 hard_cut）时启用 xfade。"""
+    """至少 2 个有效片段且存在合法转场（td >= 0.2 且非 hard_cut/none/cut）时启用 xfade。"""
     if len(video_segments or []) < 2:
         return False
     for i in range(1, len(video_segments)):
         seg = video_segments[i] or {}
-        tt = seg.get("transition_in")
-        if not tt or tt == "hard_cut":
+        tt_norm = str(seg.get("transition_in") or "").strip().lower()
+        if tt_norm in _NO_XFADE_TRANSITIONS:
             continue
-        try:
-            raw_td = seg.get("transition_duration_sec", 0.4)
-            td = 0.4 if raw_td is None else float(raw_td)
-        except (TypeError, ValueError):
-            td = 0.4
-        if td >= 0.2:
+        if _segment_xfade_duration_sec(seg) >= 0.2:
             return True
     return False
 
@@ -2459,10 +2494,7 @@ class RenderService:
         erosion = 0.0
         if transitions_applied and video_segments:
             for seg in video_segments[1:]:
-                try:
-                    erosion += max(0.0, float(seg.get("transition_duration_sec", 0) or 0))
-                except (TypeError, ValueError, AttributeError):
-                    continue
+                erosion += _segment_xfade_duration_sec(seg)
         return max(0.0, base - erosion)
 
     @staticmethod
@@ -2645,7 +2677,7 @@ class RenderService:
 
         if len(trimmed) == 1:
             f = str(self._work_dir / f"concat.{_current_ext()}"); shutil.copy2(trimmed[0], f); return f
-        has_trans = any(segments[i].get("transition_in") for i in range(len(segments)) if i > 0)
+        has_trans = _has_active_xfade(segments)
         if not has_trans:
             # V1 规则 2：无转场 → 优先无损流拷贝拼接（省一代编码 + 一次全片重编码）；
             # 参数不一致或失败自动落到下面的 filter 拼接
@@ -2718,25 +2750,26 @@ class RenderService:
         items: list[dict] = []
         for i, p in enumerate(trimmed):
             tt_raw = segments[i].get("transition_in", "fade") if i < len(segments) else "fade"
+            tt_norm = str(tt_raw or "").strip().lower()
             # 精确集合校验——原 regex 形状校验放行任意合法形状名（如 LLM
             # 语义名 crossfade/zoom_in），ffmpeg EINVAL 后 _xfade_pair 静默回退
             # 硬切，LLM 转场决策从未生效；非法名降级 fade 并记录
-            if not tt_raw or tt_raw == "hard_cut":
+            if tt_norm in _NO_XFADE_TRANSITIONS:
                 tt = "fade"
             elif str(tt_raw) in XFADE_VALUES:
                 tt = str(tt_raw)
             else:
                 self._final_ffmpeg_log.append(f"transition({str(tt_raw)[:40]!r}) 不在 xfade 白名单，降级 fade")
                 tt = "fade"
-            try:
-                td = float(segments[i].get("transition_duration_sec", 0.4) if i < len(segments) else 0.4)
-            except (TypeError, ValueError):
-                td = 0.4
+            if tt_norm in _NO_XFADE_TRANSITIONS:
+                td = 0.0
+            else:
+                td = _segment_xfade_duration_sec(segments[i]) if i < len(segments) else 0.4
             items.append({
                 "path": p,
                 "acc": _get_actual_duration(p),
                 "tt": tt,
-                "td": max(0.0, min(td, 60.0)) if tt_raw and tt_raw != "hard_cut" else 0.0,
+                "td": max(0.0, min(td, 60.0)),
             })
 
         round_no = 0
