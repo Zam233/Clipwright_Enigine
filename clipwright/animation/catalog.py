@@ -194,15 +194,81 @@ class AnimationCatalog:
     }
 
     @staticmethod
-    def resolve_marker(marker_text: str) -> dict[str, Any]:
+    def resolve_marker(marker_text: str, expected_type: str = "") -> dict[str, Any]:
         """将标记文字解析为 {type, anim_id, name}。
 
         支持模糊匹配：精确 name → 别名 → 包含匹配 → id 匹配。
+        若传入 expected_type（"text" | "logic" | "transition"），
+        仅在对应类别中匹配且未命中时回落到同类别默认动画（避免逻辑/转场动画被
+        强行改写为 text_fade_in）。
         """
+        marker_text = (marker_text or "").strip()
+
         # 0. 特殊标记优先匹配 — mg_dynamic 触发 LLM 动态 MG 引擎
         if marker_text == "mg_dynamic":
             return {"type": "logic", "anim_id": "mg_dynamic", "name": "LLM 动态 MG"}
 
+        def _search_in_type(target_type: str) -> dict[str, Any] | None:
+            if target_type == "text":
+                anims = AnimationCatalog.get_text_animations()
+            elif target_type == "logic":
+                anims = AnimationCatalog.get_logic_animations()
+            elif target_type == "transition":
+                anims = AnimationCatalog.get_transition_animations()
+            else:
+                return None
+
+            # 1. 精确 name
+            for a in anims:
+                if a["name"] == marker_text:
+                    return {"type": target_type, "anim_id": a["id"], "name": a["name"]}
+
+            # 2. 别名
+            alias = AnimationCatalog._MARKER_ALIASES.get(marker_text)
+            if alias and alias[1] == target_type:
+                anim_id, anim_type = alias
+                for a in anims:
+                    if a["id"] == anim_id:
+                        return {"type": anim_type, "anim_id": anim_id, "name": a["name"]}
+                logger.warning(
+                    "AnimationCatalog: 别名 '%s' 指向未注册动画 '%s', 使用 keyframes 兜底",
+                    marker_text, anim_id,
+                )
+                return {"type": anim_type, "anim_id": anim_id, "name": marker_text}
+
+            # 3. 包含匹配
+            if marker_text:
+                for a in anims:
+                    if a["name"] in marker_text or marker_text in a["name"]:
+                        return {"type": target_type, "anim_id": a["id"], "name": a["name"]}
+
+            # 4. id 匹配
+            for a in anims:
+                if a["id"] == marker_text:
+                    return {"type": target_type, "anim_id": a["id"], "name": a["name"]}
+
+            return None
+
+        if expected_type in ("text", "logic", "transition"):
+            matched = _search_in_type(expected_type)
+            if matched is not None:
+                return matched
+            if expected_type == "logic":
+                logger.warning(
+                    "AnimationCatalog: 未匹配逻辑动画 '%s', 回退到 mg_dynamic",
+                    marker_text,
+                )
+                return {"type": "logic", "anim_id": "mg_dynamic", "name": "LLM 动态 MG"}
+            if expected_type == "transition":
+                logger.warning(
+                    "AnimationCatalog: 未匹配转场动画 '%s', 回退到 crossfade",
+                    marker_text,
+                )
+                return {"type": "transition", "anim_id": "crossfade", "name": "淡入淡出"}
+            logger.warning("AnimationCatalog: 未匹配文字动画 '%s', 回退到淡入", marker_text)
+            return {"type": "text", "anim_id": "text_fade_in", "name": "淡入"}
+
+        # expected_type == ""（如旧格式 【动画】 或外部直接调用）：保持原有跨类查找顺序
         # 1. 精确 name 匹配（文字/屏上 → 逻辑 → 转场）
         for a in AnimationCatalog.get_text_animations():
             if a["name"] == marker_text:
@@ -230,15 +296,16 @@ class AnimationCatalog:
             return {"type": anim_type, "anim_id": anim_id, "name": marker_text}
 
         # 3. 包含匹配（处理 LLM 加括号/后缀的情况如 "淡入(发光)"）
-        for a in AnimationCatalog.get_text_animations():
-            if a["name"] in marker_text or marker_text in a["name"]:
-                return {"type": "text", "anim_id": a["id"], "name": a["name"]}
-        for a in AnimationCatalog.get_logic_animations():
-            if a["name"] in marker_text or marker_text in a["name"]:
-                return {"type": "logic", "anim_id": a["id"], "name": a["name"]}
-        for a in AnimationCatalog.get_transition_animations():
-            if a["name"] in marker_text or marker_text in a["name"]:
-                return {"type": "transition", "anim_id": a["id"], "name": a["name"]}
+        if marker_text:
+            for a in AnimationCatalog.get_text_animations():
+                if a["name"] in marker_text or marker_text in a["name"]:
+                    return {"type": "text", "anim_id": a["id"], "name": a["name"]}
+            for a in AnimationCatalog.get_logic_animations():
+                if a["name"] in marker_text or marker_text in a["name"]:
+                    return {"type": "logic", "anim_id": a["id"], "name": a["name"]}
+            for a in AnimationCatalog.get_transition_animations():
+                if a["name"] in marker_text or marker_text in a["name"]:
+                    return {"type": "transition", "anim_id": a["id"], "name": a["name"]}
 
         # 4. id 匹配
         for a in AnimationCatalog.get_text_animations():
@@ -257,98 +324,131 @@ class AnimationCatalog:
 
     @staticmethod
     def parse_marker_from_description(desc: str) -> list[dict[str, Any]]:
-        """从场景描述中解析所有的动画标记。
+        """从场景描述中解析所有的动画标记（按出现顺序从左到右扫描）。
 
         支持格式:
         - 【文字动画】淡入：要显示的文字
         - 【文字动画】打字 — 引言
         - 【逻辑动画】箭头：A→B→C
-        - 【转场动画】淡入淡出（创建过渡转场）
-        - 【过渡动画】淡入淡出（同 【转场动画】，兼容）
+        - 【逻辑动画】mg_dynamic:{"description":"...","text":"A|B"}（支持多行 JSON 与尾随标点）
+        - 【转场动画】淡入淡出 / 【过渡动画】淡入淡出 / 【转场】左推
         - 【动画】淡入（向后兼容）
 
         Returns:
             [{"type": "text", "anim_id": "text_fade_in", "name": "淡入",
-              "text": "要显示的文字", "full_match": "【文字动画】淡入：..."}, ...]
+              "text": "要显示的文字", "full_match": "【文字动画】淡入"}, ...]
         """
+        import json as _json
         import re
-        results = []
 
-        def _extract(match: re.Match, forced_type: str = "") -> dict | None:
-            """从正则匹配中提取动画标记信息。"""
-            name = match.group(1)
-            after = desc[match.end():].strip()
-            # 提取文字内容（冒号/em dash 后面的就是文字）
-            text = ""
-            for sep in re.findall(r'^[：:—\-]\s*(.*)', after):
-                text = sep.strip()
+        if not desc or not isinstance(desc, str):
+            return []
+
+        tag_re = re.compile(
+            r'【(文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】([^：:—\-:\s【\r\n]+)'
+        )
+        next_tag_re = re.compile(
+            r'【(?:文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】'
+        )
+        tag_to_type = {
+            "文字动画": "text",
+            "逻辑动画": "logic",
+            "转场动画": "transition",
+            "过渡动画": "transition",
+            "转场": "transition",
+            "动画": "",
+        }
+        decoder = _json.JSONDecoder()
+        results: list[dict[str, Any]] = []
+        pos = 0
+
+        while pos < len(desc):
+            m = tag_re.search(desc, pos)
+            if not m:
                 break
-            if not text:
-                # 尝试取到第一个标点或句号
-                text_match = re.match(r'^(\S+)\s*', after)
-                if text_match:
-                    text = text_match.group(1)
 
-            # JSON payload 提取：structure_agent 会写入
-            # 【逻辑动画】mg_dynamic:{"description":"...","text":"A|B","style":"..."}
-            # 此时 text 是整个 JSON 串，必须解析出结构化字段，
-            # 否则 JSON 片段会被当作屏上大字渲染。
-            if text.strip().startswith("{"):
-                import json as _json
-                try:
-                    payload = _json.loads(text.strip())
-                except Exception:
-                    payload = None
-                if isinstance(payload, dict):
-                    info = AnimationCatalog.resolve_marker(name)
-                    if forced_type:
-                        info["type"] = forced_type
-                    payload_text = payload.get("text", "") or ""
-                    payload_desc = payload.get("description", "") or ""
-                    if payload_text:
-                        info["text"] = payload_text
-                    elif payload_desc:
-                        # 无 text 字段 → 回退到 description（截断），绝不保留原始 JSON
-                        info["text"] = payload_desc[:50]
-                    info["description"] = payload_desc
-                    info["style"] = payload.get("style", "") or ""
-                    info["payload"] = payload
-                    info["full_match"] = match.group(0)
-                    return info
+            tag_kind = m.group(1)
+            name = m.group(2).strip()
+            forced_type = tag_to_type.get(tag_kind, "")
+            tail = desc[m.end():]
+            next_pos = m.end()
+            text = ""
 
-            info = AnimationCatalog.resolve_marker(name)
+            sep_m = re.match(r'^[ \t]*([：:—\-:])[ \t]*', tail)
+            if sep_m:
+                after_sep_start = m.end() + sep_m.end()
+                after_sep = desc[after_sep_start:]
+                if after_sep.startswith("{"):
+                    try:
+                        payload, json_end = decoder.raw_decode(after_sep)
+                    except Exception:
+                        payload = None
+                        json_end = 0
+                    if isinstance(payload, dict):
+                        info = AnimationCatalog.resolve_marker(
+                            name, expected_type=forced_type
+                        )
+                        if forced_type:
+                            info["type"] = forced_type
+                        payload_text = payload.get("text", "") or ""
+                        payload_desc = payload.get("description", "") or ""
+                        if payload_text:
+                            info["text"] = payload_text
+                        elif payload_desc:
+                            # 无 text 字段 → 回退到 description（截断），绝不保留原始 JSON
+                            info["text"] = payload_desc[:50]
+                        info["description"] = payload_desc
+                        info["style"] = payload.get("style", "") or ""
+                        info["payload"] = payload
+                        if "data" in payload:
+                            info["data"] = payload["data"]
+                        info["full_match"] = m.group(0)
+                        results.append(info)
+                        pos = after_sep_start + json_end
+                        continue
+
+                    # 损坏的 JSON：不得吞掉后续标记或把原始 { 片段泄露为屏上文字
+                    bound_candidates: list[int] = []
+                    nt = next_tag_re.search(after_sep)
+                    if nt:
+                        bound_candidates.append(nt.start())
+                    nl_m = re.search(r'\r?\n', after_sep)
+                    if nl_m:
+                        bound_candidates.append(nl_m.start())
+                    end_idx = min(bound_candidates) if bound_candidates else len(after_sep)
+                    next_pos = after_sep_start + end_idx
+                else:
+                    bound_candidates = []
+                    nt = next_tag_re.search(after_sep)
+                    if nt:
+                        bound_candidates.append(nt.start())
+                    nl_m = re.search(r'\r?\n', after_sep)
+                    if nl_m:
+                        bound_candidates.append(nl_m.start())
+                    end_idx = min(bound_candidates) if bound_candidates else len(after_sep)
+                    text = after_sep[:end_idx].strip()
+                    next_pos = after_sep_start + end_idx
+            else:
+                ws_m = re.match(r'^[ \t]+(\S+)', tail)
+                if ws_m:
+                    token = ws_m.group(1)
+                    if not next_tag_re.match(token) and not token.startswith("{"):
+                        nt_in_tok = next_tag_re.search(token)
+                        if nt_in_tok:
+                            text = token[:nt_in_tok.start()].strip()
+                            next_pos = m.end() + ws_m.start(1) + nt_in_tok.start()
+                        else:
+                            text = token.strip()
+                            next_pos = m.end() + ws_m.end()
+
+            info = AnimationCatalog.resolve_marker(name, expected_type=forced_type)
             if forced_type:
                 info["type"] = forced_type
             if text:
                 info["text"] = text
-            info["full_match"] = match.group(0)
-            return info
-
-        # 1. 【文字动画】xxx
-        # 注意：动画名后面紧跟 ：或 — 或空白表示文字内容开始
-        for m in re.finditer(r'【文字动画】([^：:—\s]+)', desc):
-            info = _extract(m, "text")
-            if info:
-                results.append(info)
-
-        # 2. 【逻辑动画】xxx
-        for m in re.finditer(r'【逻辑动画】([^：:—\s]+)', desc):
-            info = _extract(m, "logic")
-            if info:
-                results.append(info)
-
-        # 3. 【转场动画】xxx / 【过渡动画】xxx（过渡转场，如 淡入淡出/左推/黑场过渡）
-        for m in re.finditer(r'【(?:转场动画|过渡动画)】([^：:—\s]+)', desc):
-            info = _extract(m, "transition")
-            if info:
-                results.append(info)
-
-        # 4. 【动画】xxx（向后兼容）
-        if not results:
-            for m in re.finditer(r'【动画】([^：:—\s]+)', desc):
-                info = _extract(m)
-                if info:
-                    results.append(info)
+            info["full_match"] = m.group(0)
+            results.append(info)
+            pos = max(next_pos, m.end())
 
         return results
 
@@ -486,29 +586,29 @@ class AnimationCatalog:
         "slide_up_in": {
             "class": "hf-slide-up-in",
             "keyframes": ("@keyframes hf-slide-up-in { 0% { opacity: 0; "
-                          "transform: translateY(60px); } "
-                          "100% { opacity: 1; transform: translateY(0); } }"),
+                          "transform: translate(-50%,-50%) translateY(60px); } "
+                          "100% { opacity: 1; transform: translate(-50%,-50%) translateY(0); } }"),
             "duration": 0.6, "easing": "ease-out-cubic",
         },
         "slide_down_out": {
             "class": "hf-slide-down-out",
             "keyframes": ("@keyframes hf-slide-down-out { 0% { opacity: 1; "
-                          "transform: translateY(0); } "
-                          "100% { opacity: 0; transform: translateY(60px); } }"),
+                          "transform: translate(-50%,-50%) translateY(0); } "
+                          "100% { opacity: 0; transform: translate(-50%,-50%) translateY(60px); } }"),
             "duration": 0.5, "easing": "ease-in-cubic",
         },
         "slide_left_in": {
             "class": "hf-slide-left-in",
             "keyframes": ("@keyframes hf-slide-left-in { 0% { opacity: 0; "
-                          "transform: translateX(-80px); } "
-                          "100% { opacity: 1; transform: translateX(0); } }"),
+                          "transform: translate(-50%,-50%) translateX(-80px); } "
+                          "100% { opacity: 1; transform: translate(-50%,-50%) translateX(0); } }"),
             "duration": 0.5, "easing": "ease-out-cubic",
         },
         "scale_in": {
             "class": "hf-scale-in",
             "keyframes": ("@keyframes hf-scale-in { 0% { opacity: 0; "
-                          "transform: scale(0.5); } "
-                          "100% { opacity: 1; transform: scale(1); } }"),
+                          "transform: translate(-50%,-50%) scale(0.5); } "
+                          "100% { opacity: 1; transform: translate(-50%,-50%) scale(1); } }"),
             "duration": 0.4, "easing": "ease-out-quad",
         },
         "typewriter": {
@@ -523,42 +623,42 @@ class AnimationCatalog:
         },
         "text_slide_up": {
             "class": "hf-slide-up",
-            "keyframes": "@keyframes hf-slide-up { 0% { opacity: 0; transform: translateY(30px); } 100% { opacity: 1; transform: translateY(0); } }",
+            "keyframes": "@keyframes hf-slide-up { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(30px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "slide_up": {
             "class": "hf-slide-up",
-            "keyframes": "@keyframes hf-slide-up { 0% { opacity: 0; transform: translateY(30px); } 100% { opacity: 1; transform: translateY(0); } }",
+            "keyframes": "@keyframes hf-slide-up { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(30px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "slide_down": {
             "class": "hf-slide-down",
-            "keyframes": "@keyframes hf-slide-down { 0% { opacity: 0; transform: translateY(-30px); } 100% { opacity: 1; transform: translateY(0); } }",
+            "keyframes": "@keyframes hf-slide-down { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(-30px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "slide_left": {
             "class": "hf-slide-left",
-            "keyframes": "@keyframes hf-slide-left { 0% { opacity: 0; transform: translateX(50px); } 100% { opacity: 1; transform: translateX(0); } }",
+            "keyframes": "@keyframes hf-slide-left { 0% { opacity: 0; transform: translate(-50%,-50%) translateX(50px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateX(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "slide_right": {
             "class": "hf-slide-right",
-            "keyframes": "@keyframes hf-slide-right { 0% { opacity: 0; transform: translateX(-50px); } 100% { opacity: 1; transform: translateX(0); } }",
+            "keyframes": "@keyframes hf-slide-right { 0% { opacity: 0; transform: translate(-50%,-50%) translateX(-50px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateX(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "zoom_in": {
             "class": "hf-zoom-in",
-            "keyframes": "@keyframes hf-zoom-in { 0% { opacity: 0; transform: scale(0.5); } 100% { opacity: 1; transform: scale(1); } }",
+            "keyframes": "@keyframes hf-zoom-in { 0% { opacity: 0; transform: translate(-50%,-50%) scale(0.5); } 100% { opacity: 1; transform: translate(-50%,-50%) scale(1); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "scale_bounce": {
             "class": "hf-scale-bounce",
-            "keyframes": "@keyframes hf-scale-bounce { 0% { opacity: 0; transform: scale(0); } 50% { opacity: 1; transform: scale(1.15); } 80% { transform: scale(0.95); } 100% { opacity: 1; transform: scale(1); } }",
+            "keyframes": "@keyframes hf-scale-bounce { 0% { opacity: 0; transform: translate(-50%,-50%) scale(0); } 50% { opacity: 1; transform: translate(-50%,-50%) scale(1.15); } 80% { transform: translate(-50%,-50%) scale(0.95); } 100% { opacity: 1; transform: translate(-50%,-50%) scale(1); } }",
             "duration": 1.0, "easing": "ease-out",
         },
         "rotate_in": {
             "class": "hf-rotate-in",
-            "keyframes": "@keyframes hf-rotate-in { 0% { opacity: 0; transform: rotate(-45deg); } 100% { opacity: 1; transform: rotate(0); } }",
+            "keyframes": "@keyframes hf-rotate-in { 0% { opacity: 0; transform: translate(-50%,-50%) rotate(-45deg); } 100% { opacity: 1; transform: translate(-50%,-50%) rotate(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "blur_in": {
@@ -568,12 +668,12 @@ class AnimationCatalog:
         },
         "shake": {
             "class": "hf-shake",
-            "keyframes": "@keyframes hf-shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-4px); } 40% { transform: translateX(4px); } 60% { transform: translateX(-2px); } 80% { transform: translateX(0); } }",
+            "keyframes": "@keyframes hf-shake { 0%, 100% { transform: translate(-50%,-50%) translateX(0); } 20% { transform: translate(-50%,-50%) translateX(-4px); } 40% { transform: translate(-50%,-50%) translateX(4px); } 60% { transform: translate(-50%,-50%) translateX(-2px); } 80% { transform: translate(-50%,-50%) translateX(0); } }",
             "duration": 0.4, "easing": "ease-in-out",
         },
         "pulse": {
             "class": "hf-pulse",
-            "keyframes": "@keyframes hf-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.8; transform: scale(1.2); } }",
+            "keyframes": "@keyframes hf-pulse { 0%, 100% { opacity: 1; transform: translate(-50%,-50%) scale(1); } 50% { opacity: 0.8; transform: translate(-50%,-50%) scale(1.2); } }",
             "duration": 0.6, "easing": "ease-in-out",
         },
         "highlight_flash": {
@@ -590,34 +690,34 @@ class AnimationCatalog:
         # hf-spotlight — 径向聚光 + scale 1→1.05 落定 hold
         "spotlight": {
             "class": "hf-spotlight",
-            "keyframes": "@keyframes hf-spotlight { 0% { opacity: 0; transform: scale(1); } 35% { opacity: 1; transform: scale(1.05); filter: brightness(1.6); } 100% { opacity: 1; transform: scale(1.05); filter: brightness(1); } }",
+            "keyframes": "@keyframes hf-spotlight { 0% { opacity: 0; transform: translate(-50%,-50%) scale(1); } 35% { opacity: 1; transform: translate(-50%,-50%) scale(1.05); filter: brightness(1.6); } 100% { opacity: 1; transform: translate(-50%,-50%) scale(1.05); filter: brightness(1); } }",
             "duration": 0.8, "easing": "ease-out",
         },
         "mg_spotlight_hero_card": {
             "class": "hf-spotlight",
-            "keyframes": "@keyframes hf-spotlight { 0% { opacity: 0; transform: scale(1); } 35% { opacity: 1; transform: scale(1.05); filter: brightness(1.6); } 100% { opacity: 1; transform: scale(1.05); filter: brightness(1); } }",
+            "keyframes": "@keyframes hf-spotlight { 0% { opacity: 0; transform: translate(-50%,-50%) scale(1); } 35% { opacity: 1; transform: translate(-50%,-50%) scale(1.05); filter: brightness(1.6); } 100% { opacity: 1; transform: translate(-50%,-50%) scale(1.05); filter: brightness(1); } }",
             "duration": 0.8, "easing": "ease-out",
         },
         # hf-row-stagger — 多元素错峰 0.25s
         "row_stagger": {
             "class": "hf-row-stagger",
-            "keyframes": "@keyframes hf-row-stagger { 0% { opacity: 0; transform: translateY(24px); } 100% { opacity: 1; transform: translateY(0); } }",
+            "keyframes": "@keyframes hf-row-stagger { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(24px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0); } }",
             "duration": 0.25, "easing": "ease-out",
         },
         "mg_row_embed": {
             "class": "hf-row-stagger",
-            "keyframes": "@keyframes hf-row-stagger { 0% { opacity: 0; transform: translateY(24px); } 100% { opacity: 1; transform: translateY(0); } }",
+            "keyframes": "@keyframes hf-row-stagger { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(24px); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0); } }",
             "duration": 0.25, "easing": "ease-out",
         },
         # hf-deal-in — translate/rotate 翻入 + ease-out
         "deal_in": {
             "class": "hf-deal-in",
-            "keyframes": "@keyframes hf-deal-in { 0% { opacity: 0; transform: translateY(60px) rotate(10deg); } 100% { opacity: 1; transform: translateY(0) rotate(0); } }",
+            "keyframes": "@keyframes hf-deal-in { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(60px) rotate(10deg); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0) rotate(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
         "mg_deck_deal_flyin": {
             "class": "hf-deal-in",
-            "keyframes": "@keyframes hf-deal-in { 0% { opacity: 0; transform: translateY(60px) rotate(10deg); } 100% { opacity: 1; transform: translateY(0) rotate(0); } }",
+            "keyframes": "@keyframes hf-deal-in { 0% { opacity: 0; transform: translate(-50%,-50%) translateY(60px) rotate(10deg); } 100% { opacity: 1; transform: translate(-50%,-50%) translateY(0) rotate(0); } }",
             "duration": 0.5, "easing": "ease-out",
         },
     }
