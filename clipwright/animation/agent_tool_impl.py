@@ -203,17 +203,17 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
     if hp is None or not html_path or not hp.is_file():
         return {"success": False, "frames": [], "error": "html_path 不存在或未提供"}
 
-    head = ""
+    html_text = ""
     try:
-        head = hp.read_text(encoding="utf-8", errors="ignore")[:8192]
+        html_text = hp.read_text(encoding="utf-8", errors="ignore")
     except Exception:
-        head = ""
+        html_text = ""
 
     raw_dur = duration_sec if duration_sec is not None else (
         duration_s if duration_s is not None else (mg_def or {}).get("duration_sec")
     )
     if raw_dur is None:
-        md = re.search(r'data-duration=["\']([0-9.]+)["\']', head)
+        md = re.search(r'data-duration=["\']([0-9.]+)["\']', html_text)
         if md:
             try:
                 raw_dur = float(md.group(1))
@@ -227,10 +227,10 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
     eff_w = int(width or (mg_def or {}).get("width") or 0)
     eff_h = int(height or (mg_def or {}).get("height") or 0)
     if not eff_w:
-        mw = re.search(r'data-width=["\'](\d+)["\']', head)
+        mw = re.search(r'data-width=["\'](\d+)["\']', html_text)
         eff_w = int(mw.group(1)) if mw else 1920
     if not eff_h:
-        mh = re.search(r'data-height=["\'](\d+)["\']', head)
+        mh = re.search(r'data-height=["\'](\d+)["\']', html_text)
         eff_h = int(mh.group(1)) if mh else 1080
 
     if times is None:
