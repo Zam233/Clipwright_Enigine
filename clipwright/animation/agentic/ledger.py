@@ -63,75 +63,84 @@ class FailureLedger:
             )
 
     def clear_resolved(self) -> int:
-        """剪除已被后续证据消解的历史失败记录，保留仍未解决的记录。"""
-        active_keys = set()
-        for f in self.unresolved():
-            active_keys.add(f.fingerprint())
-        if not active_keys:
+        """剪除已被后续证据消解的历史失败记录，保留仍未解决的记录及其必要消解链。"""
+        active, edges = self._replay()
+        if not active:
             removed = len(self.observations)
             self.observations.clear()
             return removed
-        kept: list[Any] = []
-        removed = 0
-        for obs in self.observations:
-            tool, _data, failures, _is_ok = _obs_fields(obs)
-            if tool == "_resolve":
-                removed += 1
-                continue
-            if any(f.severity == "blocking" and f.fingerprint() in active_keys for f in failures):
-                kept.append(obs)
-            else:
-                removed += 1
-        self.observations = kept
-        return removed
+        kept_indices = {e[3] for e in active}
+        changed = True
+        while changed:
+            changed = False
+            for resolver_idx, removed_origin_idx in edges:
+                if removed_origin_idx in kept_indices and resolver_idx not in kept_indices:
+                    kept_indices.add(resolver_idx)
+                    changed = True
+        old_len = len(self.observations)
+        self.observations = [
+            obs for idx, obs in enumerate(self.observations) if idx in kept_indices
+        ]
+        return old_len - len(self.observations)
 
-    def unresolved(self) -> list[Failure]:
-        # Active entries: list of (entry_sha, entry_tool, Failure)
-        active: list[tuple[str, str, Failure]] = []
+    def _replay(self) -> tuple[list[tuple[str, str, Failure, int]], list[tuple[int, int]]]:
+        # Active entries: list of (entry_sha, entry_tool, Failure, origin_obs_idx)
+        active: list[tuple[str, str, Failure, int]] = []
+        edges: list[tuple[int, int]] = []
 
-        for obs in self.observations:
+        def _prune(obs_idx: int, drop_pred) -> None:
+            nonlocal active
+            next_active: list[tuple[str, str, Failure, int]] = []
+            for e in active:
+                if drop_pred(e):
+                    edges.append((obs_idx, e[3]))
+                else:
+                    next_active.append(e)
+            active = next_active
+
+        for obs_idx, obs in enumerate(self.observations):
             tool, data, failures, is_ok = _obs_fields(obs)
             sha = str(data.get("evidence_sha") or "")
 
             # 1. Explicit resolution metadata
             resolved_sha = str(data.get("resolved_sha") or "")
             if resolved_sha:
-                active = [e for e in active if e[0] != resolved_sha]
+                _prune(obs_idx, lambda e, rs=resolved_sha: e[0] == rs)
             resolved_fps = data.get("resolved_fingerprints")
             if isinstance(resolved_fps, (list, tuple, set)):
                 fp_set = {str(x) for x in resolved_fps}
-                active = [e for e in active if e[2].fingerprint() not in fp_set]
+                _prune(obs_idx, lambda e, fps=fp_set: e[2].fingerprint() in fps)
 
             # 2. New mg_def / evidence_sha resolution
             if tool in _MG_PRODUCERS and is_ok and (data.get("mg_def") or sha):
                 if sha:
                     # Only clear entries from OLD shas; keep same-sha inspect_frames failures!
-                    active = [e for e in active if e[0] == sha]
+                    _prune(obs_idx, lambda e, s=sha: e[0] != s)
                 else:
-                    active = [
-                        e for e in active
-                        if not (e[0] == "" and e[1] in _SHA_SCOPED_TOOLS)
-                    ]
+                    _prune(
+                        obs_idx,
+                        lambda e: e[0] == "" and e[1] in _SHA_SCOPED_TOOLS,
+                    )
 
             # 3. Passing inspect_frames resolves prior inspect_frames failures for same/unpinned sha
             if tool == "inspect_frames" and is_ok:
-                active = [
-                    e for e in active
-                    if not (
+                _prune(
+                    obs_idx,
+                    lambda e, s=sha: (
                         e[1] == "inspect_frames"
-                        and (not sha or not e[0] or e[0] == sha)
-                    )
-                ]
+                        and (not s or not e[0] or e[0] == s)
+                    ),
+                )
 
             # 4. Same-tool recovery
             if tool in _SHA_SCOPED_TOOLS and is_ok:
-                active = [
-                    e for e in active
-                    if not (
-                        e[1] == tool
-                        and (not sha or not e[0] or e[0] == sha)
-                    )
-                ]
+                _prune(
+                    obs_idx,
+                    lambda e, t=tool, s=sha: (
+                        e[1] == t
+                        and (not s or not e[0] or e[0] == s)
+                    ),
+                )
 
             # Append new blocking failures from this observation
             blocking_list = [f for f in failures if f.severity == "blocking"]
@@ -157,8 +166,12 @@ class FailureLedger:
                 key = (f_sha, f.fingerprint())
                 if key not in existing_keys:
                     existing_keys.add(key)
-                    active.append((f_sha, tool, f))
+                    active.append((f_sha, tool, f, obs_idx))
 
+        return active, edges
+
+    def unresolved(self) -> list[Failure]:
+        active, _ = self._replay()
         return [e[2] for e in active]
 
     def repeated(self, failure: Failure) -> bool:
