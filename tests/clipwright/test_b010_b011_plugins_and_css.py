@@ -312,5 +312,147 @@ def test_catalog_css_transform_keyframes_preserve_center_translate() -> None:
         assert "translate(-50%,-50%)" not in kf
 
     all_css = AnimationCatalog.get_css_keyframes_all()
-    for name in ("hf-spotlight", "hf-row-stagger", "hf-deal-in", "hf-slide-up"):
+    for name in ("hf-spotlight", "hf-row-stagger", "hf-deal-in", "hf-slide-up", "hf-fade-out"):
         assert all_css.count(f"@keyframes {name} ") == 1
+
+
+def test_text_motion_core_short_display_sec_valid_and_visible() -> None:
+    from clipwright.animation.text_engine import TextAnimationEngine, TextMotionRegistry
+    from clipwright.animation.text_mg import apply_text_style_to_clip
+    from clipwright.schema.timeline import Clip, ClipKind
+    from plugins.text_motion_core.providers.core import providers
+
+    for p in providers():
+        TextMotionRegistry.register(p, plugin_id="__b010_test_core__")
+    try:
+        eng = TextAnimationEngine()
+        for dur in (0.5, 0.3):
+            for mt in ("fade_in", "fade_out", "slide_in", "scale_in", "highlight", "typewriter", "glitch", "neon"):
+                mg = build_text_mgdef(
+                    {"animation_id": f"t_{mt}"},
+                    text="短促强调",
+                    style={"font_size": 56, "fill": "#ffffff"},
+                    motion={"type": mt},
+                    width=1920,
+                    height=1080,
+                    display_sec=dur,
+                )
+                ok, errs = validate_mg_json(mg)
+                assert ok, f"direct {mt} @ {dur}s failed: {errs}"
+                plan = eng.plan(
+                    text="短促强调",
+                    style={"font_size": 56, "fill": "#ffffff"},
+                    motion={"type": mt},
+                    width=1920,
+                    height=1080,
+                    display_sec=dur,
+                )
+                assert any(
+                    any(kf.get("opacity") == 1 for kf in el.get("keyframes", []))
+                    for el in plan.mg_def["elements"]
+                ), f"plan {mt} @ {dur}s invisible: {plan.mg_def}"
+
+        clip = Clip(id="c_short", kind=ClipKind.TEXT, asset_id="", track_id="tt", start_sec=0.0, duration_sec=0.5, text="短促强调")
+        apply_text_style_to_clip(clip, style={"font_size": 56, "fill": "#ffffff"}, motion={"type": "fade_in"}, width=1920, height=1080)
+        kfs = clip.metadata["mg_def"]["elements"][0]["keyframes"]
+        assert any(kf.get("opacity") == 1 for kf in kfs), kfs
+    finally:
+        TextMotionRegistry.unregister_plugin("__b010_test_core__")
+
+
+def test_text_motion_core_px_coords_top_box_alignment_and_extra_color() -> None:
+    from clipwright.animation.text_engine import TextAnimationEngine, TextMotionRegistry
+    from clipwright.animation.text_mg import apply_text_style_to_clip
+    from clipwright.schema.timeline import Clip, ClipKind
+    from plugins.text_motion_core.providers.core import providers
+
+    for p in providers():
+        TextMotionRegistry.register(p, plugin_id="__b010_test_core2__")
+    try:
+        plan = TextAnimationEngine().plan(
+            text="x",
+            style={"font_size": 56, "fill": "#ffffff"},
+            motion={"type": "fade_in"},
+            width=1920,
+            height=1080,
+            display_sec=3.0,
+            base_mg_def={"elements": [{"type": "text", "content": "x", "x": "120px", "y": "-40px"}]},
+        )
+        assert plan.mg_def["elements"][0]["x"] == 120.0
+        assert plan.mg_def["elements"][0]["y"] == -40.0
+
+        clip_top = Clip(
+            id="c_top", kind=ClipKind.TEXT, asset_id="", track_id="tt", start_sec=0.0, duration_sec=3.0, text="顶部文本",
+            metadata={"mg_def": {"elements": [{"type": "text", "content": "顶部文本", "x": "center", "y": "top"}]}},
+        )
+        apply_text_style_to_clip(
+            clip_top,
+            style={"font_size": 56, "fill": "#ffffff", "box": True, "position": "center"},
+            motion={"type": "fade_in"},
+            width=1920,
+            height=1080,
+        )
+        shape = next(e for e in clip_top.metadata["mg_def"]["elements"] if e["type"] == "shape")
+        assert shape["y"] < 100.0, shape
+
+        mg_extra = build_text_mgdef(
+            {
+                "animation_id": "t_extra",
+                "elements": [
+                    {"type": "text", "content": "主"},
+                    {"type": "text", "content": "副", "color": "#ff0000", "keyframes": [{"time": 0, "opacity": 0}, {"time": 2.0, "opacity": 1}]},
+                ],
+            },
+            text="主",
+            style={"font_size": 56, "fill": "#ffffff"},
+            motion={"type": "fade_in"},
+            width=1920,
+            height=1080,
+            display_sec=2.0,
+        )
+        ok, errs = validate_mg_json(mg_extra)
+        assert ok, errs
+        assert "color" not in mg_extra["elements"][1]
+        assert mg_extra["elements"][1]["font_color"] == "#ff0000"
+    finally:
+        TextMotionRegistry.unregister_plugin("__b010_test_core2__")
+
+
+def test_hooks_guard_none_and_non_dict_context() -> None:
+    for bad in (None, "bad", 123, {"renderers": "bad_type"}):
+        r = register_diagrams(bad)  # type: ignore[arg-type]
+        assert len(r["renderers"]) == 12
+    for bad in (None, "bad", 123, {"presets": "bad_type"}):
+        p = register_style_presets(bad)  # type: ignore[arg-type]
+        assert "gold_black" in p["presets"]
+
+
+def test_style_interpreter_and_custom_style_edge_cases(monkeypatch) -> None:
+    from clipwright.services.llm import LLMService
+
+    # 1) Empty font_color must not overwrite valid text_color
+    res = asyncio.run(
+        StyleInterpreter.interpret({"primary_color": "#111111", "font_color": "", "text_color": "#666666"}, {})
+    )
+    assert res["font_color"] == "#666666" and res["text_color"] == "#666666"
+
+    # 2) Non-dict identity must not crash
+    res_bad_id = asyncio.run(StyleInterpreter.interpret({}, {"identity": "bad"}))
+    assert res_bad_id["font_color"] == res_bad_id["text_color"]
+
+    # 3) Unclosed <think> prefix before JSON
+    async def _fake_ask(self, prompt, **kwargs):  # noqa: ANN001, ANN003
+        return type(
+            "R", (),
+            {"success": True, "content": '<think>unclosed {"fake": 1}\n{"primary_color":"#bb0000","text_color":"#eeeeee"}'},
+        )()
+
+    monkeypatch.setattr(LLMService, "ask", _fake_ask)
+    res_think = asyncio.run(StyleInterpreter.interpret({"palette": "红黑"}, {}))
+    assert res_think["primary_color"] == "#bb0000" and res_think["font_color"] == "#eeeeee"
+
+    # 4) CustomStylePlugin per-layer priority sync
+    cs = CustomStylePlugin()
+    cs.config = {"style_overrides": {"font_color": "#ff0000"}}
+    res_cs = asyncio.run(cs.interpret({"custom_style": {"text_color": "#00ff00"}}, {}))
+    assert res_cs["font_color"] == "#00ff00" and res_cs["text_color"] == "#00ff00"
