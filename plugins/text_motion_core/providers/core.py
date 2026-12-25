@@ -21,6 +21,32 @@ from clipwright.animation.text_primitives import (
 )
 
 
+def _normalize_coord(val: Any, span: int) -> Any:
+    """将百分比坐标字符串（如 '18%'）转为画布像素，其余合法值保持原样。"""
+    if isinstance(val, str) and val.strip().endswith("%"):
+        try:
+            pct = float(val.strip()[:-1])
+            return round(float(span) * pct / 100.0, 1)
+        except (TypeError, ValueError):
+            return val
+    return val
+
+
+def _coord_key(v: Any) -> float | str:
+    """几何去重键归一化：兼容 'center'/'top'/'120px'/数字/占位符。"""
+    if v is None or v == "":
+        return 0.0
+    if isinstance(v, (int, float)):
+        return round(float(v), 2)
+    s = str(v).strip()
+    if s.endswith("px"):
+        s = s[:-2].strip()
+    try:
+        return round(float(s), 2)
+    except (TypeError, ValueError):
+        return str(v).strip()
+
+
 def build_text_mgdef(
     mg_def: dict[str, Any],
     *,
@@ -48,9 +74,11 @@ def build_text_mgdef(
     if not text_elements:
         text_elements = [{"type": "text", "content": text, "x": "center", "y": "center"}]
 
-    # 文字内容以旁白/关键词为准，避免 LLM 的旧 content 覆盖
+    # 文字内容以旁白/关键词为准，避免 LLM 的旧 content 覆盖；保留副文本元素 text_elements[1:]
     main = text_elements[0]
-    main["content"] = text
+    extra_texts = text_elements[1:]
+    if text:
+        main["content"] = text
     fill_raw = style.get("fill")
     if isinstance(fill_raw, dict) and str(fill_raw.get("type")) == "gradient":
         colors = [_color(c, "#ffffff") for c in (fill_raw.get("colors") or [])]
@@ -62,7 +90,7 @@ def build_text_mgdef(
             main["font_color"] = "#ffffff"
     else:
         main["font_color"] = _color(fill_raw, "#ffffff")
-    main["font_size"] = max(8, float(style.get("font_size") or 56))
+    main["font_size"] = max(8, float(style.get("font_size") or main.get("font_size") or 56))
     main["font_weight"] = "bold" if str(style.get("font_weight") or "") == "bold" else "normal"
     main["font_italic"] = bool(style.get("font_italic"))
     main["letter_spacing"] = float(style.get("letter_spacing") or 0)
@@ -81,22 +109,57 @@ def build_text_mgdef(
         _user_shadow = False
     if bool(style.get("box")) and not _user_shadow:
         main["text_shadow"] = "0 4px 10px rgba(0,0,0,0.78)"
-    main["text_align"] = str(style.get("text_align") or "center")
-    main["x"] = "center"
-    main["y"] = "center"
+    main["text_align"] = str(style.get("text_align") or main.get("text_align") or "center")
+
+    # 仅在缺省/越界或显式 position=="top" 时覆盖坐标，保留多元素与 LLM 布局坐标
+    if main.get("x") in (None, "", "bottom"):
+        main["x"] = "center"
+    else:
+        main["x"] = _normalize_coord(main.get("x"), int(width))
+
     if style.get("position") == "top":
-        main["y"] = "18%"
+        main["y"] = round(float(height) * 0.18, 1)
+    elif main.get("y") in (None, "", "bottom"):
+        main["y"] = "center"
+    else:
+        main["y"] = _normalize_coord(main.get("y"), int(height))
+
+    for sub in extra_texts:
+        if sub.get("x") == "bottom":
+            sub["x"] = "center"
+        else:
+            sub["x"] = _normalize_coord(sub.get("x"), int(width))
+        if sub.get("y") == "bottom":
+            sub["y"] = "center"
+        else:
+            sub["y"] = _normalize_coord(sub.get("y"), int(height))
+        if sub.get("color") and not sub.get("font_color"):
+            sub["font_color"] = _color(sub.get("color"), "#ffffff")
+
+    existing_kfs = main.get("keyframes") if isinstance(main.get("keyframes"), list) else []
+    has_custom_kfs = len(existing_kfs) >= 2 and (
+        bool(out.get("text_meta") or out.get("text_animation"))
+        or len(existing_kfs) >= 3
+        or any(
+            any(k not in ("time", "opacity") for k in kf)
+            for kf in existing_kfs if isinstance(kf, dict)
+        )
+    )
 
     total_w = sum(_char_w(ch, main["font_size"]) for ch in text)
     motion_type = str(motion.get("type") or "fade_in").lower()
     reveal = max(0.1, float(motion.get("reveal_sec") or 0.6))
-    if motion_type in ("typewriter", "word_by_word"):
+    tokenized = False
+    if motion_type in ("typewriter", "word_by_word") and not extra_texts:
+        tokenized = True
         tokens = _tokens(text, motion_type == "word_by_word")
         total_w = sum(_char_w(ch, main["font_size"]) for ch in text)
-        x = (width - total_w) / 2
+        x = max(24.0, (width - total_w) / 2)
         y = (height - float(main["font_size"])) / 2
         if style.get("position") == "top":
-            y = height * 0.18
+            y = round(float(height) * 0.18, 1)
+        elif isinstance(main.get("y"), (int, float)):
+            y = float(main["y"])
         main["keyframes"] = []
         for i, token in enumerate(tokens):
             el = copy.deepcopy(main)
@@ -115,50 +178,68 @@ def build_text_mgdef(
             x += sum(_char_w(ch, main["font_size"]) for ch in token)
         elements = decorations
     else:
-        kfs = [
-            {"time": 0.0, "opacity": 0},
-            {"time": round(reveal, 3), "opacity": 1},
-            {"time": round(max(reveal + 0.1, display_sec - 0.2), 3), "opacity": 1},
-            {"time": round(display_sec, 3), "opacity": 0},
-        ]
-        if motion_type == "slide_in":
-            kfs = [
-                {"time": 0.0, "opacity": 0, "translate_y": 80},
-                {"time": round(reveal, 3), "opacity": 1, "translate_y": 0},
-                {"time": round(max(reveal + 0.1, display_sec - 0.2), 3), "opacity": 1},
+        if not has_custom_kfs:
+            if motion_type == "fade_out":
+                kfs = [
+                    {"time": 0.0, "opacity": 1},
+                    {"time": round(max(0.1, display_sec - reveal), 3), "opacity": 1},
+                    {"time": round(display_sec, 3), "opacity": 0},
+                ]
+            elif motion_type == "slide_in":
+                kfs = [
+                    {"time": 0.0, "opacity": 0, "translate_y": 80},
+                    {"time": round(reveal, 3), "opacity": 1, "translate_y": 0},
+                    {"time": round(max(reveal + 0.1, display_sec - 0.2), 3), "opacity": 1},
+                    {"time": round(display_sec, 3), "opacity": 0},
+                ]
+            elif motion_type == "scale_in":
+                kfs = [
+                    {"time": 0.0, "opacity": 0, "scale": 0.7},
+                    {"time": round(reveal, 3), "opacity": 1, "scale": 1.0},
+                    {"time": round(max(reveal + 0.1, display_sec - 0.2), 3), "opacity": 1, "scale": 1.0},
+                    {"time": round(display_sec, 3), "opacity": 0, "scale": 1.0},
+                ]
+            else:
+                kfs = [
+                    {"time": 0.0, "opacity": 0},
+                    {"time": round(reveal, 3), "opacity": 1},
+                    {"time": round(max(reveal + 0.1, display_sec - 0.2), 3), "opacity": 1},
+                    {"time": round(display_sec, 3), "opacity": 0},
+                ]
+            main["keyframes"] = kfs
+        elements = [main] + extra_texts + decorations
+
+    center_y = (
+        round(float(height) * 0.18, 1)
+        if style.get("position") == "top"
+        else (float(main["y"]) if isinstance(main.get("y"), (int, float)) else height / 2)
+    )
+
+    # 扩展动效：glitch / neon / highlight（仅无自定义关键帧时补模板关键帧）
+    if motion_type == "glitch":
+        if not _user_shadow:
+            main["text_shadow"] = "3px 0 #ff2a50, -3px 0 #00e5ff, 0 0 14px #ffffff"
+        if not has_custom_kfs:
+            main["keyframes"] = [
+                {"time": 0.0, "opacity": 0, "translate_x": -8},
+                {"time": 0.08, "opacity": 1, "translate_x": 6},
+                {"time": 0.16, "opacity": 0.5, "translate_x": -4},
+                {"time": 0.24, "opacity": 1, "translate_x": 0},
+                {"time": round(max(0.4, display_sec - 0.2), 3), "opacity": 1, "translate_x": 0},
                 {"time": round(display_sec, 3), "opacity": 0},
             ]
-        elif motion_type == "scale_in":
-            kfs = [
-                {"time": 0.0, "opacity": 0, "scale": 0.7},
-                {"time": round(reveal, 3), "opacity": 1, "scale": 1.0},
-                {"time": round(max(reveal + 0.1, display_sec - 0.2), 3), "opacity": 1, "scale": 1.0},
-                {"time": round(display_sec, 3), "opacity": 0, "scale": 1.0},
-            ]
-        main["keyframes"] = kfs
-        elements = [main] + decorations
-
-    # 扩展动效：glitch / neon / highlight
-    if motion_type == "glitch":
-        main["text_shadow"] = "3px 0 #ff2a50, -3px 0 #00e5ff, 0 0 14px #ffffff"
-        main["keyframes"] = [
-            {"time": 0.0, "opacity": 0, "translate_x": -8},
-            {"time": 0.08, "opacity": 1, "translate_x": 6},
-            {"time": 0.16, "opacity": 0.5, "translate_x": -4},
-            {"time": 0.24, "opacity": 1, "translate_x": 0},
-            {"time": round(max(0.4, display_sec - 0.2), 3), "opacity": 1, "translate_x": 0},
-            {"time": round(display_sec, 3), "opacity": 0},
-        ]
     elif motion_type == "neon":
-        main["text_shadow"] = (
-            f"0 0 6px #00e5ff, 0 0 14px #00e5ff, 0 0 28px #00e5ff, 0 0 42px #ff2a50"
-        )
-        main["keyframes"] = [
-            {"time": 0.0, "opacity": 0},
-            {"time": 0.2, "opacity": 1},
-            {"time": round(max(0.4, display_sec - 0.2), 3), "opacity": 1},
-            {"time": round(display_sec, 3), "opacity": 0},
-        ]
+        if not _user_shadow:
+            main["text_shadow"] = (
+                "0 0 6px #00e5ff, 0 0 14px #00e5ff, 0 0 28px #00e5ff, 0 0 42px #ff2a50"
+            )
+        if not has_custom_kfs:
+            main["keyframes"] = [
+                {"time": 0.0, "opacity": 0},
+                {"time": 0.2, "opacity": 1},
+                {"time": round(max(0.4, display_sec - 0.2), 3), "opacity": 1},
+                {"time": round(display_sec, 3), "opacity": 0},
+            ]
     elif motion_type == "highlight":
         # 高亮文字必须和黄色条有分离感：默认给文字加一层向下投影。
         # 用户显式给了非零 shadow 时保留用户值，不被默认覆盖。
@@ -169,26 +250,33 @@ def build_text_mgdef(
             _has_user_shadow = False
         if not _has_user_shadow:
             main["text_shadow"] = "0 4px 10px rgba(0,0,0,0.78)"
-        # 黄色高亮条：置于文字下方，宽度从 0 扫到全文
-        hl = {
-            "type": "shape", "shape": "rect",
-            "x": (width - total_w) / 2, "y": (height - main["font_size"]) / 2 + main["font_size"] * 0.55,
-            "width": total_w, "height": main["font_size"] * 0.45,
-            "background": "#ffd400cc", "border_radius": 3,
-            "keyframes": [
-                {"time": 0.0, "opacity": 0, "width": 0},
-                {"time": round(reveal, 3), "opacity": 1, "width": total_w},
-                {"time": round(display_sec, 3), "opacity": 1, "width": total_w},
-            ],
-        }
-        decorations.append(hl)
+        # 黄色高亮条：置于文字下方，宽度从 0 扫到全文（对齐 main 的垂直位置）
+        has_hl = any(
+            isinstance(d, dict) and d.get("type") == "shape"
+            and str(d.get("background") or "").lower().startswith("#ffd400")
+            for d in decorations
+        )
+        if not has_hl:
+            hl = {
+                "type": "shape", "shape": "rect",
+                "x": (width - total_w) / 2,
+                "y": round(center_y + main["font_size"] * 0.05, 1),
+                "width": total_w, "height": main["font_size"] * 0.45,
+                "background": "#ffd400cc", "border_radius": 3,
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0, "width": 0},
+                    {"time": round(reveal, 3), "opacity": 1, "width": total_w},
+                    {"time": round(display_sec, 3), "opacity": 1, "width": total_w},
+                ],
+            }
+            decorations.append(hl)
 
-    # 重建 element 列表：上面的 glitch/neon/highlight 可能往 decorations 追加了图层
-    elements = decorations if motion_type in ("typewriter", "word_by_word") else [main] + decorations
+    # 重建 element 列表：保留副文本元素与 decorations
+    elements = decorations if tokenized else [main] + extra_texts + decorations
     if motion_type == "highlight":
         elements = [e for e in elements if e.get("type") == "shape"] + [e for e in elements if e.get("type") != "shape"]
 
-    # 圆角底板：前置 shape（MG renderer 支持 background/border_radius）
+    # 圆角底板：前置 shape（对齐 main 垂直位置）
     if style.get("box"):
         pad_x = float(style.get("box_padding_x") or 18)
         pad_y = float(style.get("box_padding_y") or 8)
@@ -196,7 +284,8 @@ def build_text_mgdef(
         text_h = main["font_size"] + pad_y * 2
         bg = {
             "type": "shape", "shape": "rect",
-            "x": (width - text_w) / 2, "y": (height - text_h) / 2,
+            "x": (width - text_w) / 2,
+            "y": round(center_y - text_h / 2, 1),
             "width": text_w, "height": text_h,
             "background": _color(style.get("box_color"), "#000000aa"),
             "border_radius": float(style.get("box_radius") or 6),
@@ -217,8 +306,8 @@ def build_text_mgdef(
             continue
         _key = (
             str(_el.get("type")), str(_el.get("shape")),
-            round(float(_el.get("x") or 0), 2), round(float(_el.get("y") or 0), 2),
-            round(float(_el.get("width") or 0), 2), round(float(_el.get("height") or 0), 2),
+            _coord_key(_el.get("x")), _coord_key(_el.get("y")),
+            _coord_key(_el.get("width")), _coord_key(_el.get("height")),
             str(_el.get("background") or ""), str(_el.get("color") or ""),
             str((_el.get("props") or {}).get("color") or ""),
             str((_el.get("props") or {}).get("width") or ""),
