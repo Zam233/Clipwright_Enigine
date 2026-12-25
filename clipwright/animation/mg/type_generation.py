@@ -369,6 +369,39 @@ MOTION_MIN_MOVING_ELEMENTS = 2
 MOTION_FAIL_SCORE = 45
 
 
+def _resolve_motion_thresholds(
+    min_coverage: float | None = None,
+    min_shift_ratio: float | None = None,
+) -> tuple[float, float]:
+    try:
+        from clipwright.config import settings
+
+        if min_coverage is None:
+            min_coverage = float(getattr(settings, "animation_motion_min_coverage",
+                                         MOTION_MIN_COVERAGE))
+        if min_shift_ratio is None:
+            min_shift_ratio = float(getattr(settings, "animation_motion_min_shift_ratio",
+                                            MOTION_MIN_SHIFT_RATIO))
+    except Exception:  # noqa: BLE001
+        min_coverage = MOTION_MIN_COVERAGE if min_coverage is None else min_coverage
+        min_shift_ratio = MOTION_MIN_SHIFT_RATIO if min_shift_ratio is None else min_shift_ratio
+    return float(min_coverage), float(min_shift_ratio)
+
+
+def _element_meets_motion_floor(elem: dict[str, Any], dur: float, *, width: int = 1920) -> bool:
+    """判定单个主元素是否已具备足够幅度与时长覆盖的独立动效。"""
+    rep = motion_report({"duration_sec": dur, "width": width, "elements": [elem]}, dur)
+    if int(rep.get("moving_count") or 0) < 1:
+        return False
+    min_coverage, min_shift_ratio = _resolve_motion_thresholds()
+    shift_ratio = float(rep.get("max_shift") or 0.0) / max(1.0, float(width))
+    scale_equiv = float(rep.get("max_scale_span") or 0.0) * 0.25
+    rotate_equiv = float(rep.get("max_rotate_span") or 0.0) / 180.0
+    effective_ratio = max(shift_ratio, scale_equiv, rotate_equiv)
+    coverage = float(rep.get("coverage") or 0.0)
+    return effective_ratio >= min_shift_ratio and coverage >= min_coverage
+
+
 def objective_motion_findings(
     mg_def: dict[str, Any],
     duration_s: float,
@@ -383,18 +416,7 @@ def objective_motion_findings(
     - ok=False 时 ``score`` 会被压到 ``MOTION_FAIL_SCORE``，促使 critique 走一次修复；
     - issues/suggestions 是**可执行**的中文指令，直接进修复 prompt。
     """
-    try:
-        from clipwright.config import settings
-
-        if min_coverage is None:
-            min_coverage = float(getattr(settings, "animation_motion_min_coverage",
-                                         MOTION_MIN_COVERAGE))
-        if min_shift_ratio is None:
-            min_shift_ratio = float(getattr(settings, "animation_motion_min_shift_ratio",
-                                            MOTION_MIN_SHIFT_RATIO))
-    except Exception:  # noqa: BLE001
-        min_coverage = MOTION_MIN_COVERAGE if min_coverage is None else min_coverage
-        min_shift_ratio = MOTION_MIN_SHIFT_RATIO if min_shift_ratio is None else min_shift_ratio
+    min_coverage, min_shift_ratio = _resolve_motion_thresholds(min_coverage, min_shift_ratio)
 
     motion = motion_report(mg_def, duration_s)
     issues: list[str] = []
@@ -486,7 +508,12 @@ def ensure_motion_floor(mg_def: dict[str, Any], width: int = 1920) -> dict[str, 
     out = copy.deepcopy(mg_def)
     if not isinstance(out, dict):
         return out
-    dur = max(0.5, float(out.get("duration_sec") or 3.0))
+    raw_dur = out.get("duration_sec")
+    try:
+        orig_dur = float(raw_dur) if raw_dur is not None else None
+    except (TypeError, ValueError):
+        orig_dur = None
+    dur = round(max(0.5, orig_dur if (orig_dur is not None and orig_dur > 0) else 3.0), 3)
     findings = objective_motion_findings(out, dur, width=width)
     motion = findings.get("motion") or motion_report(out, dur)
     if findings.get("ok") and motion.get("ok"):
@@ -500,35 +527,38 @@ def ensure_motion_floor(mg_def: dict[str, Any], width: int = 1920) -> dict[str, 
     if not indexed_moving:
         return out
 
+    out["duration_sec"] = dur
+
     # 主元素：最大文本/图形
     indexed_moving.sort(
         key=lambda item: float(item[1].get("width") or item[1].get("font_size") or 0),
         reverse=True,
     )
     _main_idx, main = indexed_moving[0]
-    kfs = [k for k in (main.get("keyframes") or []) if isinstance(k, dict)]
-    first_kf = kfs[0] if kfs else {}
-    settled_kf = next(
-        (k for k in kfs if isinstance(k.get("opacity"), (int, float)) and float(k["opacity"]) > 0),
-        kfs[-1] if kfs else {},
-    )
-    visible_base = {k: v for k, v in settled_kf.items() if k not in ("time", "easing")}
-    if not isinstance(visible_base.get("opacity"), (int, float)) or float(visible_base.get("opacity", 1)) <= 0:
-        visible_base["opacity"] = 1
-    entry_opacity = first_kf.get("opacity", 0)
-    raw_tx = visible_base.get("translate_x", 0)
-    base_tx = float(raw_tx) if isinstance(raw_tx, (int, float)) and not isinstance(raw_tx, bool) else 0.0
+    if not _element_meets_motion_floor(main, dur, width=width):
+        kfs = [k for k in (main.get("keyframes") or []) if isinstance(k, dict)]
+        first_kf = kfs[0] if kfs else {}
+        settled_kf = next(
+            (k for k in kfs if isinstance(k.get("opacity"), (int, float)) and float(k["opacity"]) > 0),
+            kfs[-1] if kfs else {},
+        )
+        visible_base = {k: v for k, v in settled_kf.items() if k not in ("time", "easing")}
+        if not isinstance(visible_base.get("opacity"), (int, float)) or float(visible_base.get("opacity", 1)) <= 0:
+            visible_base["opacity"] = 1
+        entry_opacity = first_kf.get("opacity", 0)
+        raw_tx = visible_base.get("translate_x", 0)
+        base_tx = float(raw_tx) if isinstance(raw_tx, (int, float)) and not isinstance(raw_tx, bool) else 0.0
 
-    t0 = round(min(0.15, dur * 0.1), 3)
-    t1 = round(min(dur * 0.35, t0 + 0.35), 3)
-    t2 = round(dur * 0.85, 3)
-    main["keyframes"] = [
-        {"time": 0.0, **visible_base, "opacity": entry_opacity, "translate_x": base_tx},
-        {"time": t0, **visible_base, "translate_x": base_tx},
-        {"time": t1, **visible_base, "translate_x": round(base_tx + shift, 3)},
-        {"time": t2, **visible_base, "translate_x": base_tx},
-        {"time": round(dur, 3), **visible_base, "translate_x": base_tx},
-    ]
+        t0 = round(min(0.15, dur * 0.1), 3)
+        t1 = round(min(dur * 0.35, t0 + 0.35), 3)
+        t2 = round(dur * 0.85, 3)
+        main["keyframes"] = [
+            {"time": 0.0, **visible_base, "opacity": entry_opacity, "translate_x": base_tx},
+            {"time": t0, **visible_base, "translate_x": base_tx},
+            {"time": t1, **visible_base, "translate_x": round(base_tx + shift, 3)},
+            {"time": t2, **visible_base, "translate_x": base_tx},
+            {"time": round(dur, 3), **visible_base, "translate_x": base_tx},
+        ]
 
     # 第二个元素：仅当尚未在动时才补可见淡入关键帧（保留已有动效）
     if len(indexed_moving) > 1:
@@ -548,6 +578,8 @@ def ensure_motion_floor(mg_def: dict[str, Any], width: int = 1920) -> dict[str, 
                 {"time": round(dur * 0.8, 3), **sb_vis, "opacity": 1},
                 {"time": round(dur, 3), **sb_vis, "opacity": 1},
             ]
+    if orig_dur is None or orig_dur < dur - 1e-6:
+        normalize_duration(out, dur)
     return out
 
 
