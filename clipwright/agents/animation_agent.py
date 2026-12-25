@@ -10,8 +10,11 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import dataclasses
 import hashlib
 import httpx
+import inspect
 import json
 import os
 import re
@@ -35,6 +38,24 @@ from clipwright.services.degradation import note_degradation as _note
 from clipwright.services.agent_context import emit_progress as _emit_progress
 from clipwright.services.trace import add_event
 
+
+
+_INTERNAL_CLIP_LABEL_RE = re.compile(r"^v_\d+_\d+$")
+
+
+def _merge_payload_style(
+    persona_style: dict[str, Any] | None,
+    payload_style: Any,
+) -> dict[str, Any]:
+    """合并 marker payload.style 到 persona_style 副本（不修改调用方字典）。"""
+    effective = copy.deepcopy(persona_style) if isinstance(persona_style, dict) else {}
+    if isinstance(payload_style, str) and payload_style.strip():
+        effective.setdefault("style_preset", payload_style.strip())
+    elif isinstance(payload_style, dict):
+        for k, v in payload_style.items():
+            if v is not None and v != "":
+                effective.setdefault(k, copy.deepcopy(v))
+    return effective
 
 
 def _merge_style_defaults(
@@ -603,6 +624,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             self._tl_width = getattr(timeline, "width", 0) or 1920
             self._tl_height = getattr(timeline, "height", 0) or 1080
             self._tl_fps = getattr(timeline, "fps", 0) or 30.0
+            self._timeline_meta = dict(getattr(timeline, "metadata", None) or {})
+            self._no_xfade = self._compute_no_xfade(timeline, context)
 
             # 解析视觉风格（LLM 驱动，支持插件覆盖）
             persona_style = await self._resolve_style(
@@ -855,7 +878,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                                  "kind": "transition", "done": transition_anim_count},
                             )
                             try:
-                                self._handle_transition_animation(
+                                applied = self._handle_transition_animation(
                                     clip, prev_clip, anim_id, anim_name,
                                 )
                             except Exception as exc:
@@ -865,16 +888,17 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                                      "kind": "transition", "error": str(exc)[:200]},
                                 )
                                 raise
-                            transition_anim_count += 1
-                            logger.info("AnimationAgent: 【过渡动画】%s → %s (id=%s)",
-                                        anim_name, clip.id[:8], anim_id)
-                            _emit_progress(
-                                f"过渡动画 {transition_anim_count} 完成：{anim_name}",
-                                {"anim_id": anim_id, "clip_id": str(clip.id),
-                                 "kind": "transition", "done": transition_anim_count},
-                            )
-                            add_event(context.pipeline_id, "animation", "transition_anim",
-                                      f"【过渡动画】{anim_name}({anim_id}) → clip={clip.id[:8]}")
+                            if applied:
+                                transition_anim_count += 1
+                                logger.info("AnimationAgent: 【过渡动画】%s → %s (id=%s)",
+                                            anim_name, clip.id[:8], anim_id)
+                                _emit_progress(
+                                    f"过渡动画 {transition_anim_count} 完成：{anim_name}",
+                                    {"anim_id": anim_id, "clip_id": str(clip.id),
+                                     "kind": "transition", "done": transition_anim_count},
+                                )
+                                add_event(context.pipeline_id, "animation", "transition_anim",
+                                          f"【过渡动画】{anim_name}({anim_id}) → clip={clip.id[:8]}")
 
                     prev_clip = clip
 
@@ -884,35 +908,60 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             self._animation_plans: dict[str, Any] = {}
             if logic_jobs:
                 try:
-                    from clipwright.animation.prompting import AnimationPlan, build_timeline_plan
+                    from clipwright.animation.prompting import (
+                        AnimationPlan,
+                        build_animation_plan,
+                        build_timeline_plan,
+                    )
                     scenes = []
+                    style_by_clip: dict[str, dict[str, Any]] = {}
                     for track, c, aid, aname, m, style in logic_jobs:
                         payload = m.get("payload") if isinstance(m, dict) else None
                         desc = ""
+                        p_style = None
                         if isinstance(payload, dict):
                             desc = str(payload.get("description") or "")
+                            p_style = payload.get("style")
                         desc = desc or str((c.metadata or {}).get("description") or "") or str(c.text or "")
+                        cid = str(c.id)
+                        style_by_clip[cid] = _merge_payload_style(style, p_style)
                         scenes.append({
-                            "clip_id": str(c.id), "description": desc,
+                            "clip_id": cid, "description": desc,
                             "start_sec": float(c.start_sec or 0),
                             "duration_sec": float(c.duration_sec or 4.0),
                             "category_context": getattr(self, "_mg_category_context", {}) or {},
                         })
                     global_plan = build_timeline_plan(scenes)
                     for shot in global_plan.shots:
+                        cid = str(shot.get("clip_id") or "")
+                        shot_desc = str(shot.get("description") or global_plan.intent)
+                        shot_dur = float(shot.get("duration_sec") or global_plan.duration_sec)
+                        shot_style = style_by_clip.get(cid) or {}
+                        try:
+                            shot_plan = build_animation_plan(
+                                shot_desc,
+                                getattr(self, "_mg_category_context", {}) or {},
+                                shot_dur,
+                                persona_style=shot_style,
+                            )
+                        except Exception:
+                            shot_plan = None
                         plan = AnimationPlan(
                             category=str(shot.get("category") or global_plan.category),
-                            intent=str(shot.get("description") or global_plan.intent),
+                            intent=shot_desc,
                             energy=global_plan.energy,
-                            duration_sec=float(shot.get("duration_sec") or global_plan.duration_sec),
+                            duration_sec=shot_dur,
                             global_current=global_plan.global_current,
                             transition_budget=global_plan.transition_budget,
                             rule_ids=list(shot.get("rule_ids") or global_plan.rule_ids),
                             carrier=str(shot.get("carrier") or global_plan.carrier),
                             shot_type=str(global_plan.shot_type),
                             seams=list(global_plan.seams), shots=list(global_plan.shots),
+                            brief=dict(getattr(shot_plan, "brief", {}) or {}),
+                            beats=list(getattr(shot_plan, "beats", []) or []),
+                            continuity=dict(getattr(shot_plan, "continuity", {}) or {}),
                         )
-                        self._animation_plans[str(shot.get("clip_id") or "")] = plan
+                        self._animation_plans[cid] = plan
                 except Exception:  # 计划失败不阻断动画
                     self._animation_plans = {}
 
@@ -1352,26 +1401,83 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 impact="观众会觉得这行字只是静态贴图",
             )
 
-        style = _merge_style_defaults(DEFAULT_TEXT_STYLE, persona_style)
-        style.update(self._text_style_to_clip_fields(dict(ta.get("style") or {})))
-        if main_style.get("font_size") is not None and not ta.get("style"):
+        p_style = dict(persona_style or {})
+        p_color = p_style.get("font_color") or p_style.get("text_color")
+        style = _merge_style_defaults(DEFAULT_TEXT_STYLE, p_style)
+        if p_color and not p_style.get("font_color"):
+            style["font_color"] = p_color
+
+        ta_style = dict(ta.get("style") or {})
+        if ta_style:
+            converted_ta = self._text_style_to_clip_fields(ta_style)
+            _key_map = {
+                "font_size": "font_size",
+                "fill": "font_color",
+                "font_weight": "font_weight",
+                "font_italic": "font_italic",
+                "letter_spacing": "letter_spacing",
+                "text_align": "text_align",
+                "stroke_width": "stroke_width",
+                "stroke_color": "stroke_color",
+                "shadow_x": "shadow_x",
+                "shadow_y": "shadow_y",
+                "shadow_blur": "shadow_blur",
+                "shadow_color": "shadow_color",
+                "glow_color": "glow_color",
+                "glow_width": "glow_width",
+            }
+            for ta_k, clip_k in _key_map.items():
+                if ta_k in ta_style and ta_style[ta_k] is not None and clip_k in converted_ta:
+                    if ta_k == "fill" and not isinstance(ta_style[ta_k], str):
+                        continue
+                    style[clip_k] = converted_ta[clip_k]
+        if main_style.get("font_size") is not None and ta_style.get("font_size") is None:
             style["font_size"] = main_style["font_size"]
         # 文字动画是"画面主体"，字号有下限：LLM 偶尔给 28 这种字幕级字号，
         # 1080p 成片里几乎看不见（E2E 2026-10-30 实测）。字幕有自己的一套样式，
         # 这里只保证文字层在 1080p 基准下可读（1440/720 按比例另有缩放）。
         try:
-            _min_size = 56.0 * (float(self._tl_width or 1920) / 1920.0)
+            _min_size = 56.0 * (float(getattr(self, "_tl_width", 1920) or 1920) / 1920.0)
+        except (TypeError, ValueError):
+            _min_size = 56.0
+        try:
             style["font_size"] = max(float(style.get("font_size") or 0), _min_size)
         except (TypeError, ValueError):
-            style["font_size"] = max(float(style.get("font_size") or 0), 56.0)
+            style["font_size"] = _min_size
         if main_style.get("color"):
             style["font_color"] = main_style["color"]
         if main_style.get("letter_spacing") is not None:
             style["letter_spacing"] = main_style["letter_spacing"]
 
+        # 合并 Persona 样式 + LLM style + main_style + 56px 下限，传给 apply_text_style_to_clip
+        merged_style = copy.deepcopy(ta_style)
+        if not merged_style.get("fill"):
+            fill_val = main_style.get("color") or p_color or style.get("font_color")
+            if fill_val:
+                merged_style["fill"] = fill_val
+        if p_style.get("font") and not merged_style.get("font"):
+            merged_style["font"] = p_style["font"]
+        for k in (
+            "font_weight", "font_italic", "letter_spacing", "text_align",
+            "stroke_width", "stroke_color", "shadow_x", "shadow_y",
+            "shadow_blur", "shadow_color", "glow_color", "glow_width",
+        ):
+            if k not in merged_style or merged_style[k] is None:
+                if p_style.get(k) is not None:
+                    merged_style[k] = p_style[k]
+                elif style.get(k) is not None:
+                    merged_style[k] = style[k]
+        try:
+            merged_style["font_size"] = max(
+                float(merged_style.get("font_size") or style.get("font_size") or 0),
+                _min_size,
+            )
+        except (TypeError, ValueError):
+            merged_style["font_size"] = _min_size
+
         # 用户裁定：所有文字动画统一走 MG HTML；具体 motion 由
         # text-motion-core 插件 provider 生成，engine 不内置 motion 实现。
-        text_style = dict(ta.get("style") or {})
+        text_style = merged_style
         text_motion = dict(ta.get("motion") or {})
         base_mg_def = result.mg_def
 
@@ -1387,7 +1493,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             req = MotionAuthorRequest(
                 text=main_style.get("text") or text_content,
                 style=text_style, intent=text_motion,
-                width=int(self._tl_width or 1920), height=int(self._tl_height or 1080),
+                width=int(getattr(self, "_tl_width", 1920) or 1920),
+                height=int(getattr(self, "_tl_height", 1080) or 1080),
                 duration_sec=float(display_sec), caption_band_px=int(tg.CAPTION_BAND_PX),
                 scene_context={"scene": str((vid_clip.metadata or {}).get("scene_title") or "")},
             )
@@ -1405,6 +1512,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 ).hexdigest(),
             }
 
+        clip_font = str(merged_style.get("font") or p_style.get("font") or "sans-serif")
         clip = Clip(
             id=_uid("tc"),
             kind=ClipKind.TEXT,
@@ -1413,7 +1521,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             start_sec=vid_clip.start_sec,
             duration_sec=display_sec,
             text=main_style.get("text") or text_content,
-            font="sans-serif",
+            font=clip_font,
             **style,
             keyframes=keyframes,
             metadata={
@@ -1427,13 +1535,13 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 "text_anim_type": type_id,
                 "text_llm_method": result.method,
                 "text_prompt_version": result.prompt_version,
-                "style": text_style,
+                "style": merged_style,
                 "motion": text_motion,
                 "text_animation": ta,
                 "duration_reason": str(ta.get("duration_reason") or ""),
                 "avoid_caption_band_px": tg.CAPTION_BAND_PX,
-                "stroke_width": persona_style.get("stroke_width", 0),
-                "stroke_color": persona_style.get("stroke_color", "#000000"),
+                "stroke_width": merged_style.get("stroke_width", p_style.get("stroke_width", 0)),
+                "stroke_color": merged_style.get("stroke_color", p_style.get("stroke_color", "#000000")),
                 "apply_text_style": True,
                 **({"motion_spec": motion_spec_data,
                     "motion_spec_hash": motion_author_meta["spec_hash"],
@@ -1444,8 +1552,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         from clipwright.animation.text_mg import apply_text_style_to_clip
         try:
             return apply_text_style_to_clip(
-                clip, style=text_style, motion=text_motion,
-                width=int(self._tl_width or 1920), height=int(self._tl_height or 1080),
+                clip, style=merged_style, motion=text_motion,
+                width=int(getattr(self, "_tl_width", 1920) or 1920),
+                height=int(getattr(self, "_tl_height", 1080) or 1080),
+                fps=float(getattr(self, "_tl_fps", 30.0) or 30.0),
+                params=(base_mg_def.get("params") or {}) if isinstance(base_mg_def, dict) else {},
             )
         except Exception as exc:  # noqa: BLE001 — provider 缺失/非法时明确失败
             _note(
@@ -1513,7 +1624,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         text_content = self._strip_json_payload(text_content)
         if not text_content:
             text_content = "逻辑关系"
-        duration = min(vid_clip.duration_sec, 6.0)
+        window_dur = self._effective_anim_window(vid_clip)
+        duration = min(window_dur, 6.0)
 
         # ── mg_dynamic：自由形式 LLM MG（结构 Agent 直接给描述/文本），保持既有路径。
         # 它没有固定类型提示词，属于"按需描述生成"，与 38 个类型化路径并存。
@@ -1612,6 +1724,66 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             audience=str(ctx.get("display_name") or ""),
             notes=tuple(notes),
         )
+
+    def _category_anim_context_dict(self) -> dict[str, Any]:
+        """可 JSON 序列化的 category 上下文（供批量预生成透传）。"""
+        d = dataclasses.asdict(self._category_anim_context())
+        d["notes"] = list(d.get("notes") or ())
+        return d
+
+    def _persona_anim_context_dict(self, persona_style: dict[str, Any] | None) -> dict[str, Any]:
+        """可 JSON 序列化的 persona 上下文（供批量预生成透传）。"""
+        d = dataclasses.asdict(self._persona_anim_context(persona_style))
+        d["palette"] = list(d.get("palette") or ())
+        return d
+
+    @staticmethod
+    def _effective_anim_window(vid_clip: Any) -> float:
+        """计算有效动画时间窗：若 B0.8 写入 scene_duration_sec（分片 B-roll），取整幕窗口。"""
+        clip_dur = float(getattr(vid_clip, "duration_sec", 0.0) or 0.0)
+        meta = getattr(vid_clip, "metadata", None) or {}
+        try:
+            scene_dur = float(meta.get("scene_duration_sec") or 0.0)
+        except (TypeError, ValueError):
+            scene_dur = 0.0
+        return max(clip_dur, scene_dur) if scene_dur > 0 else clip_dur
+
+    @staticmethod
+    def _compute_no_xfade(timeline: Any, context: Any) -> bool:
+        """检测时间线或上下文是否启用了禁止 xfade / 口播锚定锁定。"""
+        tl_meta = dict(getattr(timeline, "metadata", None) or {})
+        extra = dict(getattr(context, "extra_params", None) or {})
+        for source in (tl_meta, extra):
+            if (
+                source.get("no_xfade")
+                or source.get("disable_xfade")
+                or source.get("narration_anchored")
+                or source.get("allow_xfade") is False
+            ):
+                return True
+        return bool(extra.get("audio_path")) or str(extra.get("video_mode") or "") == "voiceover"
+
+    @staticmethod
+    def _extract_payload_fields(
+        marker: dict[str, Any] | None,
+        text_content: str,
+    ) -> tuple[str, str, Any, Any]:
+        """从 marker['payload'] 或 JSON 串中提取 (description, text_parts, style, data)。"""
+        payload = marker.get("payload") if isinstance(marker, dict) else None
+        if not isinstance(payload, dict) and text_content and text_content.strip().startswith("{"):
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(text_content.strip())
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except Exception:
+                payload = None
+        if isinstance(payload, dict):
+            desc = str(payload.get("description") or "") or text_content
+            t_parts = str(payload.get("text") or "")
+            p_style = payload.get("style")
+            p_data = payload.get("data")
+            return desc, t_parts, p_style, p_data
+        return text_content, "", None, None
 
     def _persona_anim_context(self, persona_style: dict[str, Any] | None):
         """从 persona 风格 + persona prompt 提取动画白名单字段。"""
@@ -1755,14 +1927,14 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                             cached: dict[str, Any]) -> bool:
         mg_def = cached.get("mg_def") or {}
         mg_dur = float(mg_def.get("duration_sec") or cached.get("duration_s") or 0)
-        if mg_dur and vid_clip.duration_sec < mg_dur - 0.05:
+        window_dur = self._effective_anim_window(vid_clip)
+        if mg_dur and window_dur < mg_dur - 0.05:
             return False
-        clip_dur = min(float(cached.get("duration_s") or vid_clip.duration_sec),
-                       vid_clip.duration_sec)
+        clip_dur = min(float(cached.get("duration_s") or window_dur), window_dur)
         anim_clip = Clip(
             id=_uid("tmg"), kind=ClipKind.ANIMATION, asset_id="",
             track_id=anim_track.id, start_sec=vid_clip.start_sec,
-            duration_sec=clip_dur or mg_dur or vid_clip.duration_sec,
+            duration_sec=clip_dur or mg_dur or window_dur,
             text=text_content,
             metadata={
                 "anim_type": spec.id, "anim_name": anim_name,
@@ -1812,14 +1984,16 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         if spec is None:
             logger.warning("AnimationAgent: 未注册的动画类型 %s，回退", anim_id)
             return False
-        prefetched_typed = getattr(self, "_mg_typed_cache", {}).pop(
-            str(getattr(vid_clip, "id", "") or ""), None)
-        if prefetched_typed and prefetched_typed.get("mg_def"):
-            if self._apply_cached_typed(
-                anim_track, vid_clip, anim_name, spec, text_content, prefetched_typed,
-            ):
-                return True
 
+        # B0.9: 先检查场景窗口时长，再写入 _anim_fingerprints（防止短片段毒害后续同内容片段去重表）
+        window_dur = self._effective_anim_window(vid_clip)
+        if window_dur < 0.45:
+            self._add_trace_warning(
+                f"MG 动画 {spec.id} 场景窗口过短 ({window_dur:.2f}s < 0.45s)，已跳过"
+            )
+            return True
+
+        clip_id = str(getattr(vid_clip, "id", "") or "")
         # 同片去重：同类型同内容只播一次（用户要求「同片不重复播」）。
         # 逻辑动画是并发执行的，check-and-set 必须串行化，否则同内容会被并发生成两次。
         fp = fingerprint_of(spec.id, text_content)
@@ -1845,12 +2019,31 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     f"动画内容重复已跳过：{anim_name}（此前出现在 {prev.get('start', 0.0):.1f}s）"
                 )
                 return True  # 视为已处理（跳过重复也是有意的结果）
-            seen[fp] = {"start": float(vid_clip.start_sec), "type": spec.id}
+            seen[fp] = {
+                "start": float(vid_clip.start_sec),
+                "type": spec.id,
+                "clip_id": clip_id,
+            }
+
+        async def _release_fp() -> None:
+            async with lock:
+                cur = seen.get(fp)
+                if isinstance(cur, dict) and cur.get("clip_id") == clip_id:
+                    seen.pop(fp, None)
+
+        prefetched_typed = getattr(self, "_mg_typed_cache", {}).pop(clip_id, None)
+        if prefetched_typed and prefetched_typed.get("mg_def"):
+            if self._apply_cached_typed(
+                anim_track, vid_clip, anim_name, spec, text_content, prefetched_typed,
+            ):
+                return True
 
         cached = self._mg_cache_lookup(spec.id, text_content, duration, persona_style)
         if cached is not None:
-            return self._apply_cached_typed(
-                anim_track, vid_clip, anim_name, spec, text_content, cached)
+            if self._apply_cached_typed(
+                anim_track, vid_clip, anim_name, spec, text_content, cached
+            ):
+                return True
 
         try:
             from clipwright.animation.mg.generator import MGGenerator
@@ -1858,11 +2051,14 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             mg_gen = MGGenerator()
         except Exception as e:  # noqa: BLE001
             logger.warning("AnimationAgent: 类型化生成器初始化失败: %s", e)
+            await _release_fp()
             return False
 
-        payload = marker.get("payload") if isinstance(marker, dict) else None
+        _, _, payload_style, payload_data = self._extract_payload_fields(marker, "")
+        effective_persona_style = _merge_payload_style(persona_style, payload_style)
+
         web_context = ""
-        if str(getattr(vid_clip, "id", "") or "") in getattr(self, "_fact_clip_ids", set()):
+        if clip_id in getattr(self, "_fact_clip_ids", set()):
             # 只走能力面（web_search 由工具/插件提供）；缺能力就是"没有事实参考"，
             # 不再直连 WebSearchService —— 那等于绕开插件层（用户 2026-11-02 指出）。
             try:
@@ -1879,6 +2075,27 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 web_context = ""
 
         scene_meta = vid_clip.metadata or {}
+        scene_context: dict[str, Any] = {
+            "clip_id": clip_id,
+            "title": scene_meta.get("title", ""),
+            "keywords": scene_meta.get("keywords", []),
+            "description": scene_meta.get("description", ""),
+        }
+        gen_content = text_content
+        has_payload_data = (
+            bool(payload_data)
+            if isinstance(payload_data, (dict, list))
+            else bool(str(payload_data or "").strip())
+        )
+        if has_payload_data:
+            scene_context["data"] = payload_data
+            gen_content = (
+                f"{text_content}\n\n## 结构化数据（请准确呈现在图表/元素中）\n"
+                + json.dumps(payload_data, ensure_ascii=False)
+            )
+        if isinstance(payload_style, str) and payload_style.strip():
+            scene_context["style_hint"] = payload_style.strip()
+
         prior = [
             f"{info.get('type')}@ {info.get('start', 0.0):.0f}s" for info in seen.values()
             if info.get("start") != vid_clip.start_sec
@@ -1886,17 +2103,12 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         try:
             result = await mg_gen.generate_for_type(
                 spec=spec,
-                content=text_content,
+                content=gen_content,
                 duration_s=duration,
                 category=self._category_anim_context(),
-                persona=self._persona_anim_context(persona_style),
-                persona_style=persona_style or {},
-                scene_context={
-                    "clip_id": str(getattr(vid_clip, "id", "") or ""),
-                    "title": scene_meta.get("title", ""),
-                    "keywords": scene_meta.get("keywords", []),
-                    "description": scene_meta.get("description", ""),
-                },
+                persona=self._persona_anim_context(effective_persona_style),
+                persona_style=effective_persona_style,
+                scene_context=scene_context,
                 category_context=getattr(self, "_mg_category_context", {}) or {},
                 vision_prompt=getattr(self, "_vision_prompt", "") or "",
                 web_context=web_context,
@@ -1908,6 +2120,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             )
         except Exception as e:  # noqa: BLE001 — 任何异常都必须能回退
             logger.exception("AnimationAgent: 类型化生成异常 %s: %s", anim_name, e)
+            await _release_fp()
             return False
 
         if not result.ok or not result.html:
@@ -1920,18 +2133,19 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 f"类型化生成未通过，回退：{anim_name}（{spec.id}）" +
                 (f" — {result.issues[0]}" if result.issues else "")
             )
+            await _release_fp()
             return False
 
-        # P1-03：场景窗口短于 MG 自身时长 → 跳过并告警。旧实现只把 clip 钳到窗口，
-        # HTML 仍按自身时长渲染，退场动画被硬切（无重新配速）。与模板 MG 路径同语义。
+        # P1-03：场景窗口短于 MG 自身时长 → 跳过并告警，并回滚去重指纹防止毒害后续片段。
         mg_dur = float(result.mg_def.get("duration_sec") or duration)
-        if vid_clip.duration_sec < mg_dur - 0.05:
+        if window_dur < mg_dur - 0.05:
+            await _release_fp()
             self._add_trace_warning(
                 f"MG 动画 {spec.id} 时长 {mg_dur:.2f}s 超过场景窗口 "
-                f"{vid_clip.duration_sec:.2f}s，已跳过（窗口不足）"
+                f"{window_dur:.2f}s，已跳过（窗口不足）"
             )
             return True
-        clip_dur = min(mg_dur, vid_clip.duration_sec)
+        clip_dur = min(mg_dur, window_dur)
         anim_clip = Clip(
             id=_uid("tmg"),
             kind=ClipKind.ANIMATION,
@@ -1954,12 +2168,12 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 "type_issues": result.issues[:6],
                 # 可读性硬门禁的自动修复记录（补了哪些 text_shadow）
                 "readability_fix": getattr(result, "readability_fix", []) or [],
-                "persona_fingerprint": (persona_style or {}).get("persona_fingerprint"),
-                "persona_source": (persona_style or {}).get("persona_source"),
+                "persona_fingerprint": effective_persona_style.get("persona_fingerprint"),
+                "persona_source": effective_persona_style.get("persona_source"),
                 "position": "center",
             },
         )
-        self._mg_cache_store(spec.id, text_content, duration, persona_style, result)
+        self._mg_cache_store(spec.id, text_content, duration, effective_persona_style, result)
         if self._find_overlapping_clip(anim_track, anim_clip) is not None:
             logger.info("AnimationAgent: 动画窗口冲突，跳过 %s（同窗口已有动画）", anim_name)
             return True
@@ -2153,15 +2367,16 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             mg_params.setdefault("style_hint", style_hint)
 
         mg_dur = mg_def.get("duration_sec", duration)
+        window_dur = self._effective_anim_window(vid_clip)
         # P1-03: 场景窗口短于 MG 自身时长时跳过——旧行为把 clip 钳到窗口但 HTML
         # 仍按自身时长渲染，退场动画被硬切丢失且无重新配速。跳过是可预期行为。
-        if vid_clip.duration_sec < float(mg_dur) - 0.05:
+        if window_dur < float(mg_dur) - 0.05:
             self._add_trace_warning(
                 f"MG 动画 {anim_id} 时长 {mg_dur}s 超过场景窗口 "
-                f"{vid_clip.duration_sec:.2f}s，已跳过（窗口不足）"
+                f"{window_dur:.2f}s，已跳过（窗口不足）"
             )
             return
-        clip_dur = min(mg_dur, vid_clip.duration_sec)
+        clip_dur = min(mg_dur, window_dur)
 
         # 渲染为 HTML（时间线尺寸优先，动态解析分辨率/帧率）
         try:
@@ -2209,21 +2424,27 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
     async def _generate_mg_via_agentic(
         self, *, description: str, text_content: str, persona_style: dict,
         scene_context: dict, category_context: dict, vision_prompt: str, web_context: str,
+        duration_s: float | None = None,
     ) -> dict:
         """Opt-in agentic loop; returns MGGenerator-shaped result or {} to fallback."""
         logger.warning("AnimationAgent: agentic loop 启动")
         try:
             from clipwright.animation.agentic_runtime import AnimationAgentRuntime
             from clipwright.services.llm import LLMService
+            default_args: dict[str, Any] = {
+                "description": description, "text_content": text_content,
+                "persona_style": persona_style or {}, "scene_context": scene_context or {},
+                "category_context": category_context or {}, "vision_prompt": vision_prompt or "",
+                "web_context": web_context or "", "fps": getattr(self, "_tl_fps", 30.0),
+                "width": getattr(self, "_tl_width", 1920),
+                "height": getattr(self, "_tl_height", 1080),
+                "root": str(getattr(self, "_ws_root", "") or "."),
+            }
+            if duration_s is not None and duration_s > 0:
+                default_args["duration_s"] = float(duration_s)
             rt = AnimationAgentRuntime(
                 max_rounds=8, max_calls=12,
-                default_args={
-                    "description": description, "text_content": text_content,
-                    "persona_style": persona_style or {}, "scene_context": scene_context or {},
-                    "category_context": category_context or {}, "vision_prompt": vision_prompt or "",
-                    "web_context": web_context or "", "fps": getattr(self, "_tl_fps", 30.0),
-                    "root": str(getattr(self, "_ws_root", "") or "."),
-                },
+                default_args=default_args,
             )
             llm = getattr(self, "_llm", None) or LLMService()
             bg_ctx = getattr(self, "_background_context", {}) or {}
@@ -2346,20 +2567,40 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
     ) -> dict[str, dict[str, Any]]:
         """按 generate_mg_batch 上限分块执行，返回 clip_id → row。"""
         rows: dict[str, dict[str, Any]] = {}
+        pid = str(getattr(self, "_pid", "") or "")
+        ws_root = str(getattr(self, "_ws_root", "") or "")
+        proj_id = str(getattr(self, "_project_id", "") or "")
+        task_id = str(getattr(self, "_ctx_task_id", "") or "")
         for offset in range(0, len(items), 12):
             chunk = items[offset:offset + 12]
             chunk_ids = clip_ids[offset:offset + 12]
             try:
-                result = await self.call_tool("generate_mg_batch", items=chunk,
-                                              concurrency=2)
+                call_kw: dict[str, Any] = {"items": chunk, "concurrency": 2}
+                if pid:
+                    call_kw["pipeline_id"] = pid
+                if ws_root:
+                    call_kw["workspace_root"] = ws_root
+                if proj_id:
+                    call_kw["project_id"] = proj_id
+                if task_id:
+                    call_kw["task_id"] = task_id
+                result = await self.call_tool("generate_mg_batch", **call_kw)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("AnimationAgent: generate_mg_batch 分块失败: %s", exc)
                 continue
             if str(getattr(result, "status", "")) not in ("success", "ok"):
                 continue
             out = getattr(result, "output", None) or {}
-            for row, cid in zip(out.get("items") or [], chunk_ids):
-                if row.get("status") == "ok" and row.get("mg_def"):
+            for pos_i, row in enumerate(out.get("items") or []):
+                if not isinstance(row, dict):
+                    continue
+                idx = row.get("index")
+                cid = (
+                    chunk_ids[idx]
+                    if isinstance(idx, int) and 0 <= idx < len(chunk_ids)
+                    else (chunk_ids[pos_i] if pos_i < len(chunk_ids) else "")
+                )
+                if cid and row.get("status") == "ok" and row.get("mg_def"):
                     rows[cid] = row
         return rows
 
@@ -2371,35 +2612,89 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         if not isinstance(cache, dict):
             cache = {}
             self._mg_typed_cache = cache
+        from clipwright.animation.mg.type_generation import fingerprint_of
+        from clipwright.animation.type_specs import get_spec
+
+        fact_ids = getattr(self, "_fact_clip_ids", set()) or set()
+        seen_fps = set(getattr(self, "_anim_fingerprints", {}) or {})
+        batch_fps: set[str] = set()
+        tl_w = getattr(self, "_tl_width", 1920)
+        tl_h = getattr(self, "_tl_height", 1080)
+        tl_fps = float(getattr(self, "_tl_fps", 30.0) or 30.0)
+        cat_ctx = getattr(self, "_mg_category_context", {}) or {}
+        vis_prompt = getattr(self, "_vision_prompt", "") or ""
+        try:
+            cat_dict = self._category_anim_context_dict()
+        except Exception:
+            cat_dict = {}
+
         items: list[dict[str, Any]] = []
         clip_ids: list[str] = []
         for _track, c, aid, _aname, marker, style in logic_jobs:
             if str(aid) == "mg_dynamic":
                 continue
             spec_id = str(aid)
-            from clipwright.animation.type_specs import get_spec
-
             if get_spec(spec_id) is None:
                 continue
             cid = str(getattr(c, "id", "") or "")
-            if not cid:
+            if not cid or cid in fact_ids:
                 continue
+            raw_dur = getattr(c, "duration_sec", None)
+            if raw_dur is not None:
+                window_dur = self._effective_anim_window(c)
+                if window_dur < 0.45:
+                    continue
+                dur_s = min(window_dur, 6.0)
+            else:
+                dur_s = 4.0
             text = self._strip_json_payload(
-                marker.get("text", self._extract_text_content(c, marker)) if isinstance(marker, dict) else "")
+                marker.get("text", self._extract_text_content(c, marker))
+                if isinstance(marker, dict) else ""
+            )
             if not text:
                 text = "逻辑关系"
-            meta = c.metadata or {}
+            fp = fingerprint_of(spec_id, text)
+            if fp in seen_fps or fp in batch_fps:
+                continue
+            batch_fps.add(fp)
+
+            _, _, payload_style, payload_data = self._extract_payload_fields(marker, "")
+            effective_style = _merge_payload_style(style, payload_style)
+            meta = getattr(c, "metadata", None) or {}
+            scene_ctx: dict[str, Any] = {
+                "clip_id": cid, "title": meta.get("title", ""),
+                "keywords": meta.get("keywords", []),
+                "description": meta.get("description", ""),
+            }
+            gen_content = text
+            if (isinstance(payload_data, (dict, list)) and payload_data) or (
+                isinstance(payload_data, str) and payload_data.strip()
+            ):
+                scene_ctx["data"] = payload_data
+                gen_content = (
+                    f"{text}\n\n## 结构化数据（请准确呈现在图表/元素中）\n"
+                    + json.dumps(payload_data, ensure_ascii=False)
+                )
+            if isinstance(payload_style, str) and payload_style.strip():
+                scene_ctx["style_hint"] = payload_style.strip()
+            try:
+                persona_dict = self._persona_anim_context_dict(effective_style)
+            except Exception:
+                persona_dict = {}
+
             items.append({
                 "type_id": spec_id,
-                "text_content": text,
-                "duration_s": min(float(c.duration_sec or 4.0), 6.0),
-                "persona_style": style or {},
-                "scene_context": {
-                    "clip_id": cid, "title": meta.get("title", ""),
-                    "keywords": meta.get("keywords", []),
-                    "description": meta.get("description", ""),
-                },
-                "width": self._tl_width, "height": self._tl_height,
+                "description": str(meta.get("description") or text),
+                "text_content": gen_content,
+                "duration_s": dur_s,
+                "category": cat_dict,
+                "persona": persona_dict,
+                "persona_style": effective_style,
+                "scene_context": scene_ctx,
+                "category_context": cat_ctx,
+                "vision_prompt": vis_prompt,
+                "width": tl_w, "height": tl_h,
+                "fps": tl_fps,
             })
             clip_ids.append(cid)
         if not items:
@@ -2408,8 +2703,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         for cid, row in rows.items():
             cache[cid] = {
                 "mg_def": row["mg_def"], "html": row.get("html", ""),
+                "params": row.get("params") or {},
                 "issues": row.get("issues") or [], "motion": row.get("motion") or {},
                 "duration_s": row.get("duration_s"), "method": row.get("method") or "batch",
+                "prompt_version": row.get("prompt_version") or "",
+                "readability_fix": row.get("readability_fix") or [],
             }
         if cache:
             add_event(context.pipeline_id, "animation", "mg_batch_prefetch",
@@ -2420,10 +2718,20 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         只覆盖 mg_dynamic、非事实片段；批量失败/任务数超上限时原路径逐段生成。
         """
+        if os.environ.get("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", "").strip() in ("1", "true", "yes"):
+            return
         cache = getattr(self, "_mg_batch_cache", None)
         if not isinstance(cache, dict):
             cache = {}
             self._mg_batch_cache = cache
+        tl_w = getattr(self, "_tl_width", 1920)
+        tl_h = getattr(self, "_tl_height", 1080)
+        tl_fps = float(getattr(self, "_tl_fps", 30.0) or 30.0)
+        cat_ctx = getattr(self, "_mg_category_context", {}) or {}
+        vis_prompt = getattr(self, "_vision_prompt", "") or ""
+        img_index = getattr(self, "_image_index", None)
+        persona_guide = str(getattr(self, "_persona_prompt", "") or "")
+
         items: list[dict[str, Any]] = []
         clip_ids: list[str] = []
         for _track, c, aid, _aname, marker, style in logic_jobs:
@@ -2432,24 +2740,58 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             cid = str(getattr(c, "id", "") or "")
             if not cid or cid in getattr(self, "_fact_clip_ids", set()):
                 continue
-            payload = marker.get("payload") if isinstance(marker, dict) else None
-            desc = str((payload or {}).get("description") or "") if isinstance(payload, dict) else ""
-            text = str((payload or {}).get("text") or "") if isinstance(payload, dict) else ""
+            raw_dur = getattr(c, "duration_sec", None)
+            if raw_dur is not None:
+                window_dur = self._effective_anim_window(c)
+                if window_dur < 0.45:
+                    continue
+                dur_s = min(window_dur, 6.0)
+            else:
+                dur_s = 4.0
+
+            desc, text_parts, payload_style, payload_data = self._extract_payload_fields(marker, "")
             if not desc:
-                desc = str((c.metadata or {}).get("description") or c.text or "")
+                desc = str((getattr(c, "metadata", None) or {}).get("description") or getattr(c, "text", "") or "")
             if not desc:
                 continue
-            meta = c.metadata or {}
+            effective_style = _merge_payload_style(style, payload_style)
+            meta = getattr(c, "metadata", None) or {}
+            scene_ctx: dict[str, Any] = {
+                "clip_id": cid, "title": meta.get("title", ""),
+                "keywords": meta.get("keywords", []),
+                "description": meta.get("description", ""),
+            }
+            gen_desc = desc
+            if (isinstance(payload_data, (dict, list)) and payload_data) or (
+                isinstance(payload_data, str) and payload_data.strip()
+            ):
+                scene_ctx["data"] = payload_data
+                gen_desc = (
+                    f"{gen_desc}\n\n## 结构化数据（请准确呈现在图表/元素中）\n"
+                    + json.dumps(payload_data, ensure_ascii=False)
+                )
+            if isinstance(payload_style, str) and payload_style.strip():
+                scene_ctx["style_hint"] = payload_style.strip()
+            if img_index:
+                gen_desc = gen_desc + self._format_image_index_prompt(img_index)
+            if persona_guide:
+                style_hint = effective_style.get("style_description", "")
+                gen_desc = (
+                    f"{gen_desc}\n\n## 创作者 Persona 动画风格指引（最高优先级）\n"
+                    f"{persona_guide[:2000]}"
+                    + (f"\n\n## 视觉风格摘要\n{style_hint}" if style_hint else "")
+                )
+
             items.append({
-                "description": desc,
-                "text_content": self._strip_json_payload(text) or self._extract_text_content(c, marker),
-                "persona_style": style or {},
-                "scene_context": {
-                    "clip_id": cid, "title": meta.get("title", ""),
-                    "keywords": meta.get("keywords", []),
-                    "description": meta.get("description", ""),
-                },
-                "width": self._tl_width, "height": self._tl_height,
+                "description": gen_desc,
+                "text_content": self._strip_json_payload(text_parts) or self._extract_text_content(c, marker),
+                "duration_s": dur_s,
+                "persona_style": effective_style,
+                "scene_context": scene_ctx,
+                "category_context": cat_ctx,
+                "vision_prompt": vis_prompt,
+                "width": tl_w, "height": tl_h,
+                "fps": tl_fps,
             })
             clip_ids.append(cid)
         if not items:
@@ -2457,8 +2799,13 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         rows = await self._run_mg_batch_chunks(items, clip_ids)
         for cid, row in rows.items():
             cache[cid] = {
-                "success": True, "mg_def": row["mg_def"],
+                "success": True,
+                "mg_def": row["mg_def"],
+                "html": row.get("html", ""),
+                "params": row.get("params") or {},
                 "method": row.get("method") or "batch",
+                "fallback_template": row.get("fallback_template"),
+                "generation_id": row.get("generation_id", ""),
             }
         if cache:
             add_event(context.pipeline_id, "animation", "mg_batch_prefetch",
@@ -2495,6 +2842,13 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             self._create_fallback_text_clip(anim_track, vid_clip, anim_name, text_content, duration)
             return
 
+        window_dur = self._effective_anim_window(vid_clip)
+        if window_dur < 0.45:
+            self._add_trace_warning(
+                f"LLM MG 动画 {anim_name} 场景窗口过短 ({window_dur:.2f}s < 0.45s)，已跳过"
+            )
+            return
+
         cached_mg = getattr(self, "_mg_batch_cache", {}).pop(
             str(getattr(vid_clip, "id", "") or ""), None)
         if cached_mg:
@@ -2511,35 +2865,39 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             mg_gen = _CachedMG(cached_mg)
 
         # 解析 JSON payload：优先 catalog 已解析的结构化字段（marker["payload"]），
-        # 否则把 text_content 当 JSON 串解析（旧 marker 兼容）
-        description = text_content
-        text_parts = ""
-        payload = marker.get("payload") if marker else None
-        if isinstance(payload, dict):
-            description = payload.get("description", "") or text_content
-            text_parts = payload.get("text", "") or ""
-        elif text_content and text_content.strip().startswith("{"):
-            try:
-                import json as _json
-                payload = _json.loads(text_content.strip())
-                description = payload.get("description", text_content)
-                text_parts = payload.get("text", "")
-            except Exception:
-                pass  # 解析失败则使用原始值
+        # 否则把 text_content 当 JSON 串解析（旧 marker 兼容），同时消费 data 与 style
+        description, text_parts, payload_style, payload_data = self._extract_payload_fields(
+            marker, text_content
+        )
+        effective_persona_style = _merge_payload_style(persona_style, payload_style)
 
         scene_meta = vid_clip.metadata or {}
-        scene_context = {
+        scene_context: dict[str, Any] = {
             "clip_id": str(getattr(vid_clip, "id", "") or ""),
             "title": scene_meta.get("title", ""),
             "keywords": scene_meta.get("keywords", []),
             "description": scene_meta.get("description", ""),
         }
+        has_payload_data = (
+            bool(payload_data)
+            if isinstance(payload_data, (dict, list))
+            else bool(str(payload_data or "").strip())
+        )
+        if has_payload_data:
+            scene_context["data"] = payload_data
+        if isinstance(payload_style, str) and payload_style.strip():
+            scene_context["style_hint"] = payload_style.strip()
 
         # 图片语义索引注入 mg_dynamic 生成 prompt — 让 LLM 理解图片内容后
         # 主动选择语义匹配的图片放入动画 image 元素（防图标语义错配）
         gen_description = description
+        if has_payload_data:
+            gen_description = (
+                f"{gen_description}\n\n## 结构化数据（请准确呈现在图表/元素中）\n"
+                + json.dumps(payload_data, ensure_ascii=False)
+            )
         if getattr(self, "_image_index", None):
-            gen_description = description + self._format_image_index_prompt(self._image_index)
+            gen_description = gen_description + self._format_image_index_prompt(self._image_index)
 
         # 数据/事实型 mg_dynamic → 联网搜索 + **抓正文**，注入事实上下文
         # （门控：描述命中数据/事实关键词 AND 搜索可用才执行；任何异常回退空串）
@@ -2554,9 +2912,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 try:
                     found = await self.call_tool(
                         "web_search", query=gen_description[:120], max_results=5)
-                    payload = getattr(found, "output", None) or {}
-                    if isinstance(payload, dict):
-                        results = list(payload.get("results") or [])
+                    search_out = getattr(found, "output", None) or {}
+                    if isinstance(search_out, dict):
+                        results = list(search_out.get("results") or [])
                 except Exception as exc:  # noqa: BLE001 — 能力不可用就没有事实参考
                     logger.info("AnimationAgent: web_search 能力不可用（%s）", exc)
                     results = []
@@ -2587,10 +2945,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         # 问题3修复：Persona prompt（prompt.md 风格指引）注入 MG 生成描述——
         # 此前 _persona_prompt 只捕获未使用，Zam 的动画风格（逐字出现/硬切闪现/
         # 冷色调+高对比/警示黄深红标注）完全没进动画生成。
-        persona_style = persona_style or {}
         persona_guide = getattr(self, "_persona_prompt", "") or ""
         if persona_guide:
-            style_hint = persona_style.get("style_description", "")
+            style_hint = effective_persona_style.get("style_description", "")
             gen_description = (
                 f"{gen_description}\n\n## 创作者 Persona 动画风格指引（最高优先级）\n"
                 f"{persona_guide[:2000]}"
@@ -2603,7 +2960,12 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 plan = getattr(self, "_animation_plans", {}).get(str(vid_clip.id))
                 if plan is None:
                     from clipwright.animation.prompting import build_animation_plan
-                    plan = build_animation_plan(description, self._mg_category_context, duration)
+                    plan = build_animation_plan(
+                        description,
+                        self._mg_category_context,
+                        duration,
+                        persona_style=effective_persona_style,
+                    )
                 mg_gen._active_plan = plan
             except Exception:  # 计划失败不阻断生成
                 pass
@@ -2616,21 +2978,36 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             if os.environ.get("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", "").strip() in ("1", "true", "yes"):
                 result = await self._generate_mg_via_agentic(
                     description=gen_description, text_content=text_parts or text_content,
-                    persona_style=persona_style or {}, scene_context=scene_context,
+                    persona_style=effective_persona_style, scene_context=scene_context,
                     category_context=self._mg_category_context,
                     vision_prompt=getattr(self, "_vision_prompt", "") or "", web_context=web_context,
+                    duration_s=duration,
                 )
             if not result.get("mg_def"):
-                result = await _generate(
-                    description=gen_description,
-                    text_content=text_parts or text_content,
-                    persona_style=persona_style or {},
-                    scene_context=scene_context,
-                    category_context=self._mg_category_context,
-                    vision_prompt=getattr(self, "_vision_prompt", "") or "",
-                    web_context=web_context,
-                    width=self._tl_width, height=self._tl_height, fps=self._tl_fps,
-                )
+                gen_kwargs: dict[str, Any] = {
+                    "description": gen_description,
+                    "text_content": text_parts or text_content,
+                    "persona_style": effective_persona_style,
+                    "scene_context": scene_context,
+                    "category_context": self._mg_category_context,
+                    "vision_prompt": getattr(self, "_vision_prompt", "") or "",
+                    "web_context": web_context,
+                    "width": self._tl_width,
+                    "height": self._tl_height,
+                    "fps": self._tl_fps,
+                    "duration_s": duration,
+                }
+                try:
+                    sig = inspect.signature(_generate)
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    if not has_var_kw:
+                        gen_kwargs = {k: v for k, v in gen_kwargs.items() if k in sig.parameters}
+                except (TypeError, ValueError):
+                    pass
+                result = await _generate(**gen_kwargs)
         except Exception as e:
             logger.exception("AnimationAgent: llm_mg.generate() 异常: %s", e)
             self._create_fallback_text_clip(anim_track, vid_clip, anim_name, text_content, duration)
@@ -2684,24 +3061,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         html = result.get("html", "")
         mg_def = result.get("mg_def", {})
 
-        # 不允许降级：mg_dynamic 也确定性补主运动（>=4% 画布），再重建 HTML。
-        if isinstance(mg_def, dict) and mg_def:
-            try:
-                from clipwright.animation.mg.type_generation import ensure_motion_floor
-                from clipwright.animation.mg_renderer import MGRenderer
-                fixed = ensure_motion_floor(mg_def, width=int(self._tl_width or 1920))
-                if fixed != mg_def:
-                    mg_def = fixed
-                    html = MGRenderer.render(
-                        mg_def, result.get("params") or {},
-                        width=int(self._tl_width or 1920),
-                        height=int(self._tl_height or 1080),
-                        fps=float(self._tl_fps or 30),
-                    )
-            except Exception as exc:  # noqa: BLE001
-                _note("mg_motion_fix_failed", f"{type(exc).__name__}: {exc}",
-                      impact="该段 MG 动效可能仍偏弱")
-
         if not html:
             _note(
                 "llm_mg_failed_no_template",
@@ -2714,13 +3073,13 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         # P1-03：窗口不足时跳过（同模板 MG 路径）——否则 clip 被钳到窗口、
         # HTML 仍按自身时长渲染，尾部/退场被硬切且无任何提示。
         mg_dur = float(mg_def.get("duration_sec") or duration)
-        if vid_clip.duration_sec < mg_dur - 0.05:
+        if window_dur < mg_dur - 0.05:
             self._add_trace_warning(
                 f"LLM MG 动画 {anim_name} 时长 {mg_dur:.2f}s 超过场景窗口 "
-                f"{vid_clip.duration_sec:.2f}s，已跳过（窗口不足）"
+                f"{window_dur:.2f}s，已跳过（窗口不足）"
             )
             return
-        clip_dur = min(mg_dur, vid_clip.duration_sec)
+        clip_dur = min(mg_dur, window_dur)
 
         anim_clip = Clip(
             id=_uid("mgd"),
@@ -2978,7 +3337,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         prev_clip: Clip | None,
         anim_id: str,
         anim_name: str,
-    ) -> None:
+        *,
+        no_xfade: bool | None = None,
+    ) -> bool:
         """为 clip 设置过渡动画属性，供 RenderService 使用 xfade filter。
 
         AnimationRegistry 中的 transition 动画：
@@ -2987,7 +3348,37 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         - push_left/push_right/wipe_left/zoom_in/glitch/pixel_dissolve/slide_up → xfade type
         """
         if prev_clip is None:
-            return
+            return False
+
+        meta = clip.metadata or {}
+        tl_meta = getattr(self, "_timeline_meta", None) or {}
+        if no_xfade is not None:
+            locked = bool(no_xfade)
+        else:
+            locked = (
+                bool(getattr(self, "_no_xfade", False))
+                or bool(
+                    meta.get("no_xfade")
+                    or meta.get("disable_xfade")
+                    or meta.get("narration_anchored")
+                    or meta.get("allow_xfade") is False
+                )
+                or bool(
+                    tl_meta.get("no_xfade")
+                    or tl_meta.get("disable_xfade")
+                    or tl_meta.get("narration_anchored")
+                    or tl_meta.get("allow_xfade") is False
+                )
+            )
+        if locked:
+            logger.info(
+                "AnimationAgent: 时间线禁 xfade / 口播锚定，跳过过渡 %s (%s)",
+                anim_name, anim_id,
+            )
+            self._add_trace_warning(
+                f"口播锚定 / no_xfade 锁定生效，已跳过转场 {anim_name}({anim_id})"
+            )
+            return False
 
         # 从 AnimationRegistry 查找转场持续时间
         anim_def = AnimationRegistry.get(anim_id)
@@ -3017,6 +3408,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         logger.info("AnimationAgent: 过渡 %s → clip=%s (type=%s, dur=%.1fs)",
                     anim_name, clip.id[:8], clip.transition_in, duration_sec)
+        return True
 
     # ── 轨道管理 ──────────────────────────────────────────
 
@@ -3121,31 +3513,39 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         Returns:
             (text, source)，其中 source ∈ {"marker", "metadata", "description", ""}
             - "marker"     ：marker.text —— 制作计划/用户真实旁白
-            - "metadata"   ：metadata.text / label / source_title —— 真实旁白
+            - "metadata"   ：metadata.text / label / title / source_title / narration —— 真实旁白（过滤 v_\\d+_\\d+ 内部代号）
             - "description"：description 正则兜底 —— 场景描述文本（不可作字幕）
             - ""           ：无内容
         """
         # 1. marker 中解析的文字（真实旁白）
         if marker and marker.get("text"):
-            return marker["text"], "marker"
+            m_text = str(marker["text"]).strip()
+            if m_text and not _INTERNAL_CLIP_LABEL_RE.match(m_text):
+                return m_text, "marker"
 
         meta = clip.metadata or {}
 
-        # 2. metadata 直接字段（真实旁白）
-        text = meta.get("text", "") or meta.get("label", "") or meta.get("source_title", "")
-        if text:
-            return text, "metadata"
+        # 2. metadata 直接字段（真实旁白；过滤 v_\d+_\d+ 内部 clip 标签）
+        for key in ("text", "label", "title", "scene_title", "source_title", "narration"):
+            raw_val = meta.get(key, "")
+            if not raw_val:
+                continue
+            val = str(raw_val).strip()
+            if val and not _INTERNAL_CLIP_LABEL_RE.match(val):
+                return val, "metadata"
 
         # 3. description 中标记后面的文字（场景描述兜底，非真实旁白）
         desc = meta.get("description", "") or ""
         if desc:
             import re
-            # 尝试 【文字动画】xxx：text 格式
+            # 尝试 【文字动画】xxx：text 格式（跳过原始 { JSON 片段）
             for m in re.finditer(
                 r'【(?:文字动画|逻辑动画|动画)】\S+\s*[：:—\-]\s*(.+?)(?:$|[\n。！？])',
                 desc,
             ):
-                return m.group(1).strip(), "description"
+                candidate = m.group(1).strip()
+                if candidate and not candidate.startswith("{"):
+                    return candidate, "description"
 
         return "", ""
 
