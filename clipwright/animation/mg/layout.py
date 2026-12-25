@@ -225,24 +225,31 @@ def _dedupe_quote_text(elements: list[dict[str, Any]], params: dict[str, Any]) -
             elements.remove(texts[idx])
 
 
+def _kf_opacity(kf: Any, default: float = 1.0) -> float:
+    if not isinstance(kf, dict):
+        return default
+    raw = kf.get("opacity")
+    if raw is None:
+        props = kf.get("properties")
+        if isinstance(props, dict):
+            raw = props.get("opacity")
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 def _extend_element_keyframes(elem: dict[str, Any], old_dur: float, new_dur: float) -> None:
     kfs = elem.get("keyframes")
     if not isinstance(kfs, list) or not kfs or new_dur <= old_dur + 1e-6:
         return
     delta = round(new_dur - old_dur, 4)
-    try:
-        last_op = float(kfs[-1].get("opacity", 1.0))
-    except (TypeError, ValueError):
-        last_op = 1.0
-    has_earlier_visible = False
-    for k in kfs[:-1]:
-        try:
-            if float(k.get("opacity", 1.0)) > 0.0:
-                has_earlier_visible = True
-                break
-        except (TypeError, ValueError):
-            continue
+    last_op = _kf_opacity(kfs[-1], 1.0)
+    has_earlier_visible = any(_kf_opacity(k, 1.0) > 0.0 for k in kfs[:-1])
 
+    new_dur_r = round(new_dur, 4)
     if len(kfs) >= 2 and last_op <= 0.0 and has_earlier_visible:
         prev = kfs[-2]
         try:
@@ -256,13 +263,30 @@ def _extend_element_keyframes(elem: dict[str, Any], old_dur: float, new_dur: flo
             p3 = {k: v for k, v in kfs[-3].items() if k not in ("time", "easing")}
             is_dedicated_hold = p2 == p3
         if is_dedicated_hold:
-            prev["time"] = round(min(new_dur - 0.05, prev_t + delta), 4)
+            min_t = prev_t
+            try:
+                t3 = float(kfs[-3].get("time", 0.0))
+            except (TypeError, ValueError):
+                t3 = 0.0
+            min_t = max(min_t, t3 + 1e-4)
+            target_t = min(new_dur - 0.05, prev_t + delta)
+            if target_t < min_t:
+                if min_t <= prev_t + delta < new_dur_r - 1e-4:
+                    target_t = prev_t + delta
+                elif min_t < new_dur_r:
+                    target_t = min(prev_t + delta, (min_t + new_dur_r) / 2.0)
+                else:
+                    target_t = prev_t
+            prev["time"] = round(target_t, 4)
         else:
-            hold_kf = {k: v for k, v in prev.items() if k != "easing"}
-            hold_kf["time"] = round(min(new_dur - 0.05, prev_t + delta), 4)
-            if float(hold_kf["time"]) > prev_t + 1e-4:
+            target_t = round(min(new_dur - 0.05, prev_t + delta), 4)
+            if target_t <= prev_t + 1e-4 and prev_t + 1e-4 < prev_t + delta < new_dur_r - 1e-4:
+                target_t = round(prev_t + delta, 4)
+            hold_kf = copy.deepcopy({k: v for k, v in prev.items() if k != "easing"})
+            hold_kf["time"] = target_t
+            if float(hold_kf["time"]) > prev_t + 1e-4 and float(hold_kf["time"]) < new_dur_r - 1e-4:
                 kfs.insert(-1, hold_kf)
-        kfs[-1]["time"] = round(new_dur, 4)
+        kfs[-1]["time"] = new_dur_r
     else:
         last_kf = kfs[-1]
         is_hold_end = False
@@ -271,10 +295,10 @@ def _extend_element_keyframes(elem: dict[str, Any], old_dur: float, new_dur: flo
             p_prev = {k: v for k, v in kfs[-2].items() if k not in ("time", "easing")}
             is_hold_end = p_last == p_prev
         if is_hold_end:
-            last_kf["time"] = round(new_dur, 4)
+            last_kf["time"] = new_dur_r
         else:
-            hold_end = {k: v for k, v in last_kf.items() if k != "easing"}
-            hold_end["time"] = round(new_dur, 4)
+            hold_end = copy.deepcopy({k: v for k, v in last_kf.items() if k != "easing"})
+            hold_end["time"] = new_dur_r
             kfs.append(hold_end)
 
 
