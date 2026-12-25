@@ -447,3 +447,152 @@ def test_animation_agent_consumes_payload_data_and_style(monkeypatch) -> None:
     assert captured_typed["persona_style"]["style_preset"] == "gold_black"
     assert captured_typed["scene_context"]["data"] == {"a": 1, "b": 2}
     assert '"b": 2' in captured_typed["content"]
+
+
+def test_strip_opening_preserves_same_line_trailing_prose() -> None:
+    scenes = [{"title": "开场", "description": "开场口播引入 【转场】左推 后续正常画面说明", "duration_sec": 5.0}]
+    out = StructureAgent._strip_opening_animation_markers(scenes, "knowledge_longform")
+    assert "【转场】" not in out[0]["description"]
+    assert "开场口播引入" in out[0]["description"]
+    assert "后续正常画面说明" in out[0]["description"]
+
+
+def test_catalog_newline_colon_json_and_punctuation_boundaries() -> None:
+    m_nl = AnimationCatalog.parse_marker_from_description(
+        '【逻辑动画】mg_dynamic:\n  {\n    "description": "多行图",\n    "text": "X|Y"\n  }'
+    )
+    assert len(m_nl) == 1
+    assert m_nl[0]["anim_id"] == "mg_dynamic" and m_nl[0]["text"] == "X|Y"
+
+    m_non_json_nl = AnimationCatalog.parse_marker_from_description("【文字动画】淡入：\n下一行正常描述")
+    assert len(m_non_json_nl) == 1
+    assert m_non_json_nl[0].get("text", "") == ""
+
+    m_p1 = AnimationCatalog.parse_marker_from_description("【转场】左推，接着进入下一幕")
+    assert m_p1[0]["full_match"] == "【转场】左推" and m_p1[0]["anim_id"] == "push_left"
+
+    m_p2 = AnimationCatalog.parse_marker_from_description("【转场】未知方式，画面淡入展示")
+    assert m_p2[0]["full_match"] == "【转场】未知方式" and m_p2[0]["anim_id"] == "crossfade"
+
+
+def test_edit_agent_split_duration_scale_scene_window(monkeypatch) -> None:
+    from clipwright.config import settings
+    from clipwright.tool.registry import ToolRegistry
+
+    monkeypatch.setattr(settings, "llm_api_key", "")
+
+    async def _fake_exec(name, **kwargs):  # noqa: ANN001, ANN003
+        return SimpleNamespace(status="success", output={"output_path": kwargs.get("output_path", "")})
+
+    monkeypatch.setattr(ToolRegistry, "execute", staticmethod(_fake_exec))
+    monkeypatch.setattr(
+        "clipwright.category.registry.CategoryRegistry.get",
+        staticmethod(lambda _pid: None),
+        raising=False,
+    )
+
+    for scale, raw_dur, max_shot_ms, expected_total in (
+        (2.0, 6.0, 4000, 12.0),
+        (0.5, 12.0, 2500, 6.0),
+    ):
+        agent = EditAgent()
+
+        async def _fake_process(i, scene, *, scene_duration, **kwargs):  # noqa: ANN001, ANN003
+            return [{"asset": {"asset_id": "a1", "duration_sec": scene_duration}, "seg_dur": scene_duration, "processed_path": "p.mp4", "is_pip": False, "placeholder_note": ""}]
+
+        agent._process_scene_units = _fake_process  # type: ignore[method-assign]
+        ctx = AgentContext(
+            pipeline_id=f"p_scale_{scale}",
+            persona_id="",
+            category_plugin_id="",
+            topic="测试",
+            extra_params={
+                "video_mode": "voiceover",
+                "audio_duration_sec": raw_dur * scale,
+                "shot_params": {"base_shot_ms": 5000, "min_shot_ms": 0, "max_shot_ms": max_shot_ms},
+                "shot_cap_policy": "split",
+                "shot_floor_policy": "off",
+            },
+        )
+        inp = EditInput(
+            context=ctx,
+            script_skeleton={
+                "scenes": [{
+                    "title": "主幕",
+                    "description": "展示重点 【文字动画】淡入：核心",
+                    "duration_sec": raw_dur,
+                    "keywords": ["k"],
+                }]
+            },
+            candidate_clips=[{"asset_id": "a1", "duration_sec": 30.0}],
+        )
+        out = asyncio.run(agent.execute(inp, ctx))
+        vid_track = next(t for t in out.timeline.tracks if str(t.kind) == "video")
+        actual_total = sum(c.duration_sec for c in vid_track.clips)
+        assert actual_total == pytest.approx(expected_total, abs=0.05)
+        assert vid_track.clips[0].metadata["scene_duration_sec"] == pytest.approx(expected_total, abs=0.05)
+
+
+def test_internal_label_filtered_across_text_logic_and_prefetch(monkeypatch) -> None:
+    from clipwright.animation.hyperframes_renderer import HyperframesRenderer
+    from clipwright.animation.type_specs import all_specs
+
+    async def _true(*_a, **_kw):
+        return True
+
+    monkeypatch.setattr(HyperframesRenderer, "await_available", staticmethod(_true))
+
+    # 1) _handle_text_animation_async must NOT re-admit marker['text']='v_0_1'
+    captured_text: list[str] = []
+    agent = AnimationAgent()
+    agent._tl_width, agent._tl_height, agent._tl_fps = 1920, 1080, 30.0
+    agent._text_llm_enabled = lambda: True  # type: ignore[method-assign]
+
+    async def _spy_llm_text(vid_clip, text_content, clip_duration, persona_style, **kwargs):  # noqa: ANN001, ANN003
+        captured_text.append(text_content)
+        return Clip(
+            id="tc_spy", kind=ClipKind.TEXT, asset_id="", track_id="tt",
+            start_sec=0.0, duration_sec=clip_duration, text=text_content,
+        )
+
+    agent._build_text_clip_llm = _spy_llm_text  # type: ignore[method-assign]
+    t_track = Track(id="tt", kind=ClipKind.TEXT, index=2)
+    vid = Clip(id="v1", kind=ClipKind.VIDEO, asset_id="a1", track_id="tv", start_sec=0.0, duration_sec=3.0)
+    asyncio.run(agent._handle_text_animation_async(t_track, vid, "text_fade_in", "淡入", {"text": "v_0_1"}, {}))
+    assert captured_text == [""]
+
+    # 2) _handle_logic_animation filters marker['text']='v_0_1' and empty ''
+    logic_captured: list[str] = []
+
+    class _FakeGen:
+        async def generate_for_type(self, **kwargs):  # noqa: ANN003
+            logic_captured.append(kwargs["content"])
+            return SimpleNamespace(
+                ok=True, html="<html>ok</html>", mg_def={"duration_sec": 3.0, "elements": []},
+                raw={"params": {}}, prompt_version="v1", motion={}, issues=[], method="typed",
+            )
+
+    monkeypatch.setattr("clipwright.animation.mg.generator.MGGenerator", lambda: _FakeGen())
+    agent2 = AnimationAgent()
+    agent2._tl_width, agent2._tl_height, agent2._tl_fps = 1920, 1080, 30.0
+    agent2._mg_category_context = {}
+    agent2._fact_clip_ids = set()
+    a_track = Track(id="ta", kind=ClipKind.ANIMATION, index=1)
+    type_id = all_specs()[0].id
+    vid2 = Clip(id="v2", kind=ClipKind.VIDEO, asset_id="a1", track_id="tv", start_sec=0.0, duration_sec=3.0, metadata={"title": "真实标题"})
+    asyncio.run(agent2._handle_logic_animation(a_track, vid2, type_id, "类型", {"text": "v_0_1"}, {}))
+    assert logic_captured == ["真实标题"]
+
+    # 3) _prefetch_typed_mg filters marker['text']='v_0_1'
+    pf_items: list[dict] = []
+
+    async def _fake_call(name, **kwargs):  # noqa: ANN001, ANN003
+        pf_items.extend(kwargs.get("items") or [])
+        return SimpleNamespace(status="success", output={"items": []})
+
+    agent2.call_tool = _fake_call  # type: ignore[method-assign]
+    agent2._mg_typed_cache = {}
+    agent2._typed_generation_enabled = lambda: True  # type: ignore[method-assign]
+    vid3 = Clip(id="v3", kind=ClipKind.VIDEO, asset_id="a1", track_id="tv", start_sec=4.0, duration_sec=3.0, metadata={"title": "预取标题"})
+    asyncio.run(agent2._prefetch_typed_mg([(None, vid3, type_id, "类型", {"text": "v_0_1"}, {})], SimpleNamespace(pipeline_id="p")))
+    assert pf_items and pf_items[0]["text_content"] == "预取标题"
