@@ -466,7 +466,7 @@ const dur=parseFloat(root.dataset.duration);
             left_style = f"right:{20 + x_off}px"
             xform_x = ""
         else:
-            left_style = f"left:{x}px"
+            left_style = f"left:{MGRenderer._css_px(fill(x))}"
             xform_x = ""
 
         if y == "center":
@@ -482,7 +482,7 @@ const dur=parseFloat(root.dataset.duration);
             top_style = f"bottom:{60 + y_off}px"
             xform_y = ""
         else:
-            top_style = f"top:{y}px"
+            top_style = f"top:{MGRenderer._css_px(fill(y))}"
             xform_y = ""
 
         base_transform = f"{xform_x} {xform_y}".strip()
@@ -546,16 +546,16 @@ const dur=parseFloat(root.dataset.duration);
 
             if "perspective" in props:
                 pv = props.pop("perspective")
-                transforms.append(f"perspective({fill(pv)}px)")
+                transforms.append(f"perspective({MGRenderer._css_px(fill(pv))})")
             if "translate_x" in props:
                 tx = props.pop("translate_x")
-                transforms.append(f"translateX({fill(tx)}px)")
+                transforms.append(f"translateX({MGRenderer._css_px(fill(tx))})")
             if "translate_y" in props:
                 ty = props.pop("translate_y")
-                transforms.append(f"translateY({fill(ty)}px)")
+                transforms.append(f"translateY({MGRenderer._css_px(fill(ty))})")
             if "translate_z" in props:
                 tz = props.pop("translate_z")
-                transforms.append(f"translateZ({fill(tz)}px)")
+                transforms.append(f"translateZ({MGRenderer._css_px(fill(tz))})")
             if "scale" in props:
                 s = props.pop("scale")
                 transforms.append(f"scale({fill(s)})")
@@ -574,12 +574,12 @@ const dur=parseFloat(root.dataset.duration);
                     transforms.append(f"{_fn}({fill(rv)}deg)")
             if "blur" in props:
                 bv = props.pop("blur")
-                style_attrs.append(f"filter:blur({fill(bv)}px);")
+                style_attrs.append(f"filter:blur({MGRenderer._css_px(fill(bv))});")
             if "clip_inset" in props:
                 ci = props.pop("clip_inset")
                 if isinstance(ci, (list, tuple)) and len(ci) == 4:
                     style_attrs.append(
-                        "clip-path:inset(" + " ".join(f"{fill(v)}px" for v in ci) + ");")
+                        "clip-path:inset(" + " ".join(MGRenderer._css_px(fill(v)) for v in ci) + ");")
             if "mask" in props:
                 m = props.pop("mask")
                 if isinstance(m, dict):
