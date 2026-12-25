@@ -478,20 +478,20 @@ class TestTransitionDriftCorrection:
         ]
 
     def test_shifts_accumulate_before_each_segment(self) -> None:
-        """`transition_in` 属于**该段起点处**的转场：第 i 段的漂移只累计 i 之前的转场。"""
+        """`transition_in` 在第 i 段与第 i-1 段交界处发生，第 i 段自身也前移 td[i]。"""
         segs = self._segments([0.0, 5.0, 10.0, 15.0], {1: 0.5, 2: 0.5, 3: 0.5})
         shifts = transition_shift_ticks(segs)
-        assert shifts == [0, 0, 60_000, 120_000]
-        assert [ticks_to_seconds(t) for t in shifts] == [0.0, 0.0, 0.5, 1.0]
+        assert shifts == [0, 60_000, 120_000, 180_000]
+        assert [ticks_to_seconds(t) for t in shifts] == [0.0, 0.5, 1.0, 1.5]
 
     def test_shift_lookup_picks_containing_segment(self) -> None:
         segs = self._segments([0.0, 5.0, 10.0], {1: 0.4, 2: 0.4})
         shifts = transition_shift_ticks(segs)
         assert shift_ticks_for(0.0, segs, shifts) == 0
         assert shift_ticks_for(4.999, segs, shifts) == 0
-        assert shift_ticks_for(5.0, segs, shifts) == 0        # 边界点：转场刚开始
-        assert shift_ticks_for(10.0, segs, shifts) == 48_000  # 第二处转场完成后
-        assert shift_ticks_for(99.0, segs, shifts) == 48_000
+        assert shift_ticks_for(5.0, segs, shifts) == 48_000    # 第 2 段起点前移 0.4s
+        assert shift_ticks_for(10.0, segs, shifts) == 96_000   # 第 3 段起点前移 0.8s
+        assert shift_ticks_for(99.0, segs, shifts) == 96_000
         assert shift_ticks_for(1.0, [], []) == 0
 
     def test_garbage_transition_duration_counts_as_zero(self) -> None:
@@ -537,7 +537,7 @@ class TestTransitionDriftCorrection:
     def test_negative_result_clamped_to_zero(self) -> None:
         segs = self._segments([0.0, 0.1, 0.2], {1: 5.0, 2: 0.0})
         shifts = transition_shift_ticks(segs)
-        assert shifts == [0, 0, 600_000]
+        assert shifts == [0, 600_000, 600_000]
         assert corrected_start_sec(0.2, segs, shifts, 30) == 0.0
 
     @pytest.mark.parametrize("bad", ["x", None, object()])
