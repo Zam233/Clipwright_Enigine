@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
@@ -503,20 +504,38 @@ def normalize_duration(mg_def: dict[str, Any], duration_s: float) -> dict[str, A
     return mg_def
 
 
+def _parse_finite_positive_duration(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
+def _coerce_duration_sec(raw: Any) -> float:
+    """将 duration_sec 规整为有限正数（非法/非正/非有限回退 3.0，并下限钳位到 0.5）。"""
+    val = _parse_finite_positive_duration(raw)
+    return round(max(0.5, val if val is not None else 3.0), 3)
+
+
 def ensure_motion_floor(mg_def: dict[str, Any], width: int = 1920) -> dict[str, Any]:
     """确定性补足主运动：不破坏已有合格动效，且严禁把入场 opacity=0 覆写到可见关键帧。"""
     out = copy.deepcopy(mg_def)
     if not isinstance(out, dict):
         return out
     raw_dur = out.get("duration_sec")
-    try:
-        orig_dur = float(raw_dur) if raw_dur is not None else None
-    except (TypeError, ValueError):
-        orig_dur = None
-    dur = round(max(0.5, orig_dur if (orig_dur is not None and orig_dur > 0) else 3.0), 3)
+    orig_dur = _parse_finite_positive_duration(raw_dur)
+    dur = _coerce_duration_sec(raw_dur)
     findings = objective_motion_findings(out, dur, width=width)
     motion = findings.get("motion") or motion_report(out, dur)
     if findings.get("ok") and motion.get("ok"):
+        if orig_dur is None:
+            out["duration_sec"] = dur
+            normalize_duration(out, dur)
         return out
 
     shift = max(24.0, float(width) * 0.05)
@@ -593,14 +612,15 @@ def enforce_motion_floor(
     """
     if not isinstance(mg_def, dict) or not mg_def:
         return mg_def, None, False
-    dur = max(0.5, float(mg_def.get("duration_sec") or 3.0))
+    dur = _coerce_duration_sec(mg_def.get("duration_sec"))
     findings = objective_motion_findings(mg_def, dur, width=width)
-    if findings.get("ok"):
+    if findings.get("ok") and _parse_finite_positive_duration(mg_def.get("duration_sec")) is not None:
         return mg_def, findings, False
     fixed = ensure_motion_floor(mg_def, width=width)
     if fixed == mg_def:
         return mg_def, findings, False
-    return fixed, objective_motion_findings(fixed, dur, width=width), True
+    post_dur = _coerce_duration_sec(fixed.get("duration_sec") or dur)
+    return fixed, objective_motion_findings(fixed, post_dur, width=width), True
 
 
 async def generate_for_type(
