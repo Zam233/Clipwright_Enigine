@@ -18,9 +18,12 @@ MG 动画 JSON 格式:
 
 from __future__ import annotations
 
+import base64
 import json
 import math
+import mimetypes
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -66,17 +69,44 @@ class MGRenderer:
         "background_position": "background-position",
         "font_stretch": "font-stretch",
         "mix_blend_mode": "mix-blend-mode",
+        "text_stroke": "-webkit-text-stroke",
     }
+
+    # 需要自动补 px 单位的数值长度属性
+    _PX_PROPS: set[str] = {
+        "width", "height", "border_radius", "font_size", "letter_spacing", "border_width",
+    }
+
+    _CJK_FONT_FALLBACK = (
+        "'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', "
+        "'Noto Sans CJK SC', 'Hiragino Sans GB', 'SimHei', sans-serif"
+    )
+
+    _NUM_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 
     # 元素级已显式渲染/结构性字段，静态透传时排除，避免重复输出
     STATIC_EXCLUDE_KEYS = {
-        "type", "content", "shape", "color", "background", "src",
+        "type", "content", "shape", "color", "background", "background_image", "src",
         "x", "y", "x_offset", "y_offset", "keyframes",
         "font_size", "font_color", "font_weight",
         "width", "height", "border_radius",
         "stroke_width", "stroke_color", "border_width", "border_color",
-        "text_gradient", "text_stroke",
+        "text_gradient",
     }
+
+    @staticmethod
+    def _css_px(val: Any) -> str:
+        """为纯数值或纯数字字符串补齐 px 单位；已有单位/表达式（%/px/em/var(...)）原样保留。"""
+        if isinstance(val, bool):
+            return str(val)
+        if isinstance(val, (int, float)):
+            if isinstance(val, float) and val.is_integer():
+                return f"{int(val)}px"
+            return f"{val}px"
+        s = str(val).strip()
+        if MGRenderer._NUM_STR_RE.fullmatch(s):
+            return f"{s}px"
+        return str(val)
 
     # CSS 值中的 url(...) 会触发 headless Chrome 主动请求（SSRF /
     # 本地文件读取），LLM 生成的 MG JSON 不可信 → 一律中和。
@@ -91,14 +121,35 @@ class MGRenderer:
         return value
 
     @staticmethod
-    def _safe_image_src(src: str) -> str:
-        """D12：图片源白名单——防 SSRF 与越权本地文件读取。
+    def _inline_image_file(rp: Path) -> str:
+        """将已验证的本地图片文件内联为 data:image/*;base64,...。"""
+        ext = rp.suffix.lower()
+        mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".svg": "image/svg+xml",
+            ".bmp": "image/bmp",
+        }
+        mime = mime_map.get(ext)
+        if not mime:
+            guessed, _ = mimetypes.guess_type(rp.name)
+            mime = guessed if guessed and guessed.startswith("image/") else "image/png"
+        b64 = base64.b64encode(rp.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+
+    @staticmethod
+    def _safe_image_src(src: str, *, base_dir: str | Path | None = None) -> str:
+        """D12：图片源白名单——防 SSRF 与越权本地文件读取，并内联安全本地图片。
 
         - ``data:image/*``：允许（内联，无外部请求）
-        - ``http(s)://`` / 协议相对 ``//``：拒绝（Chrome 会主动请求 → SSRF）
-        - ``file://`` / 绝对路径：必须落在媒体白名单目录内且文件存在
-        - 相对路径：拒绝 ``..`` 穿越；存在则转 file:// URI，否则原样保留
-          （由 Chrome 相对 HTML 文档解析，不产生外部请求）
+        - ``http(s)://`` / 协议相对 ``//`` / UNC ``\\\\``：拒绝（Chrome 会主动请求 → SSRF）
+        - ``file://`` / 绝对路径：拒绝非空且非 localhost 的 netloc；经 unquote 解码后
+          必须落在媒体白名单目录内且文件存在，存在则内联为 ``data:image/*;base64,...``
+        - 相对路径：先 ``unquote`` 再拒绝 ``..`` 穿越；存在则内联为 ``data:image/*;base64,...``，
+          不存在的普通相对路径（测试 mock）原样保留。
 
         返回空串表示拒绝渲染该元素。
         """
@@ -108,16 +159,25 @@ class MGRenderer:
         low = s.lower()
         if low.startswith("data:image/"):
             return s
-        if low.startswith(("http://", "https://", "//")):
+        if low.startswith(("http://", "https://", "//", "\\\\")):
             return ""
         if low.startswith("file://"):
-            raw = s[7:]
-            # file:///C:/... → C:/...；file://host/path 不接受 host 形式
+            parsed = urllib.parse.urlsplit(s)
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                return ""
+            raw = urllib.parse.unquote(parsed.path or "")
+            # file:///C:/... → C:/...
             if raw.startswith("/") and re.match(r"^/[A-Za-z]:", raw):
                 raw = raw[1:]
             p = Path(raw)
         else:
-            p = Path(s)
+            unquoted = urllib.parse.unquote(s)
+            unquoted_low = unquoted.lower()
+            if unquoted_low.startswith(("http://", "https://", "//", "\\\\")):
+                return ""
+            if ".." in unquoted.replace("\\", "/").split("/"):
+                return ""
+            p = Path(unquoted)
         # Windows 盘符路径在 POSIX 宿主上不是 absolute（Path 语义按宿主判定），
         # 若不显式识别，`file:///C:/Windows/win.ini` 会落进「相对路径原样保留」分支，
         # 把宿主外部路径直接写进 HTML（跨平台越权本地文件读取）。
@@ -126,11 +186,17 @@ class MGRenderer:
             if p.is_absolute() or win_abs:
                 from clipwright.security import assert_allowed_path
                 rp = assert_allowed_path(p.resolve())
-                return rp.as_uri() if rp.exists() else ""
+                return MGRenderer._inline_image_file(rp) if rp.is_file() else ""
             if ".." in p.parts:
                 return ""
-            if p.exists():
-                return p.resolve().as_uri()
+            if base_dir is not None:
+                from clipwright.security import is_within
+                base_p = Path(base_dir).resolve()
+                cand = (base_p / p).resolve()
+                if is_within(base_p, cand) and cand.is_file():
+                    return MGRenderer._inline_image_file(cand)
+            if p.exists() and p.is_file():
+                return MGRenderer._inline_image_file(p.resolve())
             return s
         except Exception:
             return ""
@@ -246,6 +312,7 @@ class MGRenderer:
         width: int | None = None,
         height: int | None = None,
         fps: float = 30.0,
+        base_dir: str | Path | None = None,
     ) -> str:
         """将 MG 动画定义渲染为完整的 HTML 页面（供 Hyperframes 渲染）。
 
@@ -269,9 +336,17 @@ class MGRenderer:
         bg = MGRenderer._sanitize_css_value(
             mg_def.get("style", {}).get("background", "transparent")
         )
-        font_family = MGRenderer._sanitize_css_value(
+        raw_font_family = MGRenderer._sanitize_css_value(
             mg_def.get("style", {}).get("font_family", "sans-serif")
         )
+        raw_ff_str = str(raw_font_family or "sans-serif").strip()
+        if "microsoft yahei" not in raw_ff_str.lower() and "noto sans sc" not in raw_ff_str.lower():
+            if raw_ff_str.lower() == "sans-serif":
+                font_family = MGRenderer._CJK_FONT_FALLBACK
+            else:
+                font_family = f"{raw_ff_str}, {MGRenderer._CJK_FONT_FALLBACK}"
+        else:
+            font_family = raw_ff_str
         variables = MGRenderer.build_variables(mg_def, params)
         bound_ids = {str(v["id"]) for v in variables}
 
@@ -280,7 +355,9 @@ class MGRenderer:
         js_code = []
 
         for i, elem in enumerate(mg_def.get("elements", [])):
-            result = MGRenderer._render_element(elem, params, i, dur, bound_ids=bound_ids)
+            result = MGRenderer._render_element(
+                elem, params, i, dur, bound_ids=bound_ids, canvas_w=int(w or 1920), base_dir=base_dir,
+            )
             if result:
                 elements_html.append(result["html"])
                 css_animations.append(result["css"])
@@ -321,6 +398,8 @@ const dur=parseFloat(root.dataset.duration);
     def _render_element(
         elem: dict, params: dict, idx: int, total_dur: float,
         bound_ids: set[str] | None = None,
+        canvas_w: int = 1920,
+        base_dir: str | Path | None = None,
     ) -> dict | None:
         """渲染单个元素 → {html, css, js}。
 
@@ -413,45 +492,86 @@ const dur=parseFloat(root.dataset.duration);
         # 960×540，正是 `verify_mg_fastpath` 一开始误判为"Chrome 裁剪"的那 53%）。
         anchor_transform = "" if elem_type == "bg" else base_transform
 
+        # 规范化关键帧：展平 properties、按时间排序、补齐 0.0% 与 100.0% 端点（与 fill-mode: both 协同）
+        dur_safe = max(float(total_dur or 0.0), 0.01)
+
+        def _unpack_kf(raw_kf: dict[str, Any]) -> dict[str, Any]:
+            unpacked: dict[str, Any] = {}
+            raw_nested = raw_kf.get("properties")
+            if isinstance(raw_nested, dict):
+                unpacked.update(raw_nested)
+            for k_item, v_item in raw_kf.items():
+                if k_item not in ("time", "properties"):
+                    unpacked[k_item] = v_item
+            return unpacked
+
+        normalized_kfs: list[tuple[float, dict[str, Any]]] = []
+        for raw_kf in kfs:
+            if not isinstance(raw_kf, dict):
+                continue
+            try:
+                kf_t = max(0.0, min(float(raw_kf.get("time", 0.0)), dur_safe))
+            except (TypeError, ValueError):
+                kf_t = 0.0
+            normalized_kfs.append((kf_t, _unpack_kf(raw_kf)))
+
+        if not normalized_kfs:
+            logger.warning("MG 元素 #%d (%s) 无有效关键帧，已跳过", idx, elem.get("type", "text"))
+            return None
+
+        normalized_kfs.sort(key=lambda item: item[0])
+        if normalized_kfs[0][0] > 1e-6:
+            first_props = {k: v for k, v in normalized_kfs[0][1].items() if k != "easing"}
+            if "opacity" not in first_props or first_props.get("opacity") != 0:
+                first_props["opacity"] = 0
+            normalized_kfs.insert(0, (0.0, first_props))
+
+        if normalized_kfs[-1][0] < dur_safe - 1e-6:
+            acc_props: dict[str, Any] = {}
+            for _, kf_p in normalized_kfs:
+                for pk, pv in kf_p.items():
+                    if pk != "easing":
+                        acc_props[pk] = pv
+            if not acc_props:
+                acc_props = {"opacity": 1}
+            normalized_kfs.append((dur_safe, acc_props))
+
         # 构建 CSS keyframes
         css_parts = [f"@keyframes {anim_name}{{"]
-        for kf in kfs:
-            # 审计 P1 修复：关键帧时间防御性钳制到 [0, total_dur]，
-            # 越界 time 会生成 >100% 的 CSS stop，被 Chromium 忽略导致尾部动画不可预测
-            kf_time = max(0.0, min(float(kf.get("time", 0)), max(total_dur, 0.01)))
-            pct = (kf_time / max(total_dur, 0.01)) * 100
-            props = {k: v for k, v in kf.items() if k != "time"}
+        for kf_time, raw_props in normalized_kfs:
+            pct = (kf_time / dur_safe) * 100
+            props = dict(raw_props)
             transforms = []
             style_attrs = []
 
-            if "scale" in props:
-                s = props.pop("scale")
-                transforms.append(f"scale({fill(s)})")
-            if "rotate" in props:
-                r = props.pop("rotate")
-                transforms.append(f"rotate({fill(r)}deg)")
-            if "translate_y" in props:
-                ty = props.pop("translate_y")
-                transforms.append(f"translateY({fill(ty)}px)")
+            if "perspective" in props:
+                pv = props.pop("perspective")
+                transforms.append(f"perspective({fill(pv)}px)")
             if "translate_x" in props:
                 tx = props.pop("translate_x")
                 transforms.append(f"translateX({fill(tx)}px)")
+            if "translate_y" in props:
+                ty = props.pop("translate_y")
+                transforms.append(f"translateY({fill(ty)}px)")
             if "translate_z" in props:
                 tz = props.pop("translate_z")
                 transforms.append(f"translateZ({fill(tz)}px)")
+            if "scale" in props:
+                s = props.pop("scale")
+                transforms.append(f"scale({fill(s)})")
             if "scale_x" in props:
                 sx = props.pop("scale_x")
                 transforms.append(f"scaleX({fill(sx)})")
             if "scale_y" in props:
                 sy = props.pop("scale_y")
                 transforms.append(f"scaleY({fill(sy)})")
+            if "rotate" in props:
+                r = props.pop("rotate")
+                transforms.append(f"rotate({fill(r)}deg)")
             for _rot, _fn in (("rotate_x", "rotateX"), ("rotate_y", "rotateY"), ("rotate_z", "rotateZ")):
                 if _rot in props:
                     rv = props.pop(_rot)
                     transforms.append(f"{_fn}({fill(rv)}deg)")
-            if "perspective" in props:
-                pv = props.pop("perspective")
-                transforms.insert(0, f"perspective({fill(pv)}px)")
             if "blur" in props:
                 bv = props.pop("blur")
                 style_attrs.append(f"filter:blur({fill(bv)}px);")
@@ -475,8 +595,8 @@ const dur=parseFloat(root.dataset.duration);
                     except (TypeError, ValueError):
                         pass
             if "width" in props:
-                w = props.pop("width")
-                style_attrs.append(f"width:{fill(w)}px;")
+                w_kf = props.pop("width")
+                style_attrs.append(f"width:{MGRenderer._css_px(fill(w_kf))};")
 
             # 逐关键帧 easing → animation-timing-function（CSS 规范特性，Chromium/Hyperframes 支持）
             easing = props.pop("easing", None)
@@ -488,7 +608,10 @@ const dur=parseFloat(root.dataset.duration);
                 stop += f"transform:{tf};"
             for k, v in props.items():
                 css_key = MGRenderer.KEYFRAME_CSS_MAP.get(k, k)
-                stop += f"{css_key}:{bindable(MGRenderer._sanitize_css_value(v))};"
+                val_out = bindable(MGRenderer._sanitize_css_value(v))
+                if k in MGRenderer._PX_PROPS:
+                    val_out = MGRenderer._css_px(val_out)
+                stop += f"{css_key}:{val_out};"
             stop += "".join(style_attrs)
             stop += timing
             stop += "}"
@@ -509,7 +632,8 @@ const dur=parseFloat(root.dataset.duration);
                 continue
             css_key = MGRenderer.KEYFRAME_CSS_MAP.get(k)
             if k == "text_stroke" and isinstance(v, str) and v.strip():
-                static_style += f"-webkit-text-stroke:{MGRenderer._esc(v.strip())};"
+                ts_val = bindable(MGRenderer._sanitize_css_value(v.strip()))
+                static_style += f"-webkit-text-stroke:{MGRenderer._esc(str(ts_val))};"
             elif k == "opacity" and isinstance(v, (int, float)):
                 static_style += f"opacity:{max(0.0, min(1.0, float(v)))};"
             elif k == "font_italic" and isinstance(v, bool):
@@ -524,12 +648,23 @@ const dur=parseFloat(root.dataset.duration);
                 except (TypeError, ValueError):
                     pass
             elif css_key and isinstance(v, (str, int, float)):
-                static_style += f"{css_key}:{bindable(MGRenderer._sanitize_css_value(v))};"
+                val_out = bindable(MGRenderer._sanitize_css_value(v))
+                if k in MGRenderer._PX_PROPS:
+                    val_out = MGRenderer._css_px(val_out)
+                static_style += f"{css_key}:{val_out};"
 
         if elem_type == "text":
-            font_size = fill(elem.get("font_size", 48))
+            font_size_css = MGRenderer._css_px(fill(elem.get("font_size", 48)))
             font_color = bindable(elem.get("font_color", "#ffffff"))
             font_weight = fill(elem.get("font_weight", "normal"))
+            if not elem.get("text_stroke") and elem.get("stroke_width"):
+                try:
+                    sw_t = float(fill(elem.get("stroke_width")))
+                except (TypeError, ValueError):
+                    sw_t = 0.0
+                if sw_t > 0:
+                    sc_t = bindable(MGRenderer._sanitize_css_value(elem.get("stroke_color", "#000000")))
+                    static_style += f"-webkit-text-stroke:{sw_t:g}px {MGRenderer._esc(str(sc_t))};"
             var_attr = f' data-var-text="{var_text_id}"' if var_text_id else ""
             gradient_css = ""
             if elem.get("text_gradient") and elem.get("background"):
@@ -537,14 +672,28 @@ const dur=parseFloat(root.dataset.duration);
                     f"background:{bindable(MGRenderer._sanitize_css_value(elem.get('background')))};"
                     "-webkit-background-clip:text;background-clip:text;color:transparent;"
                 )
-            box_css = ""
+            box_css = "white-space:pre-wrap;overflow-wrap:break-word;"
             if elem.get("width") is not None:
-                box_css += f"width:{fill(elem.get('width'))}px;"
+                box_css += f"width:{MGRenderer._css_px(fill(elem.get('width')))};"
+            else:
+                if x == "center":
+                    max_w = max(200, int(canvas_w * 0.9))
+                elif x in ("left", "right"):
+                    try:
+                        max_w = max(200, int(canvas_w - 40 - abs(float(x_off or 0))))
+                    except (TypeError, ValueError):
+                        max_w = max(200, int(canvas_w * 0.9))
+                else:
+                    try:
+                        max_w = max(200, int(canvas_w - float(x) - 20))
+                    except (TypeError, ValueError):
+                        max_w = max(200, int(canvas_w * 0.9))
+                box_css += f"width:max-content;max-width:{max_w}px;"
             if elem.get("height") is not None:
-                box_css += f"height:{fill(elem.get('height'))}px;"
+                box_css += f"height:{MGRenderer._css_px(fill(elem.get('height')))};"
             html = (
                 f'<div id="{eid}" class="mg-el clip" data-start="0" data-duration="{total_dur}" data-track-index="1"{var_attr} style="{base_css}'
-                f'font-size:{font_size}px;color:{font_color};font-weight:{font_weight};{box_css}'
+                f'font-size:{font_size_css};color:{font_color};font-weight:{font_weight};{box_css}'
                 + gradient_css
                 + static_style
                 + f'">{MGRenderer._esc(content)}</div>'
@@ -552,9 +701,18 @@ const dur=parseFloat(root.dataset.duration);
         elif elem_type == "bg":
             # 全幅背景/渐变底层：铺满、置于最底层
             color = elem.get("background") or elem.get("color", "#0e101a")
+            _bg_image_css = ""
+            _bg_image = elem.get("background_image")
+            if isinstance(_bg_image, str) and _bg_image.strip():
+                _safe_bg_img = MGRenderer._safe_image_src(str(fill(_bg_image)), base_dir=base_dir)
+                if _safe_bg_img:
+                    _bg_image_css = (
+                        f"background-image:url('{MGRenderer._esc(_safe_bg_img)}');"
+                        "background-size:cover;background-position:center;"
+                    )
             html = (
                 f'<div id="{eid}" class="mg-el clip" data-start="0" data-duration="{total_dur}" data-track-index="1" style="position:absolute;inset:0;z-index:0;'
-                f'background:{bindable(MGRenderer._sanitize_css_value(color))};'
+                f'background:{bindable(MGRenderer._sanitize_css_value(color))};{_bg_image_css}'
                 + static_style
                 + '"></div>'
             )
@@ -585,21 +743,20 @@ const dur=parseFloat(root.dataset.duration);
             else:
                 border_radius = elem.get("border_radius", 4)
 
-            radius_css = f"border-radius:{fill(border_radius)};" if border_radius not in (0, "0", 0.0) else ""
-            _line_offset = ""
-            if elem_type == "line":
-                try:
-                    _line_offset = (f"margin-left:-{float(w_val) / 2:g}px;"
-                                    f"margin-top:-{float(h_val) / 2:g}px;")
-                except (TypeError, ValueError):
-                    _line_offset = ""
+            radius_css = (
+                f"border-radius:{MGRenderer._css_px(fill(border_radius))};"
+                if border_radius not in (0, "0", 0.0)
+                else ""
+            )
             _bg_image = elem.get("background_image")
             _bg_image_css = ""
             if isinstance(_bg_image, str) and _bg_image.strip():
-                _bg_image_css = (
-                    f"background-image:url('{MGRenderer._esc(_bg_image.strip())}');"
-                    "background-size:cover;background-position:center;"
-                )
+                _safe_bg_img = MGRenderer._safe_image_src(str(fill(_bg_image)), base_dir=base_dir)
+                if _safe_bg_img:
+                    _bg_image_css = (
+                        f"background-image:url('{MGRenderer._esc(_safe_bg_img)}');"
+                        "background-size:cover;background-position:center;"
+                    )
             # 审计 P3 修复：stroke_width=0 为合法「显式无边框」，按数值判断而非 truthy
             try:
                 sw_num = float(sw)
@@ -614,9 +771,9 @@ const dur=parseFloat(root.dataset.duration);
 
             html = (
                 f'<div id="{eid}" class="mg-el mg-shape clip" data-start="0" data-duration="{total_dur}" data-track-index="1" style="{base_css}'
-                f'width:{w_val}px;height:{h_val}px;{bg_css}'
-                f'{radius_css}{_bg_image_css}{_line_offset}'
-                + (f'border:{sw}px solid {bindable(sw_color)};' if sw_num > 0 else "")
+                f'width:{MGRenderer._css_px(w_val)};height:{MGRenderer._css_px(h_val)};{bg_css}'
+                f'{radius_css}{_bg_image_css}'
+                + (f'border:{MGRenderer._css_px(sw)} solid {bindable(sw_color)};' if sw_num > 0 else "")
                 + static_style
                 + '"></div>'
             )
@@ -624,7 +781,7 @@ const dur=parseFloat(root.dataset.duration);
             # 图片元素：<img> 渲染。src 为图片资源路径（素材库/本地文件/URL），
             # x/y 定位、width/height 尺寸；opacity/scale/translate 等关键帧动画
             # 复用上方通用 keyframe 机制（与 text/shape 等元素一致）。
-            src = MGRenderer._safe_image_src(str(fill(elem.get("src", ""))))
+            src = MGRenderer._safe_image_src(str(fill(elem.get("src", ""))), base_dir=base_dir)
             if not src:
                 logger.warning(
                     "MG 元素 #%d 图片 src 被拒绝（D12：http(s)/越权路径/穿越路径）", idx
@@ -638,17 +795,16 @@ const dur=parseFloat(root.dataset.duration);
                 _m = re.fullmatch(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}", _raw_src.strip())
                 if _m and _m.group(1) in bound_ids:
                     var_src_attr = f' data-var-src="{_m.group(1)}"'
-            # 本地文件路径转 file:/// URI（headless Chrome 相对解析会裂图）
             w_val = fill(elem.get("width", 320))
             h_val = fill(elem.get("height", 240))
             radius_css = ""
             br = elem.get("border_radius", 0)
             if br not in (0, "0", 0.0):
-                radius_css = f"border-radius:{fill(br)};"
+                radius_css = f"border-radius:{MGRenderer._css_px(fill(br))};"
             html = (
                 f'<img id="{eid}" class="mg-el mg-image clip" data-start="0" data-duration="{total_dur}" data-track-index="1"{var_src_attr} '
                 f'src="{MGRenderer._esc(str(src))}" alt="" '
-                f'style="{base_css}width:{w_val}px;height:{h_val}px;'
+                f'style="{base_css}width:{MGRenderer._css_px(w_val)};height:{MGRenderer._css_px(h_val)};'
                 f'object-fit:contain;{radius_css}'
                 + static_style
                 + '"/>'
@@ -658,11 +814,10 @@ const dur=parseFloat(root.dataset.duration);
             logger.warning("MG 元素 #%d 类型 %r 不受支持，已跳过", idx, elem_type)
             return None
 
-        # JS 控制（使用 CSS 动画 + animation-delay）
-        first_kf_time = min(kf["time"] for kf in kfs)
+        # JS 控制（使用 CSS 动画 + animation-fill-mode: both）
         js = (
             f"var el=document.getElementById('{eid}');"
-            f"el.style.animation='{anim_name} {total_dur}s linear forwards';"
+            f"el.style.animation='{anim_name} {total_dur}s linear both';"
             f"el.style.animationDelay='0s';"
         )
 
