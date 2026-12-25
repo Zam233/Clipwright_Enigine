@@ -66,11 +66,11 @@ class TestImageElementRendering:
         """image 元素与 text/shape 共用关键帧机制：opacity/scale/translate 进 @keyframes。"""
         html = MGRenderer.render(_image_def())
         assert "@keyframes mg_anim_0{" in html
-        assert "scale(0.5) translateX(-20px)" in html
-        assert "scale(1.0) translateX(0px)" in html
+        assert "translateX(-20px) scale(0.5)" in html
+        assert "translateX(0px) scale(1.0)" in html
         assert "opacity:0" in html
         assert "opacity:1" in html
-        assert "el.style.animation='mg_anim_0 4.0s linear forwards';" in html
+        assert "el.style.animation='mg_anim_0 4.0s linear both';" in html
 
     def test_img_src_placeholder_filled(self) -> None:
         """src 支持 {placeholder} 参数替换（与 content 等字段一致）。"""
