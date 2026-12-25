@@ -130,6 +130,8 @@ def sample_path(path_type: str, points: list[dict[str, float]], progress: float)
     p = max(0.0, min(1.0, progress))
     if not points:
         return 0.0, 0.0
+    if len(points) == 1:
+        return points[0].get("x", 0), points[0].get("y", 0)
     if path_type == "circle":
         # points[0]=center, points[1]=radius point
         cx, cy = points[0].get("x", 0), points[0].get("y", 0)
@@ -137,8 +139,6 @@ def sample_path(path_type: str, points: list[dict[str, float]], progress: float)
         ry = points[1].get("y", cy + 0.1) - cy
         ang = -math.pi / 2 + 2 * math.pi * p
         return cx + rx * math.cos(ang), cy + ry * math.sin(ang)
-    if len(points) == 1:
-        return points[0].get("x", 0), points[0].get("y", 0)
     if path_type == "cubic-bezier" and len(points) >= 4:
         # points[0]=start, [1]/[2]=controls, [3]=end
         t = p
@@ -155,7 +155,7 @@ def sample_path(path_type: str, points: list[dict[str, float]], progress: float)
         ang = math.pi * p
         return cx + rx * math.cos(ang), cy - ry * math.sin(ang)
     # 多段折线等距近似
-    seg = min(len(points) - 1, int(p * (len(points) - 1)))
+    seg = max(0, min(len(points) - 2, int(p * (len(points) - 1))))
     local = p * (len(points) - 1) - seg
     a, b = points[seg], points[seg + 1]
     return (a.get("x", 0) * (1 - local) + b.get("x", 0) * local,
