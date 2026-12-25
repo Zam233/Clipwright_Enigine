@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from clipwright.animation.mg.type_generation import (
+    enforce_motion_floor,
     ensure_motion_floor,
     motion_report,
     objective_motion_findings,
@@ -149,3 +152,45 @@ def test_motion_floor_syncs_duration_sec_below_half_second():
     ok2, errs2 = validate_mg_json(out2, strict_endpoints=True)
     assert ok2 is True, errs2
     assert objective_motion_findings(out2, out2["duration_sec"], width=1920)["ok"] is True
+
+
+@pytest.mark.parametrize("raw_dur", ["bad", -1.0, float("inf")])
+def test_enforce_motion_floor_handles_invalid_and_nonfinite_duration(raw_dur):
+    mg = {
+        "animation_id": "bad_dur",
+        "width": 1920,
+        "height": 1080,
+        "duration_sec": raw_dur,
+        "elements": [
+            {
+                "id": "t1",
+                "type": "text",
+                "content": "标题",
+                "x": "center",
+                "y": "center",
+                "font_size": 48,
+                "font_color": "#FFFFFF",
+                "keyframes": [{"time": 0.0, "opacity": 1}],
+            },
+            {
+                "id": "s1",
+                "type": "shape",
+                "shape": "rect",
+                "x": 100,
+                "y": 100,
+                "width": 200,
+                "height": 100,
+                "background": "#3A86FF",
+                "keyframes": [{"time": 0.0, "opacity": 1}],
+            },
+        ],
+    }
+    fixed, findings, changed = enforce_motion_floor(mg, width=1920)
+    direct = ensure_motion_floor(mg, width=1920)
+    assert changed is True
+    assert fixed == direct
+    assert fixed["duration_sec"] == 3.0
+    assert findings is not None and findings["ok"] is True
+    assert findings == objective_motion_findings(fixed, 3.0, width=1920)
+    ok, errs = validate_mg_json(fixed, strict_endpoints=True)
+    assert ok is True, errs
