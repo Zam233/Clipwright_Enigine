@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -23,6 +24,36 @@ from clipwright.animation.catalog import AnimationCatalog
 from clipwright.animation.hf_timeline import timeline_script
 from clipwright.config import logger
 from clipwright.services.async_util import cached_probe
+from clipwright.utils.timebase import FrameRate, TimebaseError
+
+
+def _rational_fps(fps: Any) -> str:
+    """将 fps 规范为 FFmpeg/Hyperframes 有理数帧率字符串（29.97 -> 30000/1001, 30.0 -> 30）。"""
+    try:
+        f = float(fps or 30.0)
+        if f <= 0:
+            f = 30.0
+        return FrameRate.from_fps(f).name
+    except (TypeError, ValueError, TimebaseError):
+        return str(fps or 30)
+
+
+_KF_BLOCK_RE = re.compile(r"@keyframes\s+([\w-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}")
+_CENTER_TF_RE = re.compile(r"translate\(\s*-50%\s*,\s*-50%\s*\)\s*")
+
+
+def _build_non_centered_keyframes(css_kfs: str) -> tuple[str, set[str]]:
+    """为含 translate(-50%,-50%) 的 @keyframes 生成非居中 `-nc` 变体，防止覆盖非 center 定位。"""
+    nc_blocks: list[str] = []
+    nc_names: set[str] = set()
+    for m in _KF_BLOCK_RE.finditer(css_kfs or ""):
+        name, body = m.group(1), m.group(2)
+        if _CENTER_TF_RE.search(body):
+            nc_names.add(name)
+            stripped = _CENTER_TF_RE.sub("", body)
+            stripped = re.sub(r"transform\s*:\s*;", "transform:none;", stripped)
+            nc_blocks.append(f"@keyframes {name}-nc {{{stripped}}}")
+    return "\n".join(nc_blocks), nc_names
 
 
 def _probe_hyperframes() -> bool:
@@ -441,7 +472,7 @@ class HyperframesRenderer:
 
         cmd = HyperframesRenderer._cli_cmd(
             "render", str(mg_dir), "-o", mov_path, "--format", "mov",
-            "-f", str(int(fps)), "--quiet",
+            "-f", _rational_fps(fps), "--quiet",
             # 单 worker + 软件 GPU：不再每次渲染探 GPU（会弹有头浏览器）
             "--workers", "1", "--no-browser-gpu",
         )
@@ -527,7 +558,7 @@ class HyperframesRenderer:
 
             cmd = HyperframesRenderer._cli_cmd(
                 "render", str(work_dir), "-o", str(out),
-                "--format", "mov", "-f", str(int(fps)), "--quiet",
+                "--format", "mov", "-f", _rational_fps(fps), "--quiet",
                 # 用户 2026-10-28：每次渲染都弹有头浏览器 → 固定单 worker +
                 # 软件 GPU（SwiftShader），不再做 GPU 探针，也不再开窗口。
                 "--workers", "1", "--no-browser-gpu",
@@ -581,9 +612,12 @@ class HyperframesRenderer:
         total_dur = max(total_dur, 1.0)
 
         css_kfs = AnimationCatalog.get_css_keyframes_all()
+        nc_kfs, nc_names = _build_non_centered_keyframes(css_kfs)
         elems: list[str] = []
         for i, ov in enumerate(overlays):
-            elem = HyperframesRenderer._overlay_to_html(ov, i, width, height)
+            elem = HyperframesRenderer._overlay_to_html(
+                ov, i, width, height, _nc_names=nc_names,
+            )
             if elem:
                 elems.append(elem)
 
@@ -592,7 +626,7 @@ class HyperframesRenderer:
         js = timeline_script()
 
         return f"""<!DOCTYPE html>
-<html data-fps="{int(fps)}" data-width="{width}" data-height="{height}">
+<html data-fps="{_rational_fps(fps)}" data-width="{width}" data-height="{height}">
 <head><meta charset="utf-8"><style>
 *{{margin:0;padding:0;box-sizing:border-box}}
 body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;position:relative}}
@@ -601,6 +635,7 @@ body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;p
 .hf-diagram .item{{font-size:28px;padding:10px 20px;background:rgba(255,255,255,0.12);border-radius:8px;white-space:nowrap}}
 .hf-diagram .arrow{{font-size:28px;color:#4f8cff;white-space:nowrap}}
 {css_kfs}
+{nc_kfs}
 </style></head><body>
 <div id="root" data-composition-id="main" data-duration="{total_dur:.2f}"
      data-width="{width}" data-height="{height}"
@@ -611,7 +646,10 @@ body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;p
 </body></html>"""
 
     @staticmethod
-    def _overlay_to_html(ov: dict, index: int, width: int, height: int) -> str:
+    def _overlay_to_html(
+        ov: dict, index: int, width: int, height: int,
+        *, _nc_names: set[str] | None = None,
+    ) -> str:
         """单个 overlay → HTML div / SVG。"""
         text = (ov.get("text") or "")[:300]
         if not text:
@@ -672,18 +710,36 @@ body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;p
             anim_dur_f = max(0.01, float(anim_duration))
         except (TypeError, ValueError):
             anim_dur_f = 0.5
-        anim_css = (
-            f"animation:{anim_class} {anim_dur_f:.3f}s ease-out both,"
+        eff_pos = position if position in _POSITION_MAP else "center"
+        if eff_pos == "center":
+            anim_css = (
+                f"animation:{anim_class} {anim_dur_f:.3f}s ease-out both,"
+                f"hf-fade-out {exit_dur:.3f}s ease-in forwards;"
+                f"animation-delay:0s,{exit_start:.3f}s;"
+            )
+            return (
+                f'<div class="clip hf-el" id="hf-{index}" data-i="{index}" data-start="{start}" '
+                f'data-duration="{dur}" data-track-index="1" '
+                f'data-anim-class="{anim_class}" data-anim-dur="{anim_duration}" '
+                f'style="{anim_css}font-size:{font_size}px;color:{font_color};'
+                f'{pos_css};{bg_css}">{_html_esc(text)}</div>'
+            )
+
+        if _nc_names is None:
+            _, _nc_names = _build_non_centered_keyframes(AnimationCatalog.get_css_keyframes_all())
+        inner_anim_class = f"{anim_class}-nc" if anim_class in _nc_names else anim_class
+        inner_anim_css = (
+            f"animation:{inner_anim_class} {anim_dur_f:.3f}s ease-out both,"
             f"hf-fade-out {exit_dur:.3f}s ease-in forwards;"
             f"animation-delay:0s,{exit_start:.3f}s;"
         )
-
         return (
             f'<div class="clip hf-el" id="hf-{index}" data-i="{index}" data-start="{start}" '
             f'data-duration="{dur}" data-track-index="1" '
-            f'data-anim-class="{anim_class}" data-anim-dur="{anim_duration}" '
-            f'style="{anim_css}font-size:{font_size}px;color:{font_color};'
-            f'{pos_css};{bg_css}">{_html_esc(text)}</div>'
+            f'data-anim-class="{anim_class}" data-anim-dur="{anim_duration}" data-anim-subtree="1" '
+            f'style="{pos_css}">'
+            f'<div style="{inner_anim_css}font-size:{font_size}px;color:{font_color};'
+            f'{bg_css}">{_html_esc(text)}</div></div>'
         )
 
     @staticmethod
@@ -701,6 +757,7 @@ body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;p
     def render_overlay_on_video(
         overlay_video: str, main_video: str, output_path: str,
         start_sec: float = 0, duration_sec: float = 0,
+        bitrate: str = "",
     ) -> bool:
         """将 HF 输出的 MOV 叠加到主视频。
 
@@ -711,17 +768,26 @@ body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;p
         try:
             # Bug3 合并：编码器走 render 的智能探测（GPU 可用时 h264_nvenc，否则 libx264）
             from clipwright.services.render import (
-                _resolve_encoder, _hwaccel_args, _current_pix_fmt, run_tracked_ff,
+                _current_bitrate,
+                _current_pix_fmt,
+                _current_preset,
+                _delivery_extra_args,
+                _encoder_stage_args,
+                _hwaccel_args,
+                _resolve_encoder,
+                run_tracked_ff,
+                video_rate_args,
             )
             encoder = _resolve_encoder()
-            hwaccel = _hwaccel_args(encoder)
+            preset = _current_preset()
             pix_fmt = _current_pix_fmt()
+            eff_bitrate = bitrate or _current_bitrate()
 
             if start_sec > 0 or duration_sec > 0:
                 # 数值以原始形式格式化：int 保持 "265"、float 保留 "0.0"/"12.5"
                 # （两套测试契约的窗口格式均由此满足）
                 fc = (
-                    f"[1:v]setpts=PTS-STARTPTS+{start_sec}/TB,format=yuva420p[ov];"
+                    f"[1:v]setpts=PTS-STARTPTS+{start_sec}/TB,format=rgba[ov];"
                     f"[0:v][ov]overlay=x=0:y=0:enable='between(t,{start_sec},{start_sec + duration_sec})'"
                     ":eof_action=pass[vout]"
                 )
@@ -736,11 +802,13 @@ body{{width:{width}px;height:{height}px;overflow:hidden;background:transparent;p
 
             cmd = [
                 "ffmpeg", "-y", "-loglevel", "error",
-                *hwaccel,
+                *_hwaccel_args(encoder),
                 *inputs,
                 "-filter_complex", fc,
                 "-map", "[vout]", "-map", "0:a?",
-                "-c:v", encoder, "-pix_fmt", pix_fmt,
+                *_encoder_stage_args(encoder, preset, pix_fmt),
+                *video_rate_args(encoder, eff_bitrate),
+                *_delivery_extra_args(encoder),
                 "-c:a", "copy", output_path,
             ]
             # 走 run_tracked_ff——cancel_render 可 terminate 在跑的 ffmpeg，
@@ -782,16 +850,18 @@ def _mov_longer_than(path: str, seconds: float) -> bool:
 def _html_esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
+_POSITION_MAP = {
+    "center": "left:50%;top:50%;transform:translate(-50%,-50%)",
+    "top": "left:50%;top:20px;transform:translateX(-50%)",
+    "bottom": "left:50%;bottom:60px;transform:translateX(-50%)",
+    "left": "left:20px;top:50%;transform:translateY(-50%)",
+    "right": "right:20px;top:50%;transform:translateY(-50%)",
+    "top_left": "left:20px;top:20px",
+    "top_right": "right:20px;top:20px",
+    "bottom_left": "left:20px;bottom:60px",
+    "bottom_right": "right:20px;bottom:60px",
+}
+
+
 def _position_css(position: str) -> str:
-    m = {
-        "center": "left:50%;top:50%;transform:translate(-50%,-50%)",
-        "top": "left:50%;top:20px;transform:translateX(-50%)",
-        "bottom": "left:50%;bottom:60px;transform:translateX(-50%)",
-        "left": "left:20px;top:50%;transform:translateY(-50%)",
-        "right": "right:20px;top:50%;transform:translateY(-50%)",
-        "top_left": "left:20px;top:20px",
-        "top_right": "right:20px;top:20px",
-        "bottom_left": "left:20px;bottom:60px",
-        "bottom_right": "right:20px;bottom:60px",
-    }
-    return m.get(position, m["center"])
+    return _POSITION_MAP.get(position, _POSITION_MAP["center"])
