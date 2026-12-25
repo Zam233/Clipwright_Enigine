@@ -1,6 +1,7 @@
 """M2 runtime: bind AnimationAgent decisions to Tool/Skill loop."""
 from __future__ import annotations
 
+import re
 from typing import Any, Awaitable, Callable
 
 from clipwright.animation.agent_tools import call_animation_tool
@@ -8,6 +9,8 @@ from clipwright.animation.agentic_loop import AgentAction, LoopResult, run_agent
 from clipwright.animation.agentic.adapters import observation_from_result
 from clipwright.animation.agentic.ledger import FailureLedger
 from clipwright.animation.prompt_skills import SKILLS, compose_skills
+
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 DECIDE_SYSTEM = """你是 AnimationAgent 的导演循环。决定文字颜色/背景前，必须先 read_file 查看给定的真实背景帧；不要凭 palette 猜颜色。生成 mg_def 后必须 preview_html → capture_preview_frames → inspect_frames；有 blocking findings 必须 revise_mg 并重新抽帧质检；没有 inspect_frames 证据时禁止 final。观察里没有 mg_def 时禁止 final。
@@ -61,12 +64,19 @@ class AnimationAgentRuntime:
             "workspace_tree": {"root": {"type": "string"}, "glob": {"type": "string"},
                                "max_depth": {"type": "integer"}, "include_dirs": {"type": "boolean"}},
             "read_file": {"root": {"type": "string"}, "path": {"type": "string"},
-                          "mode": {"type": "string", "enum": ["text", "image", "binary"]}},
+                          "mode": {"type": "string", "enum": ["text", "image", "binary", "json"]}},
             "generate_mg": {"description": {"type": "string"}, "text_content": {"type": "string"},
                             "background_mode": {"type": "string", "enum": ["transparent", "color", "image"]},
                             "background_value": {"type": "string"},
                             "background_reason": {"type": "string"},
                             "allow_opaque_background": {"type": "boolean"}},
+            "preview_html": {"mg_def": {"type": "object"}, "params": {"type": "object"},
+                             "width": {"type": "integer"}, "height": {"type": "integer"},
+                             "fps": {"type": "number"}},
+            "capture_preview_frames": {"html_path": {"type": "string"}, "times": {"type": "array"},
+                                       "duration_sec": {"type": "number"},
+                                       "width": {"type": "integer"}, "height": {"type": "integer"},
+                                       "background": {"type": "string"}},
             "revise_mg": {"mg_def": {"type": "object"}, "findings": {"type": "array"},
                           "brief": {"type": "string"}},
         }
@@ -94,10 +104,19 @@ class AnimationAgentRuntime:
         if calls:
             tc = calls[0]
             name = str(getattr(tc, "name", "") or "")
-            raw_args = getattr(tc, "arguments", "") or "{}"
+            raw_args = getattr(tc, "arguments", "")
             try:
                 import json
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+                if raw_args is None or raw_args == "":
+                    args: Any = {}
+                elif isinstance(raw_args, str):
+                    args = json.loads(raw_args)
+                elif isinstance(raw_args, dict):
+                    args = dict(raw_args)
+                else:
+                    return AgentAction("tool", "generate_mg", {}, "tool args 非对象，回退生成")
+                if not isinstance(args, dict):
+                    return AgentAction("tool", "generate_mg", {}, "tool args 非字典，回退生成")
             except Exception:
                 return AgentAction("tool", "generate_mg", {}, "tool args 无法解析，回退生成")
             if name == "final":
@@ -106,16 +125,22 @@ class AnimationAgentRuntime:
                 return AgentAction("tool", name, args, "")
         # Provider without tool-calling: fall back to a single explicit final/parse path.
         import json
-        raw = str(getattr(resp, "content", "") or "").strip()
+        raw = _THINK_RE.sub("", str(getattr(resp, "content", "") or "")).strip()
         start_i, end_i = raw.find("{"), raw.rfind("}")
+        if start_i < 0 or end_i <= start_i:
+            return AgentAction("tool", "generate_mg", {}, "decision JSON 缺失，回退生成")
         try:
-            data = json.loads(raw[start_i:end_i + 1]) if start_i >= 0 and end_i > start_i else {}
+            data = json.loads(raw[start_i:end_i + 1])
         except Exception:
             return AgentAction("tool", "generate_mg", {}, "decision JSON 无法解析，回退生成")
+        if not isinstance(data, dict):
+            return AgentAction("tool", "generate_mg", {}, "decision JSON 非对象，回退生成")
         if str(data.get("kind")) == "final":
             return AgentAction("final", "", {}, str(data.get("reason") or ""))
+        raw_a = data.get("args")
+        safe_args = dict(raw_a) if isinstance(raw_a, dict) else {}
         return AgentAction("tool", str(data.get("name") or "generate_mg"),
-                           dict(data.get("args") or {}), str(data.get("reason") or ""))
+                           safe_args, str(data.get("reason") or ""))
 
     async def run(
         self,
@@ -144,7 +169,9 @@ class AnimationAgentRuntime:
             obs = observation_from_result(name, await call_animation_tool(name, **merged))
             data = obs.data if hasattr(obs, "data") else {}
             if isinstance(data, dict):
-                if name in ("generate_mg", "revise_mg") and data.get("mg_def"):
+                if name == "generate_mg" and data.get("mg_def") and (getattr(obs, "ok", False) or not state["sha"]):
+                    state["sha"] = mg_fingerprint(data["mg_def"])
+                elif name == "revise_mg" and getattr(obs, "ok", False) and data.get("mg_def"):
                     state["sha"] = mg_fingerprint(data["mg_def"])
                 # 证据钉在当前版本：版本一变，旧 preview/frames/inspect 全部失效
                 data["evidence_sha"] = state["sha"]
@@ -158,6 +185,8 @@ class AnimationAgentRuntime:
 
             mg_idx = -1
             for i, o in enumerate(observations):
+                if getattr(o, "tool", "") == "revise_mg" and not getattr(o, "ok", True):
+                    continue
                 if data_of(o).get("mg_def"):
                     mg_idx = i
             mg_obs = observations[mg_idx] if mg_idx >= 0 else None
@@ -182,10 +211,32 @@ class AnimationAgentRuntime:
                 if not mg_obs:
                     return AgentAction("tool", "generate_mg", {}, "还没有 mg_def")
                 if not html_obs:
-                    return AgentAction("tool", "preview_html", {"mg_def": data_of(mg_obs)["mg_def"]}, "先做浏览器预览")
+                    mg_d = data_of(mg_obs)["mg_def"]
+                    p_args: dict[str, Any] = {"mg_def": mg_d}
+                    if "width" not in self.default_args and mg_d.get("width"):
+                        p_args["width"] = mg_d["width"]
+                    if "height" not in self.default_args and mg_d.get("height"):
+                        p_args["height"] = mg_d["height"]
+                    if "fps" not in self.default_args and mg_d.get("fps"):
+                        p_args["fps"] = mg_d["fps"]
+                    return AgentAction("tool", "preview_html", p_args, "先做浏览器预览")
                 if not frame_obs:
-                    return AgentAction("tool", "capture_preview_frames",
-                                       {"html_path": data_of(html_obs).get("path", "")}, "还没有抽帧证据")
+                    mg_d = data_of(mg_obs)["mg_def"]
+                    c_args: dict[str, Any] = {"html_path": data_of(html_obs).get("path", "")}
+                    dur = (
+                        mg_d.get("duration_sec")
+                        or self.default_args.get("duration_s")
+                        or self.default_args.get("duration_sec")
+                    )
+                    if dur:
+                        c_args["duration_sec"] = dur
+                    w = self.default_args.get("width") or mg_d.get("width") or data_of(html_obs).get("width")
+                    h = self.default_args.get("height") or mg_d.get("height") or data_of(html_obs).get("height")
+                    if w:
+                        c_args["width"] = w
+                    if h:
+                        c_args["height"] = h
+                    return AgentAction("tool", "capture_preview_frames", c_args, "还没有抽帧证据")
                 if not inspect_obs:
                     if not _vision_available():
                         # 按能力可用性分流：vision 未配置 → 允许交付，但由本层在结果里
@@ -195,7 +246,7 @@ class AnimationAgentRuntime:
                                        {"frames": data_of(frame_obs).get("frames", []), "brief": ""},
                                        "还没有 vision 质检")
                 findings = data_of(inspect_obs).get("findings") or []
-                blocking = [f for f in findings if str(f.get("severity") or "") == "blocking"]
+                blocking = [f for f in findings if isinstance(f, dict) and str(f.get("severity") or "") == "blocking"]
                 if blocking:
                     return AgentAction("tool", "revise_mg",
                                        {"mg_def": data_of(mg_obs)["mg_def"], "findings": findings},
@@ -229,8 +280,15 @@ class AnimationAgentRuntime:
             return result
 
         if has_mg:
-            inspect_obs = next((o for o in reversed(result.observations)
-                                if getattr(o, "tool", "") == "inspect_frames"), None)
+            current_sha = state["sha"]
+            inspect_obs = next(
+                (
+                    o for o in reversed(result.observations)
+                    if getattr(o, "tool", "") == "inspect_frames"
+                    and (not current_sha or _evidence_sha(o) == current_sha)
+                ),
+                None,
+            )
             if inspect_obs is None:
                 result.observations.append({
                     "kind": "unverified_visual",
