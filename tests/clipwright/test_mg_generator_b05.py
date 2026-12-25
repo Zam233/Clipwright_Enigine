@@ -280,3 +280,70 @@ async def test_pytest_suppresses_disk_writes_to_generations_dir() -> None:
     assert res["success"] is True
     after = len(list(gen_dir.iterdir())) if gen_dir.exists() else 0
     assert after == before
+
+
+@pytest.mark.asyncio
+async def test_response_format_json_object_reaches_llm_generate(monkeypatch) -> None:
+    import clipwright.providers.base as base_mod
+    import clipwright.services.llm as llm_mod
+    import clipwright.services.provider_sources as ps_mod
+
+    monkeypatch.setattr(ps_mod, "resolve", lambda _role: {"provider": "openai", "model": "gpt-4o"})
+    monkeypatch.setattr(llm_mod, "_resolve_llm_provider", lambda _p: SimpleNamespace())
+    monkeypatch.setattr(base_mod, "llm_capabilities", lambda _impl, _model="": SimpleNamespace(json_mode=True))
+
+    llm = _CaptureLLM([_valid_mg(3.0)])
+    g = _make_gen(llm)
+    res = await g.generate(description="json_mode 开启", text_content="标题", duration_s=3.0, persist=False)
+    assert res["success"] is True
+    assert len(llm.calls) == 1
+    assert llm.calls[0].get("response_format") == {"type": "json_object"}
+
+    monkeypatch.setattr(base_mod, "llm_capabilities", lambda _impl, _model="": SimpleNamespace(json_mode=False))
+    llm_off = _CaptureLLM([_valid_mg(3.0)])
+    g_off = _make_gen(llm_off)
+    res_off = await g_off.generate(description="json_mode 关闭", text_content="标题", duration_s=3.0, persist=False)
+    assert res_off["success"] is True
+    assert "response_format" not in llm_off.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_llm_repair_applies_persona_font_override() -> None:
+    invalid_first = {"animation_id": "bad", "elements": []}
+    repaired_second = _valid_mg(3.0)
+    repaired_second["style"] = {
+        "background": "transparent",
+        "font_family": "system-ui, HF Symbols, sans-serif",
+    }
+
+    llm = _CaptureLLM([invalid_first, repaired_second])
+    g = _make_gen(llm)
+    res = await g.generate(
+        description="llm_repair 字体覆盖测试",
+        text_content="主标题",
+        persona_style={"font": "Noto Sans SC", "primary_color": "#00E5FF"},
+        duration_s=3.0,
+        persist=False,
+    )
+    assert res["success"] is True
+    assert res["method"] == "llm_repair"
+    assert res["mg_def"]["style"]["font_family"] == "Noto Sans SC"
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_preserves_params_parity() -> None:
+    mg_with_placeholder = _valid_mg(3.0)
+    mg_with_placeholder["params"] = {"headline": {"type": "string", "default": ""}}
+    mg_with_placeholder["elements"][0]["content"] = "{headline}"
+
+    llm = _CaptureLLM([mg_with_placeholder])
+    g = _make_gen(llm)
+
+    miss = await g.generate(description="缓存 params 一致性", text_content="核心指标", duration_s=3.0, persist=False)
+    hit = await g.generate(description="缓存 params 一致性", text_content="核心指标", duration_s=3.0, persist=False)
+
+    assert len(llm.calls) == 1
+    assert miss["success"] is True and hit["success"] is True
+    assert "params" in hit
+    assert hit["params"] == miss["params"]
+    assert hit["params"].get("headline") == "核心指标"
