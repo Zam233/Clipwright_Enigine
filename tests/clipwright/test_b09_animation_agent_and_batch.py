@@ -463,3 +463,169 @@ def test_generate_mg_batch_isolation_context_and_max12(monkeypatch) -> None:
     assert ok_call["web_context"] == "事实参考"
     assert ok_call["allow_opaque_background"] is True
     assert res.output["items"][1]["status"] == "failed"
+
+
+def test_concurrent_typed_fingerprint_handoff_and_cache_persona(monkeypatch) -> None:
+    _mock_hf_true(monkeypatch)
+    type_id = all_specs()[0].id
+    calls: list[str] = []
+    lookup_styles: list[dict] = []
+    store_styles: list[dict] = []
+
+    class _FakeGen:
+        async def generate_for_type(self, **kwargs):  # noqa: ANN003
+            calls.append(kwargs["scene_context"]["clip_id"])
+            await asyncio.sleep(0.03)
+            return SimpleNamespace(
+                ok=True,
+                html="<html>ok</html>",
+                mg_def={"duration_sec": 4.0, "elements": []},
+                raw={"params": {}},
+                prompt_version="v1",
+                motion={},
+                issues=[],
+                method="typed",
+            )
+
+    monkeypatch.setattr("clipwright.animation.mg.generator.MGGenerator", lambda: _FakeGen())
+
+    agent = AnimationAgent()
+    agent._tl_width, agent._tl_height, agent._tl_fps = 1920, 1080, 30.0
+    agent._mg_category_context = {}
+    agent._fact_clip_ids = set()
+    agent._mg_cache_lookup = lambda _tid, _txt, _dur, ps: (lookup_styles.append(dict(ps or {})) or None)  # type: ignore[method-assign]
+    agent._mg_cache_store = lambda _tid, _txt, _dur, ps, _res: store_styles.append(dict(ps or {}))  # type: ignore[method-assign]
+
+    track = Track(id="ta", kind=ClipKind.ANIMATION, index=1)
+    c1 = Clip(id="c1", kind=ClipKind.VIDEO, asset_id="a1", track_id="tv", start_sec=0.0, duration_sec=2.0)
+    c2 = Clip(id="c2", kind=ClipKind.VIDEO, asset_id="a2", track_id="tv", start_sec=3.0, duration_sec=5.0)
+    marker = {"text": "SAME_TEXT", "payload": {"style": "cyber"}}
+
+    async def _run() -> None:
+        await asyncio.gather(
+            agent._handle_typed_animation(track, c1, type_id, "类型", "SAME_TEXT", 2.0, marker, {"primary_color": "#000"}),
+            agent._handle_typed_animation(track, c2, type_id, "类型", "SAME_TEXT", 5.0, marker, {"primary_color": "#000"}),
+        )
+
+    asyncio.run(_run())
+    assert calls == ["c1", "c2"]
+    assert len(track.clips) == 1 and track.clips[0].start_sec == 3.0
+    assert lookup_styles and lookup_styles[0].get("style_preset") == "cyber"
+    assert store_styles and store_styles[0].get("style_preset") == "cyber"
+
+    # When c_ok succeeds first, concurrent duplicate c_dup skips without calling generator twice
+    calls_dup: list[str] = []
+
+    class _FakeGen2:
+        async def generate_for_type(self, **kwargs):  # noqa: ANN003
+            calls_dup.append(kwargs["scene_context"]["clip_id"])
+            await asyncio.sleep(0.03)
+            return SimpleNamespace(
+                ok=True, html="<html>ok</html>", mg_def={"duration_sec": 3.0, "elements": []},
+                raw={"params": {}}, prompt_version="v1", motion={}, issues=[], method="typed",
+            )
+
+    monkeypatch.setattr("clipwright.animation.mg.generator.MGGenerator", lambda: _FakeGen2())
+    agent2 = AnimationAgent()
+    agent2._tl_width, agent2._tl_height, agent2._tl_fps = 1920, 1080, 30.0
+    agent2._mg_category_context = {}
+    agent2._fact_clip_ids = set()
+    track2 = Track(id="ta2", kind=ClipKind.ANIMATION, index=1)
+    c_ok = Clip(id="c_ok", kind=ClipKind.VIDEO, asset_id="a1", track_id="tv", start_sec=0.0, duration_sec=4.0)
+    c_dup = Clip(id="c_dup", kind=ClipKind.VIDEO, asset_id="a2", track_id="tv", start_sec=5.0, duration_sec=4.0)
+
+    async def _run2() -> None:
+        await asyncio.gather(
+            agent2._handle_typed_animation(track2, c_ok, type_id, "类型", "DUP_TEXT", 3.0, {"text": "DUP_TEXT"}, {}),
+            agent2._handle_typed_animation(track2, c_dup, type_id, "类型", "DUP_TEXT", 3.0, {"text": "DUP_TEXT"}, {}),
+        )
+
+    asyncio.run(_run2())
+    assert len(calls_dup) == 1
+    assert len(track2.clips) == 1
+
+
+def test_execute_global_plan_uses_effective_anim_window(monkeypatch) -> None:
+    _mock_hf_true(monkeypatch)
+    from clipwright.animation import prompting as prompting_mod
+
+    captured_plan_durs: list[float] = []
+    orig_build_tl = prompting_mod.build_timeline_plan
+
+    def _spy_tl(scenes):  # noqa: ANN001
+        captured_plan_durs.extend(float(s["duration_sec"]) for s in scenes)
+        return orig_build_tl(scenes)
+
+    monkeypatch.setattr(prompting_mod, "build_timeline_plan", _spy_tl)
+
+    class _FakeTyped:
+        async def generate_for_type(self, **kwargs):  # noqa: ANN003
+            return SimpleNamespace(
+                ok=True, html="<html>ok</html>", mg_def={"duration_sec": 4.0, "elements": []},
+                raw={"params": {}}, prompt_version="v1", motion={}, issues=[], method="typed",
+            )
+
+    monkeypatch.setattr("clipwright.animation.mg.generator.MGGenerator", lambda: _FakeTyped())
+
+    type_id = all_specs()[0].id
+    vid = Clip(
+        id="v_split", kind=ClipKind.VIDEO, asset_id="a1", track_id="tv",
+        start_sec=0.0, duration_sec=1.5,
+        metadata={
+            "description": f"展示 【逻辑动画】{type_id}：分片窗口",
+            "scene_duration_sec": 5.0,
+        },
+    )
+    tl = Timeline(tracks=[Track(id="tv", kind=ClipKind.VIDEO, index=0, clips=[vid])])
+    ctx = AgentContext(pipeline_id="p_plan_win", persona_id="", category_plugin_id="", topic="t")
+    agent = AnimationAgent()
+
+    async def _no_style(*_a, **_kw):
+        return {}
+
+    agent._resolve_style = _no_style  # type: ignore[method-assign]
+    asyncio.run(agent.execute(AnimationInput(context=ctx, timeline=tl), ctx))
+    assert captured_plan_durs == [pytest.approx(5.0)]
+
+
+def test_generate_mg_batch_does_not_cache_all_failed_idempotency(monkeypatch) -> None:
+    tool = GenerateMGBatchTool()
+    attempts = {"n": 0}
+
+    class _FailThenSucceedMG:
+        async def generate(self, **kwargs):  # noqa: ANN003
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("transient error")
+            return {
+                "success": True,
+                "method": "llm",
+                "html": "<html>ok</html>",
+                "mg_def": {
+                    "animation_id": "a", "duration_sec": 3.0, "width": 1920, "height": 1080,
+                    "elements": [{
+                        "type": "text", "content": "A", "x": "center", "y": "center",
+                        "font_size": 80, "font_color": "#fff",
+                        "keyframes": [{"time": 0, "opacity": 0}, {"time": 3, "opacity": 1}],
+                    }],
+                },
+            }
+
+    monkeypatch.setattr(gen_mod, "MGGenerator", _FailThenSucceedMG)
+    idem = "b09_fail_idem_test_key"
+    from clipwright.tool import animation_batch as ab_mod
+    ab_mod._BATCH_CACHE.pop(idem, None)
+
+    res1 = asyncio.run(
+        tool.execute(items=[{"description": "d", "text_content": "t"}], idempotency_key=idem)
+    )
+    assert str(res1.status) == "error"
+    assert idem not in ab_mod._BATCH_CACHE
+
+    res2 = asyncio.run(
+        tool.execute(items=[{"description": "d", "text_content": "t"}], idempotency_key=idem)
+    )
+    assert str(res2.status) == "success"
+    assert res2.output["summary"]["ok"] == 1
+    assert attempts["n"] == 2
+    ab_mod._BATCH_CACHE.pop(idem, None)
