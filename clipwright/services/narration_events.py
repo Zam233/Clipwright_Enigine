@@ -33,16 +33,20 @@ _TYPE_PRIORITY = {"number": 5, "emphasis": 4, "turn": 3, "question": 2, "enum": 
 
 
 def _char_time(seg: dict[str, Any], char_idx: int) -> float:
-    """段内字符偏移 → 绝对时间（用实测 char_timings；缺失时按字数比例近似）。"""
+    """段内字符偏移 → 绝对时间（用实测 char_timings；缺失时按字数比例近似），并钳制到段窗口内。"""
     text = str(seg.get("text", ""))
+    start = float(seg.get("start_sec", 0) or 0)
+    end = float(seg.get("end_sec", start) or start)
     timings = seg.get("char_timings")
     if isinstance(timings, list) and timings:
         idx = max(0, min(char_idx, len(timings) - 1))
-        return float(timings[idx])
-    start = float(seg.get("start_sec", 0) or 0)
-    end = float(seg.get("end_sec", start) or start)
-    n = max(1, len(text))
-    return start + (end - start) * min(char_idx, n - 1) / n
+        t = float(timings[idx])
+    else:
+        n = max(1, len(text))
+        t = start + (end - start) * min(char_idx, n - 1) / n
+    if end >= start >= 0:
+        return max(start, min(end, t))
+    return max(0.0, t)
 
 
 def _match_cues(seg: dict[str, Any], pattern: re.Pattern, ev_type: str) -> list[dict]:
@@ -113,13 +117,13 @@ def pick_nel_event(
     if not cands:
         return None
 
-    def _key(e: dict) -> tuple[int, float]:
+    def _key(e: dict) -> tuple[int, int, float]:
         p = 0
         for i, t in enumerate(prefer):
             if e["type"] == t:
                 p = len(prefer) - i
                 break
-        return (p, _TYPE_PRIORITY.get(e["type"], 0), abs(float(e["t"]) - start))
+        return (p, _TYPE_PRIORITY.get(e["type"], 0), -abs(float(e["t"]) - start))
 
     best = max(cands, key=_key)
     if abs(float(best["t"]) - start) > max_shift:
@@ -152,9 +156,15 @@ def attach_nel_to_timeline(timeline, segments: list[dict], bpm: float | None = N
     from clipwright.schema.timeline import ClipKind
 
     for track in getattr(timeline, "tracks", []) or []:
-        if track.kind == ClipKind.AUDIO and any(
-            (getattr(c, "metadata", {}) or {}).get("narration") for c in track.clips
-        ):
+        if track.kind != ClipKind.AUDIO:
+            continue
+        t_meta = getattr(track, "metadata", {}) or {}
+        has_voice = any(
+            ((getattr(c, "metadata", {}) or {}).get("narration")
+             or (getattr(c, "metadata", {}) or {}).get("dubbing"))
+            for c in (track.clips or [])
+        ) or bool(t_meta.get("narration") or t_meta.get("dubbing"))
+        if has_voice:
             track.metadata["nel"] = events
             if bpm:
                 track.metadata["bpm"] = bpm
@@ -198,27 +208,57 @@ def align_animations_to_nel(
     stats = {"aligned": 0, "beat_snapped": 0}
     if not nel and not bpm:
         return stats
+    tl_dur = float(getattr(timeline, "duration_sec", 0) or 0)
     for t in getattr(timeline, "tracks", []) or []:
         if t.kind != ClipKind.ANIMATION:
             continue
-        for c in list(t.clips or []):
+        clips_sorted = sorted(
+            list(t.clips or []),
+            key=lambda c: float(getattr(c, "start_sec", 0) or 0),
+        )
+        intervals: list[tuple[float, float]] = [
+            (
+                float(getattr(c, "start_sec", 0) or 0),
+                float(getattr(c, "start_sec", 0) or 0) + max(0.0, float(getattr(c, "duration_sec", 3) or 3)),
+            )
+            for c in clips_sorted
+        ]
+
+        def _can_place(idx: int, cand_start: float, clip_dur: float) -> bool:
+            if cand_start < -1e-6:
+                return False
+            cand_end = cand_start + clip_dur
+            if tl_dur > 0 and cand_end > tl_dur + 1e-6:
+                return False
+            for j, (s_j, e_j) in enumerate(intervals):
+                if j == idx:
+                    continue
+                if cand_start < e_j - 1e-6 and cand_end > s_j + 1e-6:
+                    return False
+            return True
+
+        for idx, c in enumerate(clips_sorted):
             md = getattr(c, "metadata", {}) or {}
             if md.get("renderer") not in ("mg_hyperframes",):
                 continue
             start = float(getattr(c, "start_sec", 0) or 0)
-            dur = float(getattr(c, "duration_sec", 3) or 3)
+            dur = max(0.0, float(getattr(c, "duration_sec", 3) or 3))
             ev = pick_nel_event(nel, start, start + dur, prefer=prefer, max_shift=max_shift) if nel else None
             if ev:
-                c.start_sec = round(float(ev["t"]), 3)
-                md["nel_aligned"] = True
-                md["nel_cue"] = ev.get("payload", "")
-                md["nel_type"] = ev.get("type", "")
-                stats["aligned"] += 1
+                cand = max(0.0, round(float(ev["t"]), 3))
+                if _can_place(idx, cand, dur):
+                    c.start_sec = cand
+                    intervals[idx] = (cand, cand + dur)
+                    md["nel_aligned"] = True
+                    md["nel_cue"] = ev.get("payload", "")
+                    md["nel_type"] = ev.get("type", "")
+                    stats["aligned"] += 1
                 continue
             if bpm:
-                snapped = snap_to_beat(start, bpm)
-                if abs(snapped - start) > 1e-6:
+                snapped = max(0.0, snap_to_beat(start, bpm))
+                if abs(snapped - start) > 1e-6 and _can_place(idx, snapped, dur):
                     c.start_sec = snapped
+                    intervals[idx] = (snapped, snapped + dur)
                     md["beat_snapped"] = True
                     stats["beat_snapped"] += 1
     if stats["aligned"] or stats["beat_snapped"]:
