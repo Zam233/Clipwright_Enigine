@@ -89,12 +89,13 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
-def register_style_presets(context: dict) -> dict:
+def register_style_presets(context: dict | None) -> dict:
     """Hook 回调：合并注册配色主题（不覆盖前序插件已注册的预设）。
 
     被 HookRegistry.register(HookPoint.DIAGRAM_STYLE_PRESET) 调用。
     """
-    existing = context.get("presets")
+    ctx = context if isinstance(context, dict) else {}
+    existing = ctx.get("presets")
     merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
     for key, preset in STYLE_PRESETS.items():
         merged.setdefault(key, dict(preset))
