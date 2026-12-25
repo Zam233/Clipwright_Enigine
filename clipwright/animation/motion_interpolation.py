@@ -37,6 +37,14 @@ _NAMED: dict[str, tuple[float, float, float, float]] = {
 }
 
 
+def _easing_field(easing: Any, key: str, default: Any = None) -> Any:
+    if isinstance(easing, dict):
+        val = easing.get(key, default)
+    else:
+        val = getattr(easing, key, default)
+    return default if val is None else val
+
+
 def easing_progress(easing: Any, t: float) -> float:
     """返回 [0,1] 区间内的 eased 进度。"""
     t = max(0.0, min(1.0, float(t)))
@@ -47,28 +55,38 @@ def easing_progress(easing: Any, t: float) -> float:
             x1, y1, x2, y2 = _NAMED[easing]
             return cubic_bezier_y(t, x1, y1, x2, y2)
         return t
-    et = getattr(easing, "type", None) or (easing.get("type") if isinstance(easing, dict) else None)
+    et = _easing_field(easing, "type")
     if et in (None, "linear"):
         return t
     if et == "hold":
         return 0.0 if t < 1 else 1.0
     if et == "named":
-        name = getattr(easing, "name", None) or (easing.get("name") if isinstance(easing, dict) else "")
+        name = _easing_field(easing, "name", "")
         return easing_progress(name, t)
     if et == "cubic-bezier":
         return cubic_bezier_y(
-            t, float(getattr(easing, "x1", 0.25)), float(getattr(easing, "y1", 0.1)),
-            float(getattr(easing, "x2", 0.25)), float(getattr(easing, "y2", 1.0)),
+            t,
+            float(_easing_field(easing, "x1", 0.25)),
+            float(_easing_field(easing, "y1", 0.1)),
+            float(_easing_field(easing, "x2", 0.25)),
+            float(_easing_field(easing, "y2", 1.0)),
         )
     if et == "spring":
-        vals = sample_spring(64, float(getattr(easing, "stiffness", 170)),
-                             float(getattr(easing, "damping", 18)),
-                             float(getattr(easing, "mass", 1)),
-                             float(getattr(easing, "velocity", 0)))
-        return vals[max(0, min(len(vals) - 1, int(t * (len(vals) - 1))))]
+        vals = sample_spring(
+            64,
+            float(_easing_field(easing, "stiffness", 170)),
+            float(_easing_field(easing, "damping", 18)),
+            float(_easing_field(easing, "mass", 1)),
+            float(_easing_field(easing, "velocity", 0)),
+        )
+        pos = t * (len(vals) - 1)
+        i0 = max(0, min(len(vals) - 1, int(math.floor(pos))))
+        i1 = min(len(vals) - 1, i0 + 1)
+        frac = pos - i0
+        return vals[i0] + (vals[i1] - vals[i0]) * frac
     if et == "steps":
-        n = max(1, int(getattr(easing, "count", 1)))
-        pos = getattr(easing, "position", "end")
+        n = max(1, int(_easing_field(easing, "count", 1)))
+        pos = _easing_field(easing, "position", "end")
         if pos == "start":
             return min(1.0, math.floor(t * n + 1) / n)
         if pos == "both":
@@ -78,18 +96,32 @@ def easing_progress(easing: Any, t: float) -> float:
 
 
 def sample_spring(count: int, stiffness: float, damping: float, mass: float, velocity: float = 0.0) -> list[float]:
-    """固定时长 1s 的弹簧采样；返回 count 个归一化值。"""
-    out: list[float] = []
-    dt = 1.0 / max(1, count - 1)
+    """固定时长 1s 的阻尼弹簧采样（x→1.0）；返回 count 个归一化值（自适应子步防刚性发散）。"""
+    n = max(1, int(count))
+    if n == 1:
+        return [1.0]
+    k = max(1e-6, float(stiffness))
+    c = max(0.0, float(damping))
+    m = max(0.2, float(mass))
+    dt = 1.0 / (n - 1)
+    omega = math.sqrt(k / m)
+    substeps = max(4, math.ceil(dt * max(60.0, omega * 12.0)))
+    h = dt / substeps
     x, v = 0.0, float(velocity)
-    for _ in range(max(1, count)):
-        a = (-stiffness * x - damping * v) / max(0.2, mass)
-        v += a * dt
-        x += v * dt
+    out: list[float] = [0.0]
+    for _ in range(n - 1):
+        for _ in range(substeps):
+            a = (-k * (x - 1.0) - c * v) / m
+            v += a * h
+            x += v * h
         out.append(x)
-    if out:
-        end = out[-1] or 1.0
+    end = out[-1]
+    if abs(end) > 1e-3:
         out = [u / end for u in out]
+    else:
+        out[-1] = 1.0
+    out[0] = 0.0
+    out[-1] = 1.0
     return out
 
 
