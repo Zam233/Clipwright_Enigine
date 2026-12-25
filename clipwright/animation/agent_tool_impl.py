@@ -77,16 +77,31 @@ async def inspect_reference(video_path: str = "", out_dir: str = "", **_: Any) -
     args = [sys.executable, script, video_path]
     if out_dir:
         args += ["--out", out_dir]
-    out = subprocess.check_output(args, cwd=".")
-    return json.loads(out.decode("utf-8", "ignore") or "{}")
+    try:
+        out = subprocess.check_output(args, cwd=".")
+        raw = out.decode("utf-8", "ignore") or "{}"
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"error": "inspect_reference 非对象 JSON", "raw": raw}
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        return {"error": f"inspect_reference JSON 无法解析: {exc}"}
+    except Exception as exc:
+        return {"error": f"inspect_reference 执行失败: {exc}"}
 
 
 async def generate_mg(description: str = "", text_content: str = "", persona_style: dict | None = None,
                       scene_context: dict | None = None, category_context: dict | None = None,
                       vision_prompt: str = "", web_context: str = "",
                       allow_opaque_background: bool = False, background_reason: str = "",
+                      background_mode: str = "", background_value: str = "",
+                      duration_s: float | None = None, duration_sec: float | None = None,
                       width: int = 1920, height: int = 1080, fps: float = 30.0, **_: Any) -> dict[str, Any]:
     from clipwright.animation.mg.generator import MGGenerator
+    from clipwright.animation.mg_renderer import MGRenderer
+
+    mode_norm = str(background_mode or "").strip().lower()
+    eff_allow_opaque = bool(allow_opaque_background) or mode_norm in ("color", "image", "opaque")
+    eff_dur = duration_s if duration_s is not None else duration_sec
+
     gen = MGGenerator()
     last: dict[str, Any] = {}
     for _ in range(2):
@@ -95,18 +110,52 @@ async def generate_mg(description: str = "", text_content: str = "", persona_sty
             persona_style=persona_style or {}, scene_context=scene_context or {},
             category_context=category_context or {}, vision_prompt=vision_prompt,
             web_context=web_context, width=width, height=height, fps=fps,
+            allow_opaque_background=eff_allow_opaque,
+            duration_s=eff_dur,
         )
         if last.get("success") and last.get("mg_def"):
+            mg_def = last["mg_def"]
+            style_modified = False
+            if mode_norm == "color" and background_value:
+                mg_def.setdefault("style", {})["background"] = str(background_value)
+                style_modified = True
+            elif mode_norm == "image" and background_value:
+                mg_def.setdefault("style", {})["background_image"] = str(background_value)
+                style_modified = True
+            elif mode_norm == "transparent":
+                st = mg_def.setdefault("style", {})
+                st["background"] = "transparent"
+                st.pop("background_image", None)
+                style_modified = True
+
+            if style_modified:
+                try:
+                    eff_w = int(width or mg_def.get("width") or 1920)
+                    eff_h = int(height or mg_def.get("height") or 1080)
+                    eff_fps = float(fps or mg_def.get("fps") or 30.0)
+                    last["html"] = MGRenderer.render(
+                        mg_def, mg_def.get("params") or {},
+                        width=eff_w, height=eff_h, fps=eff_fps,
+                    )
+                except Exception:
+                    pass
+
             from clipwright.animation.agentic.adapters import failures_from_mg_def
-            fs = failures_from_mg_def(last["mg_def"])
+            fs = failures_from_mg_def(mg_def)
             if fs:
                 last["success"] = False
                 last["qa_errors"] = [f.observed for f in fs]
                 last["error"] = "keyframes 含静态字段 x/y/content"
+            style_dict = mg_def.get("style") or {}
             last["background_decision"] = {
-                "mode": "opaque" if allow_opaque_background else "transparent",
+                "mode": mode_norm or ("opaque" if eff_allow_opaque else "transparent"),
                 "reason": str(background_reason or ""),
-                "value": str((last["mg_def"].get("style") or {}).get("background") or "transparent"),
+                "value": str(
+                    background_value
+                    or style_dict.get("background_image")
+                    or style_dict.get("background")
+                    or "transparent"
+                ),
             }
             return last
     return last
@@ -115,66 +164,212 @@ async def generate_mg(description: str = "", text_content: str = "", persona_sty
 
 
 async def preview_html(mg_def: dict | None = None, params: dict | None = None,
-                       width: int = 1920, height: int = 1080, fps: float = 30.0, **_: Any) -> dict[str, Any]:
+                       width: int | None = None, height: int | None = None,
+                       fps: float | None = None, **_: Any) -> dict[str, Any]:
     from clipwright.animation.agentic.frames import write_preview_html
-    path = write_preview_html(mg_def or {}, params or {}, width, height, fps)
-    return {"success": True, "path": str(path), "html": str(path), "render": False}
+    mg = mg_def or {}
+    eff_w = int(width or mg.get("width") or 1920)
+    eff_h = int(height or mg.get("height") or 1080)
+    eff_fps = float(fps or mg.get("fps") or 30.0)
+    eff_params = params if params is not None else (mg.get("params") or {})
+    path = write_preview_html(mg, eff_params, eff_w, eff_h, eff_fps)
+    return {
+        "success": True,
+        "path": str(path),
+        "html": str(path),
+        "render": False,
+        "width": eff_w,
+        "height": eff_h,
+        "duration_sec": float(mg.get("duration_sec") or 0.0),
+    }
 
 
 async def capture_preview_frames(html_path: str = "", times: list[float] | None = None,
-                                 background: str = "#111111", **_: Any) -> dict[str, Any]:
+                                 background: str = "#111111",
+                                 duration_sec: float | None = None,
+                                 duration_s: float | None = None,
+                                 width: int | None = None,
+                                 height: int | None = None,
+                                 mg_def: dict | None = None,
+                                 out_dir: str | None = None,
+                                 times_are_progress: bool | None = None,
+                                 **_: Any) -> dict[str, Any]:
     import asyncio
+    import re
     from clipwright.animation.agentic.frames import capture_frames
     from pathlib import Path
-    frames = await asyncio.to_thread(capture_frames, Path(html_path),
-                                     list(times or [0, 0.25, 0.5, 0.75, 1.0]), None, background)
-    return {"success": True, "frames": [str(f) for f in frames]}
+
+    hp = Path(html_path) if html_path else None
+    if hp is None or not html_path or not hp.is_file():
+        return {"success": False, "frames": [], "error": "html_path 不存在或未提供"}
+
+    head = ""
+    try:
+        head = hp.read_text(encoding="utf-8", errors="ignore")[:8192]
+    except Exception:
+        head = ""
+
+    raw_dur = duration_sec if duration_sec is not None else (
+        duration_s if duration_s is not None else (mg_def or {}).get("duration_sec")
+    )
+    if raw_dur is None:
+        md = re.search(r'data-duration=["\']([0-9.]+)["\']', head)
+        if md:
+            try:
+                raw_dur = float(md.group(1))
+            except ValueError:
+                raw_dur = None
+    try:
+        dur = max(0.01, float(raw_dur if raw_dur is not None else 1.0))
+    except (TypeError, ValueError):
+        dur = 1.0
+
+    eff_w = int(width or (mg_def or {}).get("width") or 0)
+    eff_h = int(height or (mg_def or {}).get("height") or 0)
+    if not eff_w:
+        mw = re.search(r'data-width=["\'](\d+)["\']', head)
+        eff_w = int(mw.group(1)) if mw else 1920
+    if not eff_h:
+        mh = re.search(r'data-height=["\'](\d+)["\']', head)
+        eff_h = int(mh.group(1)) if mh else 1080
+
+    if times is None:
+        resolved_times = [min(dur, round(p * dur, 4)) for p in (0.0, 0.25, 0.5, 0.75, 1.0)]
+    else:
+        raw_t: list[float] = []
+        for item in times:
+            try:
+                raw_t.append(float(item))
+            except (TypeError, ValueError):
+                continue
+        if not raw_t:
+            resolved_times = [min(dur, round(p * dur, 4)) for p in (0.0, 0.25, 0.5, 0.75, 1.0)]
+        else:
+            is_prog = (
+                times_are_progress is True
+                or (times_are_progress is None and all(0.0 <= t <= 1.0 for t in raw_t))
+            )
+            if is_prog:
+                resolved_times = [min(dur, max(0.0, round(t * dur, 4))) for t in raw_t]
+            else:
+                resolved_times = [min(dur, max(0.0, t)) for t in raw_t]
+
+    frames = await asyncio.to_thread(
+        capture_frames,
+        hp,
+        resolved_times,
+        Path(out_dir) if out_dir else None,
+        background,
+        width=eff_w,
+        height=eff_h,
+    )
+    return {
+        "success": True,
+        "frames": [str(f) for f in frames],
+        "times": resolved_times,
+        "width": eff_w,
+        "height": eff_h,
+        "duration_sec": dur,
+    }
 
 
 async def inspect_frames(frames: list[str] | None = None, brief: str = "", **_: Any) -> dict[str, Any]:
     from pathlib import Path
     from clipwright.animation.agentic.frames import inspect_frames as _inspect
     result = await _inspect([Path(f) for f in (frames or [])], brief)
-    findings = result.get("findings") or []
+    if not isinstance(result, dict):
+        return {"findings": [], "success": False, "qa_errors": ["inspect_frames 返回非对象"]}
+    findings = [f for f in (result.get("findings") or []) if isinstance(f, dict)]
+    result["findings"] = findings
     blocking = [f for f in findings if str(f.get("severity") or "") == "blocking"]
-    result["success"] = not blocking
-    result["qa_errors"] = [str(f.get("observation") or f) for f in blocking]
+    err = str(result.get("error") or "").strip()
+    qa_errors = [str(f.get("observation") or f) for f in blocking]
+    if err:
+        qa_errors.append(err)
+    result["success"] = (not blocking) and (not err)
+    result["qa_errors"] = qa_errors
     return result
 
 
 async def revise_mg(mg_def: dict | None = None, findings: list[dict] | None = None,
-                    brief: str = "", **_: Any) -> dict[str, Any]:
+                    brief: str = "", params: dict | None = None,
+                    width: int | None = None, height: int | None = None,
+                    fps: float | None = None, **_: Any) -> dict[str, Any]:
     import json
     from clipwright.animation.mg.generator import MGGenerator
+    from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
+    from clipwright.animation.mg_renderer import MGRenderer
     from clipwright.services.llm import LLMService
-    from clipwright.animation.mg.validator import validate_mg_json
 
+    base_mg = dict(mg_def or {})
     system = ("你是 MG 动画修复器。根据视觉质检 findings 修改完整 mg_def。"
               "只输出完整合法 JSON；必须保留 animation_id/duration/elements/params/style。"
               "不要输出解释、markdown、diff。视觉问题优先用设计手段解决，不要只改一个字段。"
               "elements[].type 只能是 text/shape/line/circle/ring/arc/bg/image；矩形必须是 type=shape, shape=rect，不能写 type=rect。"
               "每个 element 至少 2 个 keyframes，第一帧 time=0，time 严格递增；"
               "keyframes 禁止 x/y/content，位移用 translate_x/translate_y；shape 只能是 rect/ellipse。")
-    user = json.dumps({"brief": brief, "findings": findings or [], "mg_def": mg_def or {}}, ensure_ascii=False)
-    resp = await LLMService().generate(messages=[{"role": "system", "content": system},
-                                                 {"role": "user", "content": user}])
-    raw = str(getattr(resp, "content", "") or "")
+    user = json.dumps(
+        {"brief": brief, "findings": findings or [], "mg_def": base_mg},
+        ensure_ascii=False, default=str,
+    )
     gen = MGGenerator()
-    fixed = gen._parse_llm_response(raw)
+    fixed: dict[str, Any] | None = None
+    try:
+        resp = await LLMService().generate(messages=[{"role": "system", "content": system},
+                                                     {"role": "user", "content": user}])
+        if getattr(resp, "success", True):
+            fixed = gen._parse_llm_response(str(getattr(resp, "content", "") or ""))
+    except Exception:
+        fixed = None
+
     if not fixed and findings:
-        user2 = json.dumps({"brief": brief, "findings": findings[:1], "mg_def": mg_def or {}},
-                           ensure_ascii=False)
-        resp2 = await LLMService().generate(messages=[{"role": "system", "content": system},
-                                                     {"role": "user", "content": user2}])
-        fixed = gen._parse_llm_response(str(getattr(resp2, "content", "") or ""))
-    if not fixed:
+        user2 = json.dumps(
+            {"brief": brief, "findings": findings[:1], "mg_def": base_mg},
+            ensure_ascii=False, default=str,
+        )
+        try:
+            resp2 = await LLMService().generate(messages=[{"role": "system", "content": system},
+                                                          {"role": "user", "content": user2}])
+            if getattr(resp2, "success", True):
+                fixed = gen._parse_llm_response(str(getattr(resp2, "content", "") or ""))
+        except Exception:
+            fixed = None
+
+    if not isinstance(fixed, dict) or not fixed:
         return {"success": False, "repaired": False, "mg_def": mg_def, "findings": findings or [],
                 "qa_errors": ["revise_mg JSON 无法解析"]}
-    from clipwright.animation.mg.validator import repair_mg_json
+
+    for key in ("animation_id", "width", "height", "duration_sec", "fps", "params", "style"):
+        if key not in fixed and key in base_mg:
+            fixed[key] = base_mg[key]
+
     fixed, _fixes = repair_mg_json(fixed)
     ok, errors = validate_mg_json(fixed)
-    return {"success": bool(ok), "repaired": bool(ok), "mg_def": fixed,
-            "findings": findings or [], "qa_errors": [] if ok else errors}
+    html = ""
+    if ok:
+        eff_params = params if params is not None else (fixed.get("params") or base_mg.get("params") or {})
+        eff_w = int(width or fixed.get("width") or base_mg.get("width") or 1920)
+        eff_h = int(height or fixed.get("height") or base_mg.get("height") or 1080)
+        eff_fps = float(fps or fixed.get("fps") or base_mg.get("fps") or 30.0)
+        try:
+            html = MGRenderer.render(fixed, eff_params, width=eff_w, height=eff_h, fps=eff_fps)
+        except Exception as exc:
+            return {
+                "success": False,
+                "repaired": False,
+                "mg_def": fixed,
+                "html": "",
+                "findings": findings or [],
+                "qa_errors": [f"revise_mg HTML 渲染失败: {exc}"],
+            }
+    return {
+        "success": bool(ok),
+        "repaired": bool(ok),
+        "mg_def": fixed,
+        "html": html,
+        "findings": findings or [],
+        "qa_errors": [] if ok else errors,
+    }
 
 
 
