@@ -361,7 +361,8 @@ class MGGenerator:
         }
         if provider:
             try:
-                from clipwright.services.llm import _resolve_llm_provider, llm_capabilities
+                from clipwright.providers.base import llm_capabilities
+                from clipwright.services.llm import _resolve_llm_provider
 
                 impl = _resolve_llm_provider(provider)
                 if impl is not None and bool(getattr(llm_capabilities(impl, model), "json_mode", False)):
@@ -662,6 +663,9 @@ class MGGenerator:
                         repaired, "llm_repair",
                         params=self._build_llm_params(repaired, text_content, persona_style),
                         width=width, height=height, fps=fps,
+                        description=description,
+                        text_content=text_content,
+                        persona_style=persona_style,
                         vision_prompt=vision_prompt,
                     )
                 logger.warning("MGGenerator: 修复重试仍失败，明确失败（不回退模板）")
@@ -2429,6 +2433,7 @@ ision_prompt
                 "method": method,
                 "fallback_template": fallback_template,
                 "generation_id": generation_id,
+                "params": dict(params or {}),
             })
 
         # 持久化生成记录——单测环境下除非显式传入 persist=True 或替换了 MGStorage 桩，否则不向源码目录写盘
