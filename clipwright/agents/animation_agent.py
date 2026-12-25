@@ -3114,7 +3114,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             anim_track.clips.sort(key=lambda c: c.start_sec)
         logger.info("AnimationAgent: [LLM MG]%s → method=%s, html=%d chars",
                      anim_name, method, len(html))
-        self._llm_mg_generated += 1
+        self._llm_mg_generated = getattr(self, "_llm_mg_generated", 0) + 1
 
     # ── A7: 图片素材库语义索引 ────────────────────────────────
 
