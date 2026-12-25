@@ -92,7 +92,8 @@ class CustomStylePlugin(StyleInterpreterPlugin):
         if not (explicit_flag or explicit_preset or explicit_cfg):
             return {}
 
-        identity = persona_context.get("identity") or {}
+        raw_identity = persona_context.get("identity")
+        identity = raw_identity if isinstance(raw_identity, dict) else {}
         tone = str(identity.get("tone") or "neutral")
         palette_desc = str(visual_config.get("palette") or cfg.get("palette") or "").lower()
         font_desc = str(visual_config.get("font") or "").lower()
@@ -171,17 +172,36 @@ class CustomStylePlugin(StyleInterpreterPlugin):
         elif "粗" in font_desc:
             base["font_size"] = base.get("font_size", 28) + 4
 
-        # ── 4. 合并配置覆盖与显式字典 ──
-        if isinstance(cfg.get("presets"), dict) and preset_req in cfg["presets"]:
-            p_ov = cfg["presets"][preset_req]
-            if isinstance(p_ov, dict):
-                base.update(p_ov)
-        if isinstance(cfg.get("style_overrides"), dict):
-            base.update(cfg["style_overrides"])
-        if isinstance(visual_config.get("custom_style"), dict):
-            base.update(visual_config["custom_style"])
+        # ── 4. 合并配置覆盖与显式字典（按层同步 font_color/text_color，高优先级覆盖低优先级） ──
+        def _apply_layer(layer: Any) -> None:
+            if not isinstance(layer, dict):
+                return
+            cleaned = dict(layer)
+            fc = cleaned.get("font_color")
+            tc_v = cleaned.get("text_color")
+            fc_val = str(fc).strip() if fc is not None and str(fc).strip() != "" else ""
+            tc_val = str(tc_v).strip() if tc_v is not None and str(tc_v).strip() != "" else ""
+            chosen = fc_val or tc_val
+            if chosen:
+                cleaned["text_color"] = chosen
+                cleaned["font_color"] = chosen
+            else:
+                if "font_color" in cleaned and not fc_val:
+                    cleaned.pop("font_color", None)
+                if "text_color" in cleaned and not tc_val:
+                    cleaned.pop("text_color", None)
+            base.update(cleaned)
 
-        tc = base.get("font_color") or base.get("text_color") or "#ffffff"
+        if isinstance(cfg.get("presets"), dict) and preset_req in cfg["presets"]:
+            _apply_layer(cfg["presets"][preset_req])
+        _apply_layer(cfg.get("style_overrides"))
+        _apply_layer(visual_config.get("custom_style"))
+
+        tc = (
+            str(base.get("font_color") or "").strip()
+            or str(base.get("text_color") or "").strip()
+            or "#ffffff"
+        )
         base["text_color"] = tc
         base["font_color"] = tc
         return base
