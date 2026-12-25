@@ -366,7 +366,7 @@ class GenerateMGBatchTool(BaseTool):
                 "items": results,
                 "summary": {"total": len(results), "ok": ok_count, "failed": len(results) - ok_count},
             }, job_id=job.job_id)
-        if idempotency_key:
+        if idempotency_key and ok_count > 0:
             if len(_BATCH_CACHE) >= _MAX_BATCH_CACHE:
                 oldest = next(iter(_BATCH_CACHE))
                 _BATCH_CACHE.pop(oldest, None)
