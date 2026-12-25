@@ -928,7 +928,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         scenes.append({
                             "clip_id": cid, "description": desc,
                             "start_sec": float(c.start_sec or 0),
-                            "duration_sec": float(c.duration_sec or 4.0),
+                            "duration_sec": float(
+                                self._effective_anim_window(c) or c.duration_sec or 4.0
+                            ),
                             "category_context": getattr(self, "_mg_category_context", {}) or {},
                         })
                     global_plan = build_timeline_plan(scenes)
@@ -1087,10 +1089,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         # 场景；改为不越出宿主片段，下限 0.2s
         clip_duration = max(0.2, float(vid_clip.duration_sec or 0.2))
         text_content, text_source = self._extract_text_with_source(vid_clip, marker)
-        if not text_content:
-            text_content = marker.get("text", "")
-            if text_content:
-                text_source = "marker"
 
         # 长文本 + typewriter → 路由到字幕轨（CAPTION）
         # 仅当文本来自真实旁白（marker/metadata）时才允许进入字幕轨；
@@ -1175,9 +1173,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         """
         clip_duration = max(0.2, float(vid_clip.duration_sec or 0.2))
         text_content, text_source = self._extract_text_with_source(vid_clip, marker)
-        if not text_content:
-            text_content = marker.get("text", "")
-            text_source = "marker" if text_content else text_source
         if len(text_content) > 50 and text_source in ("marker", "metadata"):
             self._handle_caption(text_track, vid_clip, text_content, persona_style)
             return
@@ -1619,9 +1614,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         MG 动画（ID 以 mg_ 开头）使用 MGRenderer 渲染 HTML/CSS 动画。"""
         if self._retry_clip_ids and str(getattr(vid_clip, "id", "")) not in self._retry_clip_ids:
             return
-        text_content = marker.get("text", self._extract_text_content(vid_clip, marker))
+        text_content = self._extract_text_content(vid_clip, marker)
         # 防御：旧 marker 的 text 可能是原始 JSON 串，先剥离
         text_content = self._strip_json_payload(text_content)
+        if _INTERNAL_CLIP_LABEL_RE.match(str(text_content or "").strip()):
+            text_content = self._extract_text_content(vid_clip, None)
         if not text_content:
             text_content = "逻辑关系"
         window_dur = self._effective_anim_window(vid_clip)
@@ -1995,196 +1992,223 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         clip_id = str(getattr(vid_clip, "id", "") or "")
         # 同片去重：同类型同内容只播一次（用户要求「同片不重复播」）。
-        # 逻辑动画是并发执行的，check-and-set 必须串行化，否则同内容会被并发生成两次。
+        # 逻辑动画是并发执行的：对同指纹的在途生成通过 Future 协调，避免先行者失败/超窗回滚时后继者误跳过。
         fp = fingerprint_of(spec.id, text_content)
         seen = getattr(self, "_anim_fingerprints", None)
-        if retry and isinstance(seen, dict):
-            # 重试同一段：清掉首次失败留下的去重记录，否则会被当成“同片重复”跳过。
-            seen.pop(fp, None)
         if seen is None:
             seen = {}
             self._anim_fingerprints = seen
+        inflight = getattr(self, "_anim_fp_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._anim_fp_inflight = inflight
         lock = getattr(self, "_anim_fp_lock", None)
         if lock is None:
             lock = asyncio.Lock()
             self._anim_fp_lock = lock
-        async with lock:
-            if fp in seen:
-                prev = seen[fp]
-                logger.info(
-                    "AnimationAgent: 同片重复动画跳过 %s（内容已出现过 @ %.1fs，本次 %.1fs）",
-                    anim_name, prev.get("start", 0.0), vid_clip.start_sec,
-                )
-                self._add_trace_warning(
-                    f"动画内容重复已跳过：{anim_name}（此前出现在 {prev.get('start', 0.0):.1f}s）"
-                )
-                return True  # 视为已处理（跳过重复也是有意的结果）
-            seen[fp] = {
-                "start": float(vid_clip.start_sec),
-                "type": spec.id,
-                "clip_id": clip_id,
-            }
 
-        async def _release_fp() -> None:
+        loop = asyncio.get_running_loop()
+        owner_fut: asyncio.Future[bool] | None = None
+        while True:
+            waiter: asyncio.Future[bool] | None = None
             async with lock:
-                cur = seen.get(fp)
-                if isinstance(cur, dict) and cur.get("clip_id") == clip_id:
-                    seen.pop(fp, None)
+                if retry:
+                    # 重试同一段：清掉自身之前可能残留的去重记录。
+                    cur_seen = seen.get(fp)
+                    if isinstance(cur_seen, dict) and cur_seen.get("clip_id") == clip_id:
+                        seen.pop(fp, None)
+                if fp in seen:
+                    prev = seen[fp]
+                    logger.info(
+                        "AnimationAgent: 同片重复动画跳过 %s（内容已出现过 @ %.1fs，本次 %.1fs）",
+                        anim_name, prev.get("start", 0.0), vid_clip.start_sec,
+                    )
+                    self._add_trace_warning(
+                        f"动画内容重复已跳过：{anim_name}（此前出现在 {prev.get('start', 0.0):.1f}s）"
+                    )
+                    return True  # 视为已处理（跳过重复也是有意的结果）
+                if fp in inflight:
+                    waiter = inflight[fp]
+                else:
+                    owner_fut = loop.create_future()
+                    inflight[fp] = owner_fut
+                    break
+            if waiter is not None:
+                await waiter
 
-        prefetched_typed = getattr(self, "_mg_typed_cache", {}).pop(clip_id, None)
-        if prefetched_typed and prefetched_typed.get("mg_def"):
-            if self._apply_cached_typed(
-                anim_track, vid_clip, anim_name, spec, text_content, prefetched_typed,
-            ):
-                return True
-
-        cached = self._mg_cache_lookup(spec.id, text_content, duration, persona_style)
-        if cached is not None:
-            if self._apply_cached_typed(
-                anim_track, vid_clip, anim_name, spec, text_content, cached
-            ):
-                return True
-
+        claimed = False
         try:
-            from clipwright.animation.mg.generator import MGGenerator
+            _, _, payload_style, payload_data = self._extract_payload_fields(marker, "")
+            effective_persona_style = _merge_payload_style(persona_style, payload_style)
 
-            mg_gen = MGGenerator()
-        except Exception as e:  # noqa: BLE001
-            logger.warning("AnimationAgent: 类型化生成器初始化失败: %s", e)
-            await _release_fp()
-            return False
+            prefetched_typed = getattr(self, "_mg_typed_cache", {}).pop(clip_id, None)
+            if prefetched_typed and prefetched_typed.get("mg_def"):
+                _before_n = len(anim_track.clips)
+                if self._apply_cached_typed(
+                    anim_track, vid_clip, anim_name, spec, text_content, prefetched_typed,
+                ):
+                    claimed = len(anim_track.clips) > _before_n
+                    return True
 
-        _, _, payload_style, payload_data = self._extract_payload_fields(marker, "")
-        effective_persona_style = _merge_payload_style(persona_style, payload_style)
+            cached = self._mg_cache_lookup(
+                spec.id, text_content, duration, effective_persona_style
+            )
+            if cached is not None:
+                _before_n = len(anim_track.clips)
+                if self._apply_cached_typed(
+                    anim_track, vid_clip, anim_name, spec, text_content, cached
+                ):
+                    claimed = len(anim_track.clips) > _before_n
+                    return True
 
-        web_context = ""
-        if clip_id in getattr(self, "_fact_clip_ids", set()):
-            # 只走能力面（web_search 由工具/插件提供）；缺能力就是"没有事实参考"，
-            # 不再直连 WebSearchService —— 那等于绕开插件层（用户 2026-11-02 指出）。
             try:
-                found = await self.call_tool(
-                    "web_search", query=str(text_content or "")[:120], max_results=3)
-                out = getattr(found, "output", None) or {}
-                rows = list(out.get("results") or []) if isinstance(out, dict) else []
-                web_context = "\n".join(
-                    f"标题: {r.get('title', '')}\n摘要: {r.get('summary') or r.get('snippet', '')}"
-                    for r in rows[:3]
+                from clipwright.animation.mg.generator import MGGenerator
+
+                mg_gen = MGGenerator()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("AnimationAgent: 类型化生成器初始化失败: %s", e)
+                return False
+
+            web_context = ""
+            if clip_id in getattr(self, "_fact_clip_ids", set()):
+                # 只走能力面（web_search 由工具/插件提供）；缺能力就是"没有事实参考"，
+                # 不再直连 WebSearchService —— 那等于绕开插件层（用户 2026-11-02 指出）。
+                try:
+                    found = await self.call_tool(
+                        "web_search", query=str(text_content or "")[:120], max_results=3)
+                    out = getattr(found, "output", None) or {}
+                    rows = list(out.get("results") or []) if isinstance(out, dict) else []
+                    web_context = "\n".join(
+                        f"标题: {r.get('title', '')}\n摘要: {r.get('summary') or r.get('snippet', '')}"
+                        for r in rows[:3]
+                    )
+                except Exception as exc:  # noqa: BLE001 — 能力不可用/搜索失败不影响生成
+                    logger.info("AnimationAgent: web_search 能力不可用（%s），本轮无事实参考", exc)
+                    web_context = ""
+
+            scene_meta = vid_clip.metadata or {}
+            scene_context: dict[str, Any] = {
+                "clip_id": clip_id,
+                "title": scene_meta.get("title", ""),
+                "keywords": scene_meta.get("keywords", []),
+                "description": scene_meta.get("description", ""),
+            }
+            gen_content = text_content
+            has_payload_data = (
+                bool(payload_data)
+                if isinstance(payload_data, (dict, list))
+                else bool(str(payload_data or "").strip())
+            )
+            if has_payload_data:
+                scene_context["data"] = payload_data
+                gen_content = (
+                    f"{text_content}\n\n## 结构化数据（请准确呈现在图表/元素中）\n"
+                    + json.dumps(payload_data, ensure_ascii=False)
                 )
-            except Exception as exc:  # noqa: BLE001 — 能力不可用/搜索失败不影响生成
-                logger.info("AnimationAgent: web_search 能力不可用（%s），本轮无事实参考", exc)
-                web_context = ""
+            if isinstance(payload_style, str) and payload_style.strip():
+                scene_context["style_hint"] = payload_style.strip()
 
-        scene_meta = vid_clip.metadata or {}
-        scene_context: dict[str, Any] = {
-            "clip_id": clip_id,
-            "title": scene_meta.get("title", ""),
-            "keywords": scene_meta.get("keywords", []),
-            "description": scene_meta.get("description", ""),
-        }
-        gen_content = text_content
-        has_payload_data = (
-            bool(payload_data)
-            if isinstance(payload_data, (dict, list))
-            else bool(str(payload_data or "").strip())
-        )
-        if has_payload_data:
-            scene_context["data"] = payload_data
-            gen_content = (
-                f"{text_content}\n\n## 结构化数据（请准确呈现在图表/元素中）\n"
-                + json.dumps(payload_data, ensure_ascii=False)
-            )
-        if isinstance(payload_style, str) and payload_style.strip():
-            scene_context["style_hint"] = payload_style.strip()
+            async with lock:
+                seen_snapshot = list(seen.values())
+            prior = [
+                f"{info.get('type')}@ {info.get('start', 0.0):.0f}s" for info in seen_snapshot
+                if info.get("start") != vid_clip.start_sec
+            ]
+            try:
+                result = await mg_gen.generate_for_type(
+                    spec=spec,
+                    content=gen_content,
+                    duration_s=duration,
+                    category=self._category_anim_context(),
+                    persona=self._persona_anim_context(effective_persona_style),
+                    persona_style=effective_persona_style,
+                    scene_context=scene_context,
+                    category_context=getattr(self, "_mg_category_context", {}) or {},
+                    vision_prompt=getattr(self, "_vision_prompt", "") or "",
+                    web_context=web_context,
+                    prior_fingerprints=prior,
+                    width=self._tl_width,
+                    height=self._tl_height,
+                    fps=self._tl_fps,
+                    pipeline_id=getattr(self, "_pid", None),
+                )
+            except Exception as e:  # noqa: BLE001 — 任何异常都必须能回退
+                logger.exception("AnimationAgent: 类型化生成异常 %s: %s", anim_name, e)
+                return False
 
-        prior = [
-            f"{info.get('type')}@ {info.get('start', 0.0):.0f}s" for info in seen.values()
-            if info.get("start") != vid_clip.start_sec
-        ]
-        try:
-            result = await mg_gen.generate_for_type(
-                spec=spec,
-                content=gen_content,
-                duration_s=duration,
-                category=self._category_anim_context(),
-                persona=self._persona_anim_context(effective_persona_style),
-                persona_style=effective_persona_style,
-                scene_context=scene_context,
-                category_context=getattr(self, "_mg_category_context", {}) or {},
-                vision_prompt=getattr(self, "_vision_prompt", "") or "",
-                web_context=web_context,
-                prior_fingerprints=prior,
-                width=self._tl_width,
-                height=self._tl_height,
-                fps=self._tl_fps,
-                pipeline_id=getattr(self, "_pid", None),
-            )
-        except Exception as e:  # noqa: BLE001 — 任何异常都必须能回退
-            logger.exception("AnimationAgent: 类型化生成异常 %s: %s", anim_name, e)
-            await _release_fp()
-            return False
+            if not result.ok or not result.html:
+                logger.warning(
+                    "AnimationAgent: 类型化生成未通过门禁 %s（type=%s）：%s",
+                    anim_name, spec.id, "；".join(result.issues[:3]) or result.method,
+                )
+                self._last_typed_error = ("；".join(result.issues[:3]) or str(result.method or "unknown"))
+                self._add_trace_warning(
+                    f"类型化生成未通过，回退：{anim_name}（{spec.id}）" +
+                    (f" — {result.issues[0]}" if result.issues else "")
+                )
+                return False
 
-        if not result.ok or not result.html:
-            logger.warning(
-                "AnimationAgent: 类型化生成未通过门禁 %s（type=%s）：%s",
-                anim_name, spec.id, "；".join(result.issues[:3]) or result.method,
+            # P1-03：场景窗口短于 MG 自身时长 → 跳过并告警，并回滚去重指纹防止毒害后续片段。
+            mg_dur = float(result.mg_def.get("duration_sec") or duration)
+            if window_dur < mg_dur - 0.05:
+                self._add_trace_warning(
+                    f"MG 动画 {spec.id} 时长 {mg_dur:.2f}s 超过场景窗口 "
+                    f"{window_dur:.2f}s，已跳过（窗口不足）"
+                )
+                return True
+            clip_dur = min(mg_dur, window_dur)
+            anim_clip = Clip(
+                id=_uid("tmg"),
+                kind=ClipKind.ANIMATION,
+                asset_id="",
+                track_id=anim_track.id,
+                start_sec=vid_clip.start_sec,
+                duration_sec=clip_dur,
+                text=text_content,
+                metadata={
+                    "anim_type": spec.id,
+                    "anim_name": spec.name or anim_name,
+                    "category": "mg_dynamic",       # 渲染链路按 renderer 判断；此值保持兼容
+                    "logic_category": "logic",       # 语义来源：逻辑动画
+                    "renderer": "mg_hyperframes",
+                    "mg_html": result.html,
+                    "mg_def": result.mg_def,
+                    "mg_params": (result.raw or {}).get("params") or {},
+                    "type_prompt_version": result.prompt_version,
+                    "motion": result.motion,
+                    "type_issues": result.issues[:6],
+                    # 可读性硬门禁的自动修复记录（补了哪些 text_shadow）
+                    "readability_fix": getattr(result, "readability_fix", []) or [],
+                    "persona_fingerprint": effective_persona_style.get("persona_fingerprint"),
+                    "persona_source": effective_persona_style.get("persona_source"),
+                    "position": "center",
+                },
             )
-            self._last_typed_error = ("；".join(result.issues[:3]) or str(result.method or "unknown"))
-            self._add_trace_warning(
-                f"类型化生成未通过，回退：{anim_name}（{spec.id}）" +
-                (f" — {result.issues[0]}" if result.issues else "")
-            )
-            await _release_fp()
-            return False
-
-        # P1-03：场景窗口短于 MG 自身时长 → 跳过并告警，并回滚去重指纹防止毒害后续片段。
-        mg_dur = float(result.mg_def.get("duration_sec") or duration)
-        if window_dur < mg_dur - 0.05:
-            await _release_fp()
-            self._add_trace_warning(
-                f"MG 动画 {spec.id} 时长 {mg_dur:.2f}s 超过场景窗口 "
-                f"{window_dur:.2f}s，已跳过（窗口不足）"
+            self._mg_cache_store(spec.id, text_content, duration, effective_persona_style, result)
+            if self._find_overlapping_clip(anim_track, anim_clip) is not None:
+                logger.info("AnimationAgent: 动画窗口冲突，跳过 %s（同窗口已有动画）", anim_name)
+                return True
+            anim_track.clips.append(anim_clip)
+            anim_track.clips.sort(key=lambda c: c.start_sec)
+            claimed = True
+            logger.info(
+                "AnimationAgent: [类型化LLM]%s → type=%s, method=%s, html=%d chars, moving=%s",
+                anim_name, spec.id, result.method, len(result.html),
+                result.motion.get("moving_count"),
             )
             return True
-        clip_dur = min(mg_dur, window_dur)
-        anim_clip = Clip(
-            id=_uid("tmg"),
-            kind=ClipKind.ANIMATION,
-            asset_id="",
-            track_id=anim_track.id,
-            start_sec=vid_clip.start_sec,
-            duration_sec=clip_dur,
-            text=text_content,
-            metadata={
-                "anim_type": spec.id,
-                "anim_name": spec.name or anim_name,
-                "category": "mg_dynamic",       # 渲染链路按 renderer 判断；此值保持兼容
-                "logic_category": "logic",       # 语义来源：逻辑动画
-                "renderer": "mg_hyperframes",
-                "mg_html": result.html,
-                "mg_def": result.mg_def,
-                "mg_params": (result.raw or {}).get("params") or {},
-                "type_prompt_version": result.prompt_version,
-                "motion": result.motion,
-                "type_issues": result.issues[:6],
-                # 可读性硬门禁的自动修复记录（补了哪些 text_shadow）
-                "readability_fix": getattr(result, "readability_fix", []) or [],
-                "persona_fingerprint": effective_persona_style.get("persona_fingerprint"),
-                "persona_source": effective_persona_style.get("persona_source"),
-                "position": "center",
-            },
-        )
-        self._mg_cache_store(spec.id, text_content, duration, effective_persona_style, result)
-        if self._find_overlapping_clip(anim_track, anim_clip) is not None:
-            logger.info("AnimationAgent: 动画窗口冲突，跳过 %s（同窗口已有动画）", anim_name)
-            return True
-        anim_track.clips.append(anim_clip)
-        anim_track.clips.sort(key=lambda c: c.start_sec)
-        logger.info(
-            "AnimationAgent: [类型化LLM]%s → type=%s, method=%s, html=%d chars, moving=%s",
-            anim_name, spec.id, result.method, len(result.html),
-            result.motion.get("moving_count"),
-        )
-        return True
+        finally:
+            async with lock:
+                if claimed:
+                    seen[fp] = {
+                        "start": float(vid_clip.start_sec),
+                        "type": spec.id,
+                        "clip_id": clip_id,
+                    }
+                if owner_fut is not None and inflight.get(fp) is owner_fut:
+                    inflight.pop(fp, None)
+                if owner_fut is not None and not owner_fut.done():
+                    owner_fut.set_result(claimed)
 
     def _resolve_type_spec(self, anim_id: str):
         """解析动画类型规格；未知类型用通用 spec 兜底（不阻塞生成）。"""
@@ -2648,9 +2672,10 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             else:
                 dur_s = 4.0
             text = self._strip_json_payload(
-                marker.get("text", self._extract_text_content(c, marker))
-                if isinstance(marker, dict) else ""
+                self._extract_text_content(c, marker if isinstance(marker, dict) else None)
             )
+            if _INTERNAL_CLIP_LABEL_RE.match(str(text or "").strip()):
+                text = self._extract_text_content(c, None)
             if not text:
                 text = "逻辑关系"
             fp = fingerprint_of(spec_id, text)
