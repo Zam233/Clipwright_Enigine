@@ -142,7 +142,7 @@ def _validate_and_compile(draft: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "errors": errors, "warnings": validation.warnings}
     plan = compile_motion_spec(spec, width=int(spec.canvas.get("width", 1920)),
                                height=int(spec.canvas.get("height", 1080)))
-    ok_mg, mg_errors = validate_mg_json(plan.mg_def, strict_endpoints=False)
+    ok_mg, mg_errors = validate_mg_json(plan.mg_def)
     if not ok_mg:
         return {"ok": False, "errors": _errors_md(list(mg_errors))}
     return {
