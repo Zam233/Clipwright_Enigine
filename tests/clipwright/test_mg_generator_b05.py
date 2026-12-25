@@ -350,3 +350,37 @@ async def test_cache_hit_preserves_params_parity() -> None:
     assert "params" in hit
     assert hit["params"] == miss["params"]
     assert hit["params"].get("headline") == "核心指标"
+
+
+@pytest.mark.asyncio
+async def test_critique_quality_retries_successfully_with_routed_context(monkeypatch) -> None:
+    import clipwright.providers.base as base_mod
+    import clipwright.services.llm as llm_mod
+    import clipwright.services.provider_sources as ps_mod
+    from clipwright.services.model_router import active_route
+
+    observed_routes: list[tuple[str, str] | None] = []
+
+    class _RoutedCritiqueLLM(_CaptureLLM):
+        async def generate(self, **kwargs):
+            cur = active_route()
+            observed_routes.append((cur.provider, cur.model) if cur is not None else None)
+            return await super().generate(**kwargs)
+
+    monkeypatch.setattr(ps_mod, "resolve", lambda _role: {"provider": "openai", "model": "gpt-4o"})
+    monkeypatch.setattr(llm_mod, "_resolve_llm_provider", lambda _p: SimpleNamespace())
+    monkeypatch.setattr(base_mod, "llm_capabilities", lambda _impl, _model="": SimpleNamespace(json_mode=True))
+
+    llm = _RoutedCritiqueLLM([
+        "not valid json",
+        {"score": 85, "issues": [], "suggestions": []},
+    ])
+    llm.provider = "openai"
+    g = _make_gen(llm)
+    g._config["critique"] = {"enabled": True, "temperature": 0.1}
+
+    out = await g._critique_quality(_valid_mg(3.0), "测试需求", {}, {})
+    assert out == {"score": 85, "issues": [], "suggestions": []}
+    assert len(llm.calls) == 2
+    assert observed_routes == [("openai", "gpt-4o"), ("openai", "gpt-4o")]
+    assert active_route() is None
