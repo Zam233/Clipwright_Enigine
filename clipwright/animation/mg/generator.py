@@ -1351,11 +1351,9 @@ ision_prompt
         user_prompt = "\n\n".join(user_parts)
 
         llm_config = self._config.get("llm", {})
-        route_cm, call_opts = self._llm_call_options(
-            temperature=critique_config.get("temperature", 0.1),
-            max_tokens=int(llm_config.get("max_tokens", 0) or MAX_OUTPUT_TOKENS),
-            timeout=llm_config.get("timeout", 900),
-        )
+        critique_temp = critique_config.get("temperature", 0.1)
+        critique_max_tokens = int(llm_config.get("max_tokens", 0) or MAX_OUTPUT_TOKENS)
+        critique_timeout = llm_config.get("timeout", 900)
         last_finish = ""
         for attempt in range(2):  # 评审是质量信号：一次 JSON 坏了不该直接丢掉自评
             messages = [
@@ -1372,14 +1370,19 @@ ision_prompt
                     ),
                 })
             try:
+                route_cm, call_opts = self._llm_call_options(
+                    temperature=critique_temp,
+                    max_tokens=critique_max_tokens,
+                    timeout=critique_timeout,
+                )
                 with route_cm:
                     response = await unified_llm_call(
                         f"MGGenerator.critique:{attempt + 1}",
-                        lambda m=messages: self._llm.generate(
+                        lambda m=messages, opts=call_opts: self._llm.generate(
                             messages=m,
-                            **call_opts,
+                            **opts,
                         ),
-                        retries=1, timeout=llm_config.get("timeout", 900),
+                        retries=1, timeout=critique_timeout,
                     )
                 if getattr(response, "success", True) is False:
                     logger.warning("MGGenerator critique LLM unsuccessful（第 %d 次）", attempt + 1)
