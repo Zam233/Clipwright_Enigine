@@ -111,38 +111,55 @@ def _analyze_rgba_image(im, orig_w: int, orig_h: int) -> dict[str, Any]:
     }
 
 
+def _match_glob(rel_posix: str, glob: str) -> bool:
+    g = (glob or "**/*").replace("\\", "/").strip()
+    if not g or g == "**/*":
+        return True
+    if fnmatch.fnmatch(rel_posix, g):
+        return True
+    if g.startswith("**/"):
+        return fnmatch.fnmatch(rel_posix, g[3:])
+    return False
+
+
 def workspace_tree(root: str = ".", glob: str = "**/*", max_depth: int = 6,
                    include_dirs: bool = False) -> dict[str, Any]:
     base = Path(root).resolve()
     out: list[dict[str, Any]] = []
-    for p in base.rglob("*"):
+    if not base.is_dir():
+        return {"success": True, "root": str(base), "entries": []}
+    for p in sorted(base.rglob("*")):
         try:
             rel = p.relative_to(base)
         except ValueError:
             continue
         if len(rel.parts) > max_depth:
             continue
+        rel_posix = rel.as_posix()
         if p.is_dir():
             if include_dirs:
-                out.append({"path": str(rel), "kind": "dir"})
+                out.append({"path": rel_posix, "kind": "dir"})
             continue
-        if not fnmatch.fnmatch(str(rel), glob):
+        if not _match_glob(rel_posix, glob):
             continue
         kind = "image" if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"} else "file"
-        out.append({"path": str(rel), "kind": kind, "bytes": p.stat().st_size})
+        out.append({"path": rel_posix, "kind": kind, "bytes": p.stat().st_size})
     return {"success": True, "root": str(base), "entries": out[:5000]}
 
 
 def read_file(root: str, path: str, mode: str = "text") -> dict[str, Any]:
     p = _safe(root, path)
     if not p.is_file():
-        raise FileNotFoundError(path)
+        return {"success": False, "path": path, "error": f"file not found: {path}"}
     rel = str(p.relative_to(Path(root).resolve())).replace("\\", "/")
     if mode == "image" or (mode == "text" and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}):
         from PIL import Image
-        with Image.open(p) as im:
-            width, height = im.size
-            analysis = _analyze_rgba_image(im, width, height)
+        try:
+            with Image.open(p) as im:
+                width, height = im.size
+                analysis = _analyze_rgba_image(im, width, height)
+        except Exception as exc:
+            return {"success": False, "path": rel, "error": f"unreadable image: {exc}"}
         ext = p.suffix.lstrip(".").lower() or "png"
         return {
             "success": True,
