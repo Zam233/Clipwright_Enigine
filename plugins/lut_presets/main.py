@@ -74,12 +74,46 @@ class LutPresetsPlugin(StyleInterpreterPlugin):
     async def interpret(
         self, visual_config: dict[str, Any], persona_context: dict[str, Any]
     ) -> dict[str, Any]:
-        """根据 Persona 语气推荐 LUT（轮 84：修正签名以匹配基类抽象方法）。"""
-        identity = persona_context.get("identity", {}) or {}
+        """仅在显式请求 LUT 预设或启用 auto_match/auto_lut 时介入；默认弃权返回 {}。"""
+        cfg = getattr(self, "config", None) or {}
+        vc = visual_config or {}
+        p_ctx = persona_context or {}
+        extra = p_ctx.get("extra_params") or {}
+
+        req = str(
+            vc.get("lut_preset")
+            or extra.get("lut_preset")
+            or p_ctx.get("lut_preset")
+            or cfg.get("lut_preset")
+            or ""
+        ).strip()
+        if req:
+            preset = LUT_PRESETS.get(req)
+            if preset is None:
+                for pid, pdata in LUT_PRESETS.items():
+                    if pdata.get("name") == req:
+                        preset = pdata
+                        req = pid
+                        break
+            if preset:
+                lut_path = LUT_DIR / preset.get("file", "")
+                if lut_path.exists():
+                    return {"lut_path": str(lut_path), "lut_name": preset.get("name", req)}
+            return {}
+
+        auto_match = bool(
+            vc.get("auto_lut")
+            or extra.get("auto_lut")
+            or cfg.get("auto_match") is True
+        )
+        if not auto_match:
+            return {}
+
+        identity = p_ctx.get("identity", {}) or {}
         tone = str(
-            visual_config.get("tone")
+            vc.get("tone")
             or identity.get("tone")
-            or persona_context.get("tone")
+            or p_ctx.get("tone")
             or ""
         ).lower()
         mood_map = {
@@ -98,7 +132,7 @@ class LutPresetsPlugin(StyleInterpreterPlugin):
 
     @staticmethod
     def _style_preset_hook(context: dict[str, Any]) -> dict[str, Any]:
-        return context
+        return {}
 
     def shutdown(self) -> None:
         pass
