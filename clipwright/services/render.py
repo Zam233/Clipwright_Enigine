@@ -366,6 +366,7 @@ _ENC_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_
 _PRESET_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_preset_override", default="")
 _PFMT_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_pfmt_override", default="")
 _EXT_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_ext_override", default="mp4")
+_BITRATE_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_bitrate_override", default="cq26")
 
 
 #: 恒定质量模式的字形：cq26 / crf23 / CQ26 都认
@@ -427,6 +428,32 @@ def _current_ext() -> str:
     return (ov or "mp4").lstrip(".")
 
 
+def _current_bitrate() -> str:
+    ov = _BITRATE_OVERRIDE.get()
+    return ov or DEFAULT_QUALITY
+
+
+def _bt709_args() -> list[str]:
+    """显式标注 BT.709 色彩空间与 TV 有限范围，避免播放端/平台偏色与灰度漂移。"""
+    return [
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-color_range", "tv",
+    ]
+
+
+def _ffmpeg_fps(fps: Any) -> str:
+    """返回 FFmpeg 有理数帧率字符串（29.97 -> 30000/1001, 30.0 -> 30）。"""
+    try:
+        f = float(fps or 30.0)
+        if f <= 0:
+            f = 30.0
+        return FrameRate.from_fps(f).name
+    except (TypeError, ValueError, TimebaseError):
+        return str(fps or 30)
+
+
 def _mg_fastpath_enabled() -> bool:
     """V3：MG PIL 快路径开关（默认开；`CLIPWRIGHT_MG_FASTPATH=0/false/no` 关闭）。
 
@@ -451,6 +478,7 @@ def _encoder_stage_args(encoder: str, preset: str, pix_fmt: str | None = None) -
     if encoder != "prores_ks":
         args += ["-preset", preset]
     args += ["-pix_fmt", pix_fmt or _current_pix_fmt()]
+    args += _bt709_args()
     return args
 
 
@@ -684,19 +712,62 @@ def _fmt_sec(v: float) -> str:
 def transition_shift_ticks(video_segments: list[dict]) -> list[int]:
     """每个片段之前累计的转场漂移（tick 整数）。
 
-    `shifts[i]` = 第 i 段起点之前所有转场的时长之和。非法/缺失时长按 0 计。
+    `shifts[i]` = 第 i 段起点之前所有转场的时长之和（包含第 i 段自身开头的 `transition_in`，
+    因为第 i 段的 xfade 在第 i-1 段末尾提前开始）。非法/缺失时长或 `hard_cut` 按 0 计。
     """
     shifts: list[int] = []
     cumulative = 0
     for index, seg in enumerate(video_segments or []):
-        shifts.append(cumulative)
-        if index > 0:
+        if index > 0 and (seg or {}).get("transition_in") != "hard_cut":
             try:
                 duration = max(0.0, float((seg or {}).get("transition_duration_sec", 0) or 0))
             except (TypeError, ValueError):
                 duration = 0.0
             cumulative += seconds_to_ticks(duration)
+        shifts.append(cumulative)
     return shifts
+
+
+def _plan_gap_filled_segments(video_segments: list[dict]) -> list[tuple[int | None, dict]]:
+    """展开空洞填充段（与 `_concat_segments` 保持完全一致，且不制造幽灵转场）。"""
+    planned: list[tuple[int | None, dict]] = []
+    cursor = 0.0
+    for idx, seg in enumerate(video_segments or []):
+        start = float((seg or {}).get("start_sec", 0) or 0)
+        dur = float((seg or {}).get("duration_sec", 0) or 0)
+        if start > cursor + 0.05:
+            planned.append((
+                None,
+                {
+                    "start_sec": cursor,
+                    "duration_sec": start - cursor,
+                    "transition_in": None,
+                    "transition_duration_sec": 0.0,
+                    "_is_gap": True,
+                },
+            ))
+        planned.append((idx, seg))
+        cursor = max(cursor, start + dur)
+    return planned
+
+
+def _has_active_xfade(video_segments: list[dict]) -> bool:
+    """至少 2 个有效片段且存在合法转场（td >= 0.2 且非 hard_cut）时启用 xfade。"""
+    if len(video_segments or []) < 2:
+        return False
+    for i in range(1, len(video_segments)):
+        seg = video_segments[i] or {}
+        tt = seg.get("transition_in")
+        if not tt or tt == "hard_cut":
+            continue
+        try:
+            raw_td = seg.get("transition_duration_sec", 0.4)
+            td = 0.4 if raw_td is None else float(raw_td)
+        except (TypeError, ValueError):
+            td = 0.4
+        if td >= 0.2:
+            return True
+    return False
 
 
 def shift_ticks_for(t_sec: float, video_segments: list[dict], shifts: list[int]) -> int:
@@ -1205,6 +1276,7 @@ class RenderService:
         _PRESET_OVERRIDE.set(preset_override)
         _PFMT_OVERRIDE.set(pix_fmt_override)
         _EXT_OVERRIDE.set(str(output_path).rsplit(".", 1)[-1].lower() or "mp4")
+        _BITRATE_OVERRIDE.set(bitrate or DEFAULT_QUALITY)
         # 生产加固 1.7 + Phase 3.1: 每次渲染前清理超额缓存（一次 scandir，成本可忽略）
         _prune_trim_cache_dir()
         _prune_video_cache_dir()
@@ -1353,10 +1425,18 @@ class RenderService:
             and _chap_cfg_dict.get("chapters")
         )
         _subtitle_burn_spec: Optional[dict[str, Any]] = None
-        if (_prod_caption_segments and _sub_cfg_dict) or _has_chapter_overlay:
-            text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
+        _subtitle_cap_ready = False
+        if (_prod_caption_segments and _sub_cfg_dict and _caption_renderer() != "drawtext"):
+            try:
+                from clipwright.tool import capabilities as _caps
+                _subtitle_cap_ready = _caps.resolve("subtitle_style") is not None
+            except Exception:
+                _subtitle_cap_ready = False
+        if (_prod_caption_segments and _sub_cfg_dict and _subtitle_cap_ready) or _has_chapter_overlay:
+            if _subtitle_cap_ready and _prod_caption_segments:
+                text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
             _subtitle_burn_spec = {
-                "segments": _prod_caption_segments,
+                "segments": _prod_caption_segments if _subtitle_cap_ready else [],
                 "subtitle_config": _sub_cfg_dict,
                 "chapter_config": _chap_cfg_dict,
             }
@@ -1389,18 +1469,17 @@ class RenderService:
         # O1 时间基座：累计漂移与校正后的起点都在**整数 tick** 上算，再回写秒。
         # 理由：浮点累加同一时间点经两条路径会不等（30000/1001 下约 20%，
         # 见 utils/timebase.py），而校正后的起点是要跟音频/字幕逐段比较的值。
+        _effective_segments = [s for _, s in _plan_gap_filled_segments(video_segments)]
         _r1_seg_shifts: list[float] = []
         _r1_seg_shifts_ticks: list[int] = []
-        if len(trimmed) > 2 and any(
-            video_segments[i].get("transition_in") for i in range(1, len(video_segments))
-        ) and await asyncio.to_thread(_ffmpeg_supports_xfade):
-            _r1_seg_shifts_ticks = transition_shift_ticks(video_segments)
+        if len(trimmed) >= 2 and _has_active_xfade(_effective_segments) and await asyncio.to_thread(_ffmpeg_supports_xfade):
+            _r1_seg_shifts_ticks = transition_shift_ticks(_effective_segments)
             _r1_seg_shifts = [ticks_to_seconds(t) for t in _r1_seg_shifts_ticks]
 
         def _r1_correct(start: Any, *, align: bool = True) -> float | None:
             """按累计漂移前移（tick 精确；视觉 overlay 吸附帧边界，音频不吸附）。"""
             return corrected_start_sec(
-                start, video_segments, _r1_seg_shifts_ticks, fps, align=align
+                start, _effective_segments, _r1_seg_shifts_ticks, fps, align=align
             )
 
         if cached_stage.exists() and _is_valid_video(cached_stage):
@@ -1530,7 +1609,7 @@ class RenderService:
             except (TypeError, ValueError):
                 tl_dur = 0.0
             expected_dur = self.expected_output_duration(
-                tl_dur, video_segments, transitions_applied=bool(_r1_seg_shifts))
+                tl_dur, _effective_segments, transitions_applied=bool(_r1_seg_shifts))
             dev = self.duration_deviation(dur, expected_dur)
             if dev is not None:
                 warnings.append(
@@ -1957,11 +2036,11 @@ class RenderService:
                 _mask_alpha_pending = False
                 if _kb:
                     # Ken Burns：中心缓慢推近至 1.10x（zoompan d=1 逐输出帧递增）
-                    _kb_frames = max(1, int(dur * fps))
+                    _kb_frames = max(1, round(dur * float(fps or 30)))
                     _kb_step = 0.10 / _kb_frames
                     vf += (f",zoompan=z='min(1+{_kb_step:.8f}*on,1.10)':"
                            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
-                           f"fps={fps}:s={width}x{height}")
+                           f"fps={_ffmpeg_fps(fps)}:s={width}x{height}")
 
                 # /X1: 蒙版落地——rectangle(=rect) 裁剪还原画幅；ellipse geq alpha 椭圆遮罩
                 # O-遮罩升级（2026-09-13）：ellipse/rect 支持 feather/inverted，polygon 支持
@@ -2154,7 +2233,7 @@ class RenderService:
                         # ffmpeg 会报 "No option name near ':H'" 并让整条 trim 失败 →
                         # 静默降级成纯色段。必须用 `size=WxH`（或把冒号转义）。
                         chains.append(
-                            f"color=c=black:size={width}x{height}:r={fps}:d={dur:.4f}[bg]")
+                            f"color=c=black:size={width}x{height}:r={_ffmpeg_fps(fps)}:d={dur:.4f}[bg]")
                         if kind == "expr":
                             chains.append(f"[bg][segv]overlay=x='{a}':y='{b}':eof_action=pass[vout]")
                         else:
@@ -2163,14 +2242,14 @@ class RenderService:
                     cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
                            "-ss", str(seg.get("source_offset", 0)),
                            "-stream_loop", "-1", "-i", src, "-t", str(dur),
-                           "-filter_complex", fc, "-map", "[vout]", "-r", str(fps),
+                           "-filter_complex", fc, "-map", "[vout]", "-r", _ffmpeg_fps(fps),
                            "-frames:v", str(_target_frames),
                            *_encoder_stage_args(encoder, preset),
                            *video_rate_args(encoder, bitrate), "-an", out_tmp]
                 else:
                     cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
                            "-ss", str(seg.get("source_offset", 0)),
-                           "-stream_loop", "-1", "-i", src, "-t", str(dur), "-vf", vf, "-r", str(fps),
+                           "-stream_loop", "-1", "-i", src, "-t", str(dur), "-vf", vf, "-r", _ffmpeg_fps(fps),
                            "-frames:v", str(_target_frames),
                            *_encoder_stage_args(encoder, preset),
                            *video_rate_args(encoder, bitrate), "-an", out_tmp]
@@ -2441,12 +2520,17 @@ class RenderService:
 
     def _generate_fallback(self, dur, width, height, fps, idx):
         out = str(self._work_dir / f"fallback_{idx}.{_current_ext()}")
+        encoder = _current_encoder()
+        preset = _current_preset()
         try:
             # 超时按时长缩放：长片段（如 113s）色块编码超过固定 30s 会被误杀
             timeout = 60 + int(dur) * 6
             self._run_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                           f"color=c=0x1a1a2e:s={width}x{height}:d={dur}",
-                           "-c:v", _current_encoder(), "-pix_fmt", _current_pix_fmt(), "-r", str(fps), out],
+                           f"color=c=0x1a1a2e:s={width}x{height}:r={_ffmpeg_fps(fps)}:d={dur}",
+                           *_encoder_stage_args(encoder, preset),
+                           *video_rate_args(encoder, _current_bitrate()),
+                           *_delivery_extra_args(encoder),
+                           "-r", _ffmpeg_fps(fps), out],
                           capture_output=True, text=False, timeout=timeout)
             return out if _is_valid_video(out) else None
         except Exception:
@@ -2540,26 +2624,19 @@ class RenderService:
         # 整体左移，而字幕/MG/音频按绝对时间定位 → 字幕盖错画面、A/V 错位
         filled: list[str] = []
         filled_segments: list[dict] = []
-        cursor = 0.0
         gap_idx = 0
-        for seg_path, seg in zip(trimmed, segments):
-            start = float(seg.get("start_sec", 0) or 0)
-            dur = float(seg.get("duration_sec", 0) or 0)
-            if start > cursor + 0.05:
-                black = self._generate_fallback(start - cursor, width, height, fps, f"gap{gap_idx}")
+        for src_idx, seg in _plan_gap_filled_segments(segments):
+            if src_idx is None:
+                gap_dur = float(seg.get("duration_sec", 0) or 0)
+                black = self._generate_fallback(gap_dur, width, height, fps, f"gap{gap_idx}")
                 if black:
                     filled.append(black)
-                    # 批A(R4)：segments 同步插入占位段——否则 xfade 配对错位，
-                    # 真实片段的 transition_in 落到黑帧接缝上
-                    filled_segments.append({
-                        "start_sec": cursor, "duration_sec": start - cursor,
-                        "transition_in": "fade", "transition_duration_sec": 0.3,
-                    })
-                    self._final_ffmpeg_log.append(f"gap fill: {start - cursor:.2f}s 空洞黑帧填充")
-            filled.append(seg_path)
-            filled_segments.append(seg)
-            cursor = max(cursor, start + dur)
-            gap_idx += 1
+                    filled_segments.append(seg)
+                    self._final_ffmpeg_log.append(f"gap fill: {gap_dur:.2f}s 空洞黑帧填充")
+            else:
+                filled.append(trimmed[src_idx])
+                filled_segments.append(seg)
+                gap_idx += 1
         if len(filled) != len(trimmed):
             trimmed = filled
             segments = filled_segments
@@ -2594,7 +2671,7 @@ class RenderService:
         self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", a, "-i", b,
                        "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0[v]",
                        "-map", "[v]", *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", str(fps), str(out)],
+                       *video_rate_args(encoder, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
                       capture_output=True, text=False, timeout=3600)
         if _is_valid_video(out, require_streams=True):
             return str(out)
@@ -2617,7 +2694,7 @@ class RenderService:
                        "-filter_complex",
                        f"[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]xfade=transition={tt}:duration={td}:offset={off}[v]",
                        "-map", "[v]", *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", str(fps), out],
+                       *video_rate_args(encoder, bitrate), "-r", _ffmpeg_fps(fps), out],
                       capture_output=True, text=False, timeout=3600)
         if _is_valid_video(out, require_streams=True):
             return out
@@ -2713,7 +2790,7 @@ class RenderService:
         self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), *inputs,
                        "-filter_complex", flt, "-map", "[v]",
                        *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", str(fps), str(out)],
+                       *video_rate_args(encoder, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
                       capture_output=True, text=False, timeout=timeout)
         if _is_valid_video(out, require_streams=True):
             return str(out)
@@ -2745,7 +2822,11 @@ class RenderService:
         否则 overlay 会盖住字幕（静默失败：成片里字幕被动画遮住且无任何日志）。
         对应测试：`tests/clipwright/test_render_stage_order.py`。
         """
-        if video and await self._hyperframes_available_async():
+        _has_hf_diagram_or_text = any(
+            o.get("renderer") == "hyperframes" or o.get("diagram_params")
+            for o in (text_overlays or [])
+        )
+        if video and (hf_ov_local or (_has_hf_diagram_or_text and await self._hyperframes_available_async())):
             video = await self._apply_all_hyperframes(video, text_overlays, hf_ov_local,
                                                       width, height, fps, progress_callback)
         if video and overlay_segments:
@@ -2819,6 +2900,8 @@ class RenderService:
             "ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", video,
             "-vf", f"ass={ass_arg}",
             *_encoder_stage_args(encoder, preset),
+            *video_rate_args(encoder, _current_bitrate()),
+            *_delivery_extra_args(encoder),
             "-c:a", "copy", out,
         ]
         r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
@@ -3049,6 +3132,8 @@ class RenderService:
             cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", current,
                    "-vf", f"ass={ass_arg}",
                    *_encoder_stage_args(encoder, preset),
+                   *video_rate_args(encoder, _current_bitrate()),
+                   *_delivery_extra_args(encoder),
                    "-c:a", "copy", out]
             r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
             if r.returncode == 0 and _is_valid_video(out, require_streams=True):
@@ -3093,6 +3178,8 @@ class RenderService:
             cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", current,
                    "-vf", ",".join(batch),
                    *_encoder_stage_args(encoder, preset),
+                   *video_rate_args(encoder, _current_bitrate()),
+                   *_delivery_extra_args(encoder),
                    "-c:a", "copy", out]
             r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
             if r.returncode == 0 and _is_valid_video(out, require_streams=True):
@@ -3246,7 +3333,7 @@ class RenderService:
             if progress_callback:
                 await progress_callback("mg", 92, "MG 叠加完成")
 
-        if overlays:
+        if overlays and await self._hyperframes_available_async():
             if progress_callback:
                 await progress_callback("mg", 93, "合成图解动画叠加层")
             # E2E 2026-10-28 修复：旧实现把全部 overlay 编成**一整张覆盖全片**的透明
@@ -3486,8 +3573,8 @@ class RenderService:
             start = float(start_sec or 0)
             end = start + float(duration_sec or 0)
             parts.append(
-                f"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"[{i}:v]format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,"
                 # ★ 必须把 MG 的时间戳平移到它在主时间线上的起点（E2E 2026-10-30）：
                 # 旧实现只做 scale/pad，MG 输入从 t=0 开始被 overlay 消费，而 `enable`
                 # 只是"何时显示"。动画 MOV 只有 5–6 秒，等主视频走到 start_sec=33.6s
@@ -3507,6 +3594,8 @@ class RenderService:
         cmd += ["-filter_complex", ";".join(parts),
                 "-map", f"[{prev}]", "-map", "0:a?",
                 *_encoder_stage_args(encoder, preset),
+                *video_rate_args(encoder, _current_bitrate()),
+                *_delivery_extra_args(encoder),
                 "-c:a", "copy", str(out)]
         return cmd
 
@@ -3682,6 +3771,8 @@ class RenderService:
         await self._ff(["ffmpeg","-y","-loglevel","error",*(_hwaccel_args(encoder)),*inputs,"-filter_complex",c,
                        "-map",f"[v{used-1}]","-map","0:a?",
                        *_encoder_stage_args(encoder, preset),
+                       *video_rate_args(encoder, _current_bitrate()),
+                       *_delivery_extra_args(encoder),
                        "-c:a","copy",output_path],
                       capture_output=True, text=False, timeout=1800)
 
@@ -4060,7 +4151,7 @@ class RenderService:
                 await self._ff(["ffmpeg","-y","-loglevel","error",*(_hwaccel_args(encoder)),"-i",input_video,"-i",voice,
                                *_af_args,
                                *(["-c:v","copy"] if video_cached else
-                                 ["-c:v",encoder,"-preset",preset,"-pix_fmt",_current_pix_fmt(),
+                                 [*_encoder_stage_args(encoder, preset),
                                   *video_rate_args(encoder,bitrate),*_delivery_extra_args(encoder)]),
                                "-c:a","aac","-b:a",ab,"-map","0:v:0","-map","1:a:0",
                                "-movflags","+faststart",output_path],
