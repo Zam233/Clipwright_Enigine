@@ -18,6 +18,7 @@ Progressive testability:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import re
@@ -43,18 +44,26 @@ from e2e_animation_harness import (  # noqa: E402
     _cv2_available,
     _mediapipe_available,
     _require_attr,
+    _require_condition,
     _require_dict_key,
     _require_ffmpeg,
     _require_module,
     _require_playwright,
+    assert_av_sync,
+    boxes_intersection_area,
     count_generation_files,
+    count_lossy_reencodes,
     e2e_isolation_guard,
+    face_caption_overlap_ratio,
+    make_fastpath_benchmark_suite,
     make_pure_animation_timeline,
     make_sample_timeline,
     make_talking_head_timeline,
     make_valid_mg_v1,
     make_valid_mg_v2,
     probe_mp4,
+    registry_snapshot,
+    wcag_contrast_ratio,
 )
 
 OFFICIAL_VIDEO_TYPES_12: tuple[str, ...] = (
@@ -193,6 +202,143 @@ def _make_static_mg(
             }
         ],
     }
+
+
+def _require_fastpath_m1_expansion() -> None:
+    """Gate M1 mg_fastpath expansion via public `fastpath_eligible` contract."""
+    from clipwright.animation import mg_fastpath
+
+    probe = {
+        "animation_id": "m1_fastpath_probe",
+        "width": 640,
+        "height": 360,
+        "duration_sec": 2.0,
+        "style": {"background": "transparent"},
+        "elements": [
+            {
+                "type": "text",
+                "id": "probe_txt",
+                "name": "probe",
+                "content": "快路径扩展探针",
+                "x": "center",
+                "y": "center",
+                "text_align": "center",
+                "text_stroke": "2px #000000",
+                "font_size": 48,
+                "font_color": "#ffffff",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0.0, "scale_x": 0.8, "scale_y": 0.8},
+                    {"time": 2.0, "opacity": 1.0, "scale_x": 1.0, "scale_y": 1.0},
+                ],
+            }
+        ],
+    }
+    ok, reason = mg_fastpath.fastpath_eligible(probe)
+    _require_condition(ok, f"mg_fastpath M1 expansion not implemented: {reason}", milestone="M1")
+
+
+def _require_m2_soft_orchestration() -> None:
+    """Gate M2 soft-orchestration decoupling via public schema/service contracts."""
+    from clipwright.schema import creative_bundle
+    from clipwright.services import stage_closure, stage_inputs
+
+    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_condition(
+        "candidate_clips" not in stage_inputs.REQUIRED_KEYS.get("edit", ()),
+        "stage_inputs.REQUIRED_KEYS['edit'] still requires candidate_clips",
+        milestone="M2",
+    )
+    _require_condition(
+        "edit" not in stage_closure.STAGE_DEPS.get("animation", ())
+        and "audio" not in stage_closure.STAGE_DEPS.get("quality", ())
+        and stage_closure.validate_plan(
+            ["structure", "audio", "edit", "animation", "quality"]
+        )
+        == [],
+        "stage_closure still enforces fixed serial audio/edit/animation dependencies",
+        milestone="M2",
+    )
+
+
+def _load_all_12_official_bundles(tmp_path: Path) -> dict[str, Any]:
+    """Load builtin + 4 category-plugin bundles cleanly inside isolation."""
+    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
+    from clipwright.category.registry import CategoryRegistry
+    from clipwright.plugins.loader import PluginLoader
+
+    bundles: dict[str, Any] = dict(BUILTIN_TYPE_BUNDLES)
+    loader = PluginLoader(plugin_dir=PLUGINS_ROOT, data_dir=tmp_path / "PluginData")
+    for pid in ("shortform_category", "gaming_category", "news_category", "tutorial_category"):
+        plugin = CategoryRegistry.get(pid) or loader.load(pid)
+        if plugin is not None and hasattr(plugin, "get_creative_bundle"):
+            bundles[pid] = plugin.get_creative_bundle()
+    return bundles
+
+
+def _extract_mg_element_boxes(mg_def: dict[str, Any]) -> list[tuple[float, float, float, float]]:
+    """Extract numeric element bounding boxes `(x0, y0, x1, y1)` in canvas pixels."""
+    boxes: list[tuple[float, float, float, float]] = []
+    cw = float(mg_def.get("width") or 1920)
+    ch = float(mg_def.get("height") or 1080)
+    for el in mg_def.get("elements") or []:
+        if not isinstance(el, dict) or el.get("type") == "bg":
+            continue
+        raw_x, raw_y = el.get("x"), el.get("y")
+        if not isinstance(raw_x, (int, float)) or not isinstance(raw_y, (int, float)):
+            continue
+        ew = float(el.get("width") or min(cw * 0.25, 240))
+        eh = float(el.get("height") or min(ch * 0.12, 72))
+        boxes.append((float(raw_x), float(raw_y), float(raw_x) + ew, float(raw_y) + eh))
+    return boxes
+
+
+def _record_render_ffmpeg_cmds(
+    svc: Any, monkeypatch: pytest.MonkeyPatch
+) -> list[list[str]]:
+    """Spy on RenderService FFmpeg invocations while delegating to real execution."""
+    from clipwright.services import render as render_mod
+
+    cmds: list[list[str]] = []
+    orig_run_ff = svc._run_ff
+    orig_tracked = render_mod.run_tracked_ff
+
+    def _spy_run_ff(cmd: list[str], **kw: Any) -> Any:
+        cmds.append(list(cmd))
+        return orig_run_ff(cmd, **kw)
+
+    def _spy_tracked(cmd: list[str], **kw: Any) -> Any:
+        cmds.append(list(cmd))
+        return orig_tracked(cmd, **kw)
+
+    monkeypatch.setattr(svc, "_run_ff", _spy_run_ff)
+    monkeypatch.setattr(render_mod, "run_tracked_ff", _spy_tracked)
+    return cmds
+
+
+def _extract_video_frame_pil(video_path: str | Path, time_sec: float, out_png: Path) -> Any:
+    """Extract a single frame from rendered MP4 via ffmpeg and return RGB PIL Image."""
+    import subprocess
+
+    from PIL import Image
+
+    _require_ffmpeg()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{max(0.0, float(time_sec)):.3f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            str(out_png),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return Image.open(out_png).convert("RGB")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1323,9 +1469,7 @@ async def test_F09_T1_02_animation_agent_passes_clip_duration_and_checks_before_
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m0
-def test_F09_T1_03_persona_56px_font_floor_reaches_apply_text_style_to_clip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_F09_T1_03_persona_56px_font_floor_reaches_apply_text_style_to_clip() -> None:
     from clipwright.animation.text_mg import apply_text_style_to_clip
     from clipwright.animation.text_style import DEFAULT_STYLE
     from clipwright.schema.timeline import Clip, ClipKind
@@ -1358,7 +1502,10 @@ async def test_F09_T1_04_generate_mg_batch_tool_forwards_context_and_returns_htm
     stub_llm: StubLLMRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from clipwright.services.capability_matrix import TIER_MAP
     from clipwright.tool.animation_batch import GenerateMGBatchTool
+
+    assert TIER_MAP == {}
 
     monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
     mg = _make_strong_mg_v1(animation_id="batch_ctx", duration_sec=3.0, content="{title}")
@@ -2204,9 +2351,7 @@ def test_F14_T1_04_fe_contract_mg_params_substitution_removes_placeholders() -> 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m0
-def test_F14_T1_05_fe_contract_clip_id_attribution_and_anchor_offsets(
-    synthetic_media: SyntheticMediaFactory,
-) -> None:
+def test_F14_T1_05_fe_contract_clip_id_attribution_and_anchor_offsets() -> None:
     from clipwright.animation.mg.validator import validate_mg_json
 
     tl = make_sample_timeline(duration_sec=3.0)
@@ -2611,24 +2756,51 @@ async def test_F17_T1_03_browser_pool_concurrent_capture_no_contamination(tmp_pa
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F17_T1_04_hyperframes_renderer_integrates_browser_pool() -> None:
-    _require_module("clipwright.animation.browser_pool", milestone="M1")
-    from clipwright.animation.hyperframes_renderer import HyperframesRenderer
+async def test_F17_T1_04_hyperframes_renderer_integrates_browser_pool(tmp_path: Path) -> None:
+    from PIL import Image
 
+    bp_mod = _require_module("clipwright.animation.browser_pool", milestone="M1")
+    _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")
+    _require_playwright()
+    from clipwright.animation.hyperframes_renderer import HyperframesRenderer
+    from clipwright.animation.mg_renderer import MGRenderer
+
+    pool_getter = (
+        getattr(HyperframesRenderer, "get_browser_pool", None)
+        or getattr(HyperframesRenderer, "_get_browser_pool", None)
+        or getattr(bp_mod, "get_shared_pool", None)
+    )
+    pool = pool_getter() if callable(pool_getter) else bp_mod.BrowserRenderPool()
+    hf1 = tmp_path / "hf_pool_1.html"
+    hf2 = tmp_path / "hf_pool_2.html"
+    hf1.write_text(MGRenderer.render(make_valid_mg_v1(content="池化1")), encoding="utf-8")
+    hf2.write_text(MGRenderer.render(make_valid_mg_v1(content="池化2")), encoding="utf-8")
+    f1 = await pool.capture_frames(hf1, [0.5], width=640, height=360, out_dir=tmp_path / "p1")
+    f2 = await pool.capture_frames(hf2, [0.5], width=640, height=360, out_dir=tmp_path / "p2")
+    assert len(f1) == 1 and len(f2) == 1
+    assert Image.open(f1[0]).size == (640, 360) and Image.open(f2[0]).size == (640, 360)
     assert hasattr(HyperframesRenderer, "render_with_pool") or hasattr(
         HyperframesRenderer, "_get_browser_pool"
     )
+    await pool.close()
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-async def test_F17_T1_05_browser_pool_shutdown_releases_resources() -> None:
+async def test_F17_T1_05_browser_pool_shutdown_releases_resources(tmp_path: Path) -> None:
     bp_mod = _require_module("clipwright.animation.browser_pool", milestone="M1")
     pool_cls = _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")
+    _require_playwright()
+    from clipwright.animation.mg_renderer import MGRenderer
 
+    hf = tmp_path / "close_test.html"
+    hf.write_text(MGRenderer.render(make_valid_mg_v1()), encoding="utf-8")
     pool = pool_cls()
+    frames = await pool.capture_frames(hf, [0.5], width=320, height=180, out_dir=tmp_path / "cl")
+    assert len(frames) == 1
     await pool.close()
-    assert getattr(pool, "is_closed", True) is True or getattr(pool, "_browser", None) is None
+    assert getattr(pool, "_browser", None) is None
+    await pool.close()  # idempotent shutdown
 
 
 # ── Feature #18: mg_fastpath Expansion & Fixes [M1] ──────────────────────────
@@ -2636,18 +2808,14 @@ async def test_F17_T1_05_browser_pool_shutdown_releases_resources() -> None:
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F18_T1_01_fastpath_supports_id_name_align_stroke_scalexy_and_cjk() -> None:
+def test_F18_T1_01_fastpath_supports_id_name_align_stroke_scalexy_and_cjk(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key(
-        {k: True for k in mg_fastpath._TEXT_KEYS}, "text_align", milestone="M1"
-    )
-    _require_dict_key(
-        {k: True for k in mg_fastpath._TEXT_KEYS}, "text_stroke", milestone="M1"
-    )
-    _require_dict_key(
-        {k: True for k in mg_fastpath.FAST_KEYFRAME_PROPS}, "scale_x", milestone="M1"
-    )
+    _require_fastpath_m1_expansion()
     mg = {
         "animation_id": "fp_v2",
         "width": 1920,
@@ -2677,6 +2845,12 @@ def test_F18_T1_01_fastpath_supports_id_name_align_stroke_scalexy_and_cjk() -> N
     }
     eligible, reason = mg_fastpath.fastpath_eligible(mg)
     assert eligible is True, reason
+    frames, dur = mg_fastpath.render_frames(mg, tmp_path / "fp_v2_frames", (1920, 1080), 2.0)
+    assert len(frames) >= 2 and dur == pytest.approx(3.0)
+    im = Image.open(frames[-1]).convert("RGBA")
+    assert im.size == (1920, 1080)
+    assert im.getpixel((5, 5))[3] == 0
+    assert im.getextrema()[3][1] > 0
 
 
 @pytest.mark.e2e_tier1
@@ -2684,23 +2858,22 @@ def test_F18_T1_01_fastpath_supports_id_name_align_stroke_scalexy_and_cjk() -> N
 def test_F18_T1_02_fastpath_achieves_at_least_40pct_hit_rate_on_benchmark() -> None:
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key(
-        {k: True for k in mg_fastpath._TEXT_KEYS}, "text_align", milestone="M1"
-    )
-    samples = [
-        make_valid_mg_v1(animation_id=f"bench_{i}", content=f"基准项{i}")
-        for i in range(10)
-    ]
-    hits = sum(1 for s in samples if mg_fastpath.fastpath_eligible(s)[0])
-    assert hits / len(samples) >= 0.40
+    _require_fastpath_m1_expansion()
+    suite = make_fastpath_benchmark_suite()
+    report = mg_fastpath.coverage_report(suite)
+    assert report["total"] == 10
+    assert report["ratio"] >= 0.40
+    assert report["usable"] < report["total"]  # mixed suite includes complex Chrome-only items
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F18_T1_03_fastpath_centered_line_renders_exact_bounds() -> None:
+def test_F18_T1_03_fastpath_centered_line_renders_exact_bounds(tmp_path: Path) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
+    _require_fastpath_m1_expansion()
     mg = {
         "animation_id": "fp_line",
         "width": 640,
@@ -2721,16 +2894,23 @@ def test_F18_T1_03_fastpath_centered_line_renders_exact_bounds() -> None:
     }
     eligible, reason = mg_fastpath.fastpath_eligible(mg)
     assert eligible is True, reason
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "fp_line", (640, 360), 2.0)
+    im = Image.open(frames[0]).convert("RGBA")
+    bbox = im.getbbox()
+    assert bbox is not None
+    center_x = (bbox[0] + bbox[2]) / 2.0
+    assert abs(center_x - 320.0) <= 4.0, f"Centered line drifted to x={center_x}"
+    assert 192 <= (bbox[2] - bbox[0]) <= 208
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F18_T1_04_fastpath_combines_rotate_translate_and_scale_xy() -> None:
+def test_F18_T1_04_fastpath_combines_rotate_translate_and_scale_xy(tmp_path: Path) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key(
-        {k: True for k in mg_fastpath.FAST_KEYFRAME_PROPS}, "scale_x", milestone="M1"
-    )
+    _require_fastpath_m1_expansion()
     mg = {
         "animation_id": "fp_affine",
         "width": 640,
@@ -2747,8 +2927,13 @@ def test_F18_T1_04_fastpath_combines_rotate_translate_and_scale_xy() -> None:
                 "height": 120,
                 "background": "#f59e0b",
                 "keyframes": [
-                    {"time": 0.0, "rotate": -15, "translate_x": -40,
-                     "scale_x": 0.5, "scale_y": 0.5},
+                    {
+                        "time": 0.0,
+                        "rotate": -15,
+                        "translate_x": -40,
+                        "scale_x": 0.5,
+                        "scale_y": 0.5,
+                    },
                     {"time": 2.0, "rotate": 0, "translate_x": 0, "scale_x": 1.0, "scale_y": 1.0},
                 ],
             }
@@ -2756,6 +2941,11 @@ def test_F18_T1_04_fastpath_combines_rotate_translate_and_scale_xy() -> None:
     }
     eligible, reason = mg_fastpath.fastpath_eligible(mg)
     assert eligible is True, reason
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "fp_affine", (640, 360), 2.0)
+    b_start = Image.open(frames[0]).convert("RGBA").getbbox()
+    b_end = Image.open(frames[-1]).convert("RGBA").getbbox()
+    assert b_start is not None and b_end is not None
+    assert (b_end[2] - b_end[0]) > (b_start[2] - b_start[0])
 
 
 @pytest.mark.e2e_tier1
@@ -2765,7 +2955,7 @@ def test_F18_T1_05_fastpath_straight_alpha_no_dark_halo(tmp_path: Path) -> None:
 
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
+    _require_fastpath_m1_expansion()
     mg = {
         "animation_id": "fp_alpha",
         "width": 320,
@@ -2783,11 +2973,16 @@ def test_F18_T1_05_fastpath_straight_alpha_no_dark_halo(tmp_path: Path) -> None:
             }
         ],
     }
-    render_fn = _require_attr(mg_fastpath, "render_mg_frames", milestone="M1")
-    frames = render_fn(mg, out_dir=tmp_path / "fp_frames", fps=10.0)
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "fp_frames", (320, 180), 5.0)
     assert frames
     im = Image.open(frames[0]).convert("RGBA")
     assert im.getpixel((5, 5))[3] == 0
+    # Verify semi-transparent anti-aliased edge pixels preserve bright white RGB (no dark halo)
+    edge_pixels = [
+        px for px in im.getdata() if 20 < px[3] < 235
+    ]
+    if edge_pixels:
+        assert all(min(px[:3]) >= 180 for px in edge_pixels)
 
 
 # ── Feature #19: Multi-Layer Animation Tracks & Render Passes [M1] ───────────
@@ -2795,60 +2990,247 @@ def test_F18_T1_05_fastpath_straight_alpha_no_dark_halo(tmp_path: Path) -> None:
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F19_T1_01_long_clip_18s_not_capped_at_6s() -> None:
+async def test_F19_T1_01_long_clip_18s_not_capped_at_6s(
+    stub_llm: StubLLMRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
     from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.schema.agent import AgentContext, AnimationInput
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
 
     _require_module("clipwright.schema.scene_graph", milestone="M1")
-    cap_attr = getattr(AnimationAgent, "_MAX_MG_DURATION_SEC", None)
-    if cap_attr is not None:
-        assert float(cap_attr) >= 18.0
-    mg = make_valid_mg_v1(animation_id="long18", duration_sec=18.0)
-    assert mg["duration_sec"] == 18.0
+    monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
+    agent = AnimationAgent()
+    monkeypatch.setattr(agent, "_hyperframes_available", AsyncMock(return_value=True))
+    stub_llm.add_route(
+        _is_mg_generation_ctx,
+        lambda ctx: _make_strong_mg_v1(
+            animation_id="long18", duration_sec=18.0, content="长片18秒"
+        ),
+    )
+    _install_mg_critique_ok(stub_llm)
+
+    tl = Timeline(
+        id="tl_18s",
+        width=1920,
+        height=1080,
+        fps=30,
+        duration_sec=18.0,
+        tracks=[
+            Track(
+                id="v0",
+                name="视频",
+                kind=ClipKind.VIDEO,
+                index=0,
+                clips=[
+                    Clip(
+                        id="vc_18",
+                        kind=ClipKind.VIDEO,
+                        asset_id="v18.mp4",
+                        track_id="v0",
+                        start_sec=0.0,
+                        duration_sec=18.0,
+                        metadata={"description": "【逻辑动画】bar_chart：长片段多节拍演进"},
+                    )
+                ],
+            )
+        ],
+    )
+    ctx = AgentContext(pipeline_id="f19_18s", persona_id="default", category_plugin_id="knowledge")
+    out = await agent.execute(AnimationInput(timeline=tl, context=ctx), ctx)
+    anim_clips = [c for t in out.timeline.tracks if t.kind == "animation" for c in t.clips]
+    assert anim_clips and max(c.duration_sec for c in anim_clips) > 6.0
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
 def test_F19_T1_02_multilayer_timeline_retains_bg_main_accent_caption_tracks() -> None:
-    _require_module("clipwright.schema.scene_graph", milestone="M1")
-    tl = make_pure_animation_timeline(duration_sec=4.0)
-    layers = [t.metadata.get("layer") for t in tl.tracks if t.kind == "animation"]
-    assert layers == ["bg_anim", "main_anim", "accent_anim"]
-    assert any(t.kind == "caption" for t in tl.tracks)
-
-
-@pytest.mark.e2e_tier1
-@pytest.mark.m1
-def test_F19_T1_03_render_service_merges_overlay_chains_within_2_reencodes() -> None:
-    _require_module("clipwright.schema.scene_graph", milestone="M1")
     from clipwright.services.render import RenderService
 
-    merge_fn = _require_attr(RenderService, "_merge_overlay_passes", milestone="M1")
-    assert callable(merge_fn)
+    _require_module("clipwright.schema.scene_graph", milestone="M1")
+    tl = make_pure_animation_timeline(duration_sec=4.0)
+    svc = RenderService()
+    _v, _ov, text_ovs, _au, hf_ovs = svc._extract_segments(tl)
+    layers = [h.get("layer") or tl.tracks[h["_track_idx"]].metadata.get("layer") for h in hf_ovs]
+    assert "bg_anim" in layers and "main_anim" in layers and "accent_anim" in layers
+    assert len(text_ovs) >= 1
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F19_T1_04_fe_contract_track_z_order_bg_main_accent_caption() -> None:
+async def test_F19_T1_03_render_service_merges_overlay_chains_within_2_reencodes(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.services.render import RenderService
+
     _require_module("clipwright.schema.scene_graph", milestone="M1")
-    tl = make_pure_animation_timeline(duration_sec=3.0)
-    anim_tracks = [t for t in tl.tracks if t.kind == "animation"]
-    assert [t.index for t in anim_tracks] == sorted(t.index for t in anim_tracks)
-    assert [t.metadata["layer"] for t in anim_tracks] == ["bg_anim", "main_anim", "accent_anim"]
+    _require_ffmpeg()
+    vid = synthetic_media.make_bg_video("f19_base.mp4", duration=2.0, size=(320, 180), fps=10)
+    tl = make_sample_timeline(video_path=vid, width=320, height=180, fps=10.0, duration_sec=2.0)
+    # Add second & third overlay tracks to force multi-overlay chain
+    pure = make_pure_animation_timeline(width=320, height=180, fps=10.0, duration_sec=2.0)
+    tl.tracks.append(pure.tracks[2].model_copy(update={"index": len(tl.tracks)}))
+
+    svc = RenderService(work_dir=str(tmp_path / "wd_f19_t1_03"))
+    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    out_mp4 = tmp_path / "f19_merged.mp4"
+    res = await svc.render(tl, out_mp4, width=320, height=180, fps=10.0)
+    assert res.success, res.error
+    assert probe_mp4(res.output_path or out_mp4)["video"] is not None
+    assert count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m1
-def test_F19_T1_05_overlapping_main_and_accent_clips_both_active_at_t3() -> None:
+async def test_F19_T1_04_fe_contract_track_z_order_bg_main_accent_caption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services.render import RenderService
+
     _require_module("clipwright.schema.scene_graph", milestone="M1")
-    tl = make_pure_animation_timeline(duration_sec=5.0)
-    active_at_3 = [
-        c
-        for t in tl.tracks
-        if t.kind == "animation"
-        for c in t.clips
-        if c.start_sec <= 3.0 <= c.start_sec + c.duration_sec
-    ]
-    assert len(active_at_3) == 3
+    _require_ffmpeg()
+
+    def _solid_mg(aid: str, color: str, x: int, y: int, w: int, h: int) -> dict[str, Any]:
+        return {
+            "animation_id": aid,
+            "width": 320,
+            "height": 180,
+            "duration_sec": 1.0,
+            "elements": [
+                {
+                    "type": "shape",
+                    "shape": "rect",
+                    "x": x,
+                    "y": y,
+                    "width": w,
+                    "height": h,
+                    "background": color,
+                    "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.0, "opacity": 1.0}],
+                }
+            ],
+        }
+
+    # Intentionally place tracks in unsorted list order; track.index defines bg < main < accent
+    t_accent = Track(
+        id="t_acc", name="accent_anim", kind="animation", index=2,
+        metadata={"layer": "accent_anim"},
+        clips=[Clip(id="ca", kind="animation", asset_id="", track_id="t_acc", start_sec=0.0,
+                    duration_sec=1.0, metadata={"renderer": "mg_hyperframes",
+                    "mg_def": _solid_mg("acc", "#22c55e", 110, 40, 100, 100),
+                    "mg_html": "<html/>", "layer": "accent_anim"})],
+    )
+    t_bg = Track(
+        id="t_bg", name="bg_anim", kind="animation", index=0,
+        metadata={"layer": "bg_anim"},
+        clips=[Clip(id="cb", kind="animation", asset_id="", track_id="t_bg", start_sec=0.0,
+                    duration_sec=1.0, metadata={"renderer": "mg_hyperframes",
+                    "mg_def": _solid_mg("bg", "#1d4ed8", 0, 0, 320, 180),
+                    "mg_html": "<html/>", "layer": "bg_anim"})],
+    )
+    t_main = Track(
+        id="t_main", name="main_anim", kind="animation", index=1,
+        metadata={"layer": "main_anim"},
+        clips=[Clip(id="cm", kind="animation", asset_id="", track_id="t_main", start_sec=0.0,
+                    duration_sec=1.0, metadata={"renderer": "mg_hyperframes",
+                    "mg_def": _solid_mg("main", "#ef4444", 60, 20, 200, 140),
+                    "mg_html": "<html/>", "layer": "main_anim"})],
+    )
+    tl = Timeline(
+        id="z_order", width=320, height=180, fps=10.0, duration_sec=1.0,
+        tracks=[t_accent, t_bg, t_main], metadata={"mode": "full_animation"},
+    )
+    svc = RenderService(work_dir=str(tmp_path / "wd_z"))
+    res = await svc.render(tl, tmp_path / "z_order.mp4", width=320, height=180, fps=10.0)
+    assert res.success, res.error
+    im = _extract_video_frame_pil(
+        res.output_path or (tmp_path / "z_order.mp4"), 0.5, tmp_path / "zf.png"
+    )
+    r, g, b = im.getpixel((160, 90))
+    assert g > r and g > b, f"Expected accent green on top at center, got {(r, g, b)}"
+
+
+@pytest.mark.e2e_tier1
+@pytest.mark.m1
+async def test_F19_T1_05_overlapping_main_and_accent_clips_both_active_at_t3(
+    tmp_path: Path,
+) -> None:
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services.render import RenderService
+
+    _require_module("clipwright.schema.scene_graph", milestone="M1")
+    _require_ffmpeg()
+
+    def _box_mg(aid: str, color: str, x: int) -> dict[str, Any]:
+        return {
+            "animation_id": aid,
+            "width": 320,
+            "height": 180,
+            "duration_sec": 3.0,
+            "elements": [
+                {
+                    "type": "shape",
+                    "shape": "rect",
+                    "x": x,
+                    "y": 40,
+                    "width": 100,
+                    "height": 100,
+                    "background": color,
+                    "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+                }
+            ],
+        }
+
+    bg_def = {
+        "animation_id": "bg",
+        "width": 320,
+        "height": 180,
+        "duration_sec": 4.0,
+        "elements": [
+            {
+                "type": "bg",
+                "background": "#0f172a",
+                "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 4.0, "opacity": 1.0}],
+            }
+        ],
+    }
+    tl = Timeline(
+        id="overlap_t3", width=320, height=180, fps=10.0, duration_sec=4.0,
+        metadata={"mode": "full_animation"},
+        tracks=[
+            Track(id="tb", name="bg_anim", kind="animation", index=0, metadata={"layer": "bg_anim"},
+                  clips=[Clip(id="cb", kind="animation", asset_id="", track_id="tb", start_sec=0.0,
+                              duration_sec=4.0, metadata={"renderer": "mg_hyperframes",
+                              "mg_def": bg_def,
+                              "mg_html": "<html/>", "layer": "bg_anim"})]),
+            Track(id="tm", name="main_anim", kind="animation", index=1,
+                  metadata={"layer": "main_anim"},
+                  clips=[Clip(id="cm", kind="animation", asset_id="", track_id="tm", start_sec=1.0,
+                              duration_sec=3.0, metadata={"renderer": "mg_hyperframes",
+                              "mg_def": _box_mg("m", "#ef4444", 30),
+                              "mg_html": "<html/>", "layer": "main_anim"})]),
+            Track(id="ta", name="accent_anim", kind="animation", index=2,
+                  metadata={"layer": "accent_anim"},
+                  clips=[Clip(id="ca", kind="animation", asset_id="", track_id="ta", start_sec=1.0,
+                              duration_sec=3.0, metadata={"renderer": "mg_hyperframes",
+                              "mg_def": _box_mg("a", "#22c55e", 190),
+                              "mg_html": "<html/>", "layer": "accent_anim"})]),
+        ],
+    )
+    svc = RenderService(work_dir=str(tmp_path / "wd_ov"))
+    res = await svc.render(tl, tmp_path / "ov.mp4", width=320, height=180, fps=10.0)
+    assert res.success, res.error
+    im = _extract_video_frame_pil(
+        res.output_path or (tmp_path / "ov.mp4"), 3.0, tmp_path / "ov3.png"
+    )
+    rl, gl, _ = im.getpixel((80, 90))
+    rr, gr, _ = im.getpixel((240, 90))
+    assert rl > gl and gr > rr
 
 
 # ── Feature #20: frame_context_sample, visual_judge, QualityAgent [M2] ───────
@@ -2918,12 +3300,61 @@ def test_F20_T1_03_visual_judge_fast_deterministic_flags_defects_with_failure_id
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
-async def test_F20_T1_04_agentic_runtime_runs_visual_loop_and_resolves_ledger() -> None:
+async def test_F20_T1_04_agentic_runtime_runs_visual_loop_and_resolves_ledger(
+    tmp_path: Path,
+    stub_llm: StubLLMRouter,
+    synthetic_media: SyntheticMediaFactory,
+) -> None:
     _require_module("clipwright.tool.frame_context_tool", milestone="M2")
+    judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
+    _require_attr(judge_mod, "VisualJudgeTool", milestone="M2")
+    from clipwright.animation import agent_tool_impl
+    from clipwright.animation.agentic import frames as frames_mod
+    from clipwright.animation.agentic.contracts import Failure, Observation
+    from clipwright.animation.agentic.ledger import FailureLedger
     from clipwright.animation.agentic_runtime import AnimationAgentRuntime
 
-    rt = AnimationAgentRuntime()
-    assert hasattr(rt, "run_visual_loop") or hasattr(rt, "decide_with_llm")
+    _require_attr(frames_mod, "composite_overlay_frames", milestone="M2")
+    bad_mg = make_valid_mg_v1(animation_id="loop_bad", content="line1\\nline2")
+    good_mg = make_valid_mg_v1(animation_id="loop_good", content="修复后标题")
+    bg_png = synthetic_media.make_png("rt_bg.png", size=(640, 360), color=(15, 23, 42, 255))
+
+    prev = await agent_tool_impl.preview_html(mg_def=bad_mg, width=640, height=360)
+    assert prev["success"] is True
+    v1 = judge_mod.evaluate_visual_rules(mg_def=bad_mg, frame_paths=[str(bg_png)])
+    assert v1["passed"] is False
+
+    stub_llm.add_route(lambda ctx: True, lambda ctx: good_mg)
+    rev = await agent_tool_impl.revise_mg(
+        mg_def=bad_mg,
+        findings=[{"observation": it["message"]} for it in v1["issues"]],
+        brief="修复转义换行",
+    )
+    assert rev.get("html") and rev.get("mg_def")
+    v2 = judge_mod.evaluate_visual_rules(mg_def=good_mg, frame_paths=[str(bg_png)])
+    assert v2["passed"] is True
+
+    ledger = FailureLedger()
+    ledger.add(
+        Observation(
+            tool="visual_judge",
+            status="failed",
+            failures=(
+                Failure("MG_VISUAL_BLOCKING", "text_hygiene", observed="escaped_newline_leak"),
+            ),
+            data={"evidence_sha": "sha_1"},
+        )
+    )
+    assert not ledger.can_final()
+    ledger.add(Observation(tool="revise_mg", status="ok", data={"evidence_sha": "sha_2"}))
+    ledger.add(
+        Observation(
+            tool="visual_judge",
+            status="ok",
+            data={"findings": [], "evidence_sha": "sha_2"},
+        )
+    )
+    assert ledger.can_final() and isinstance(AnimationAgentRuntime(), AnimationAgentRuntime)
 
 
 @pytest.mark.e2e_tier1
@@ -2980,6 +3411,11 @@ async def test_F20_T1_05_quality_agent_detects_8digit_hex_and_routes_to_animatio
         ctx,
     )
     assert out.issues
+    assert out.redo_agent == "animation" or any(
+        "contrast" in str(getattr(i, "category", "") or getattr(i, "code", "")).lower()
+        or "text" in str(getattr(i, "category", "")).lower()
+        for i in out.issues
+    )
 
 
 # ── Feature #21: StageOrchestrationHint & 12 Official Video Types [M2] ───────
@@ -2987,16 +3423,16 @@ async def test_F20_T1_05_quality_agent_detects_8digit_hex_and_routes_to_animatio
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
-def test_F21_T1_01_all_12_official_types_carry_stage_orchestration_hint() -> None:
-    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
+def test_F21_T1_01_all_12_official_types_carry_stage_orchestration_hint(tmp_path: Path) -> None:
     from clipwright.schema import creative_bundle
 
     _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    bundles = _load_all_12_official_bundles(tmp_path)
     for tid in OFFICIAL_VIDEO_TYPES_12:
-        if tid in BUILTIN_TYPE_BUNDLES:
-            bundle = BUILTIN_TYPE_BUNDLES[tid]
-            hint = getattr(bundle, "stage_orchestration", None)
-            assert hint is not None and hint.recommended_order
+        assert tid in bundles, f"Missing official video type bundle: {tid}"
+        bundle = bundles[tid]
+        hint = getattr(bundle, "stage_orchestration", None)
+        assert hint is not None and hint.recommended_order, f"{tid} missing stage_orchestration"
 
 
 @pytest.mark.e2e_tier1
@@ -3036,40 +3472,73 @@ def test_F21_T1_03_blueprint_resolver_merges_stage_orchestration_with_provenance
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
-def test_F21_T1_04_type_maker_api_roundtrips_stage_orchestration() -> None:
+def test_F21_T1_04_type_maker_api_roundtrips_stage_orchestration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from clipwright.api import type_maker
     from clipwright.schema import creative_bundle
 
-    hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    bundle = creative_bundle.CreativeBundle(
-        stage_orchestration=hint_cls(
-            recommended_order=["structure", "audio", "edit", "animation", "quality"],
-            optional_stages=["material"],
-            stage_notes={"animation": "纯动画三层合成"},
-            rationale="先音后画",
-        )
-    )
-    dumped = bundle.model_dump()
-    restored = creative_bundle.CreativeBundle.model_validate(dumped)
-    assert restored.stage_orchestration.rationale == "先音后画"
+    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    ut_dir = tmp_path / "user_types"
+    monkeypatch.setattr(type_maker, "_USER_TYPES_DIR", ut_dir)
+    monkeypatch.setattr(type_maker, "_USER_COVERS_DIR", ut_dir / "covers")
+
+    app = FastAPI()
+    app.include_router(type_maker.router)
+    client = TestClient(app)
+
+    payload = {
+        "id": "custom_soft_orch_e2e",
+        "name": "自定义软编排类型",
+        "description": "测试往返",
+        "bundle": {
+            "stage_orchestration": {
+                "recommended_order": ["structure", "audio", "edit", "animation", "quality"],
+                "optional_stages": ["material"],
+                "stage_notes": {"animation": "纯动画三层合成"},
+                "rationale": "先音后画",
+            }
+        },
+    }
+    r_create = client.post("/api/type-maker/create", json=payload)
+    assert r_create.status_code == 200, r_create.text
+    r_get = client.get("/api/type-maker/custom_soft_orch_e2e")
+    assert r_get.status_code == 200, r_get.text
+    orch = r_get.json()["bundle"]["stage_orchestration"]
+    assert orch["recommended_order"] == ["structure", "audio", "edit", "animation", "quality"]
+    assert orch["optional_stages"] == ["material"]
+    assert orch["stage_notes"]["animation"] == "纯动画三层合成"
+    assert orch["rationale"] == "先音后画"
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
 def test_F21_T1_05_fe_contract_stage_orchestration_astext_compatible_serialization() -> None:
+    from clipwright.api.type_maker import TypeDefinition
     from clipwright.schema import creative_bundle
 
     hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    hint = hint_cls(
-        recommended_order=["structure", "audio", "edit", "animation", "quality"],
-        optional_stages=["material"],
-        stage_notes={"audio": "先生成口播时间轴"},
-        rationale="软编排提示",
+    td = TypeDefinition(
+        id="fe_contract_orch",
+        name="前端契约类型",
+        bundle=creative_bundle.CreativeBundle(
+            stage_orchestration=hint_cls(
+                recommended_order=["structure", "audio", "edit", "animation", "quality"],
+                optional_stages=["material"],
+                stage_notes={"audio": "先生成口播时间轴"},
+                rationale="软编排提示",
+            )
+        ),
     )
-    payload = hint.model_dump()
-    assert isinstance(payload["recommended_order"], list)
-    assert isinstance(payload["optional_stages"], list)
-    assert isinstance(payload["stage_notes"], dict)
-    assert isinstance(payload["rationale"], str)
+    payload = td.model_dump(mode="json")["bundle"]["stage_orchestration"]
+    assert payload["recommended_order"] == ["structure", "audio", "edit", "animation", "quality"]
+    assert payload["optional_stages"] == ["material"]
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in payload["stage_notes"].items())
+    assert isinstance(payload["rationale"], str) and payload["rationale"] == "软编排提示"
 
 
 # ── Feature #22: Harness Soft-Orchestration Decoupling [M2] ──────────────────
@@ -3080,13 +3549,19 @@ def test_F21_T1_05_fe_contract_stage_orchestration_astext_compatible_serializati
 def test_F22_T1_01_audio_first_path_passes_preflight_and_closure() -> None:
     from clipwright.services import stage_closure, stage_inputs
 
-    _require_dict_key(
-        {k: True for k in stage_inputs.REQUIRED_KEYS.get("edit", ())},
-        "__soft_decoupled__",
-        milestone="M2",
-    )
+    _require_m2_soft_orchestration()
     missing = stage_closure.validate_plan(["structure", "audio", "edit", "animation", "quality"])
     assert missing == []
+    task = SimpleNamespace(
+        id="t_audio_first",
+        request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
+    )
+    assert stage_inputs.preflight(
+        "audio", task=task, board={"script_skeleton": {"scenes": []}}
+    ) == []
+    assert stage_inputs.preflight(
+        "edit", task=task, board={"script_skeleton": {"scenes": []}}
+    ) == []
 
 
 @pytest.mark.e2e_tier1
@@ -3094,9 +3569,21 @@ def test_F22_T1_01_audio_first_path_passes_preflight_and_closure() -> None:
 def test_F22_T1_02_edit_first_path_continues_to_pass_bidirectionally() -> None:
     from clipwright.services import stage_closure, stage_inputs
 
-    assert stage_inputs.missing_keys("edit", {"script_skeleton": {}, "candidate_clips": []}) == []
+    _require_m2_soft_orchestration()
+    task = SimpleNamespace(
+        id="t_bidir",
+        request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
+    )
+    assert stage_inputs.preflight(
+        "edit",
+        task=task,
+        board={"script_skeleton": {"scenes": []}, "candidate_clips": []},
+    ) == []
     assert stage_closure.validate_plan(
         ["structure", "material", "edit", "animation", "audio", "quality"]
+    ) == []
+    assert stage_closure.validate_plan(
+        ["structure", "audio", "edit", "animation", "quality"]
     ) == []
 
 
@@ -3105,8 +3592,7 @@ def test_F22_T1_02_edit_first_path_continues_to_pass_bidirectionally() -> None:
 def test_F22_T1_03_material_skipped_with_empty_candidate_clips_passes_preflight() -> None:
     from clipwright.services import stage_inputs
 
-    if "candidate_clips" in stage_inputs.REQUIRED_KEYS.get("edit", ()):
-        _require_attr(stage_inputs, "SOFT_ORCHESTRATION_ENABLED", milestone="M2")
+    _require_m2_soft_orchestration()
     task = SimpleNamespace(
         id="t_soft",
         request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
@@ -3118,31 +3604,76 @@ def test_F22_T1_03_material_skipped_with_empty_candidate_clips_passes_preflight(
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
 def test_F22_T1_04_stage_merge_refreshes_final_timeline_without_clobbering_tracks() -> None:
-    from clipwright.services import stage_merge, task_blackboard
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services import stage_merge
+    from clipwright.services import task_blackboard as bb
 
-    order = _require_attr(task_blackboard, "TIMELINE_STAGE_ORDER", milestone="M2")
-    assert isinstance(order, (dict, list, tuple, set))
+    _require_m2_soft_orchestration()
     tid = "t_merge_preserve"
-    audio_tl = make_sample_timeline(duration_sec=3.0).model_dump()
-    written, errs = stage_merge.merge("audio", {"timeline": audio_tl}, task_id=tid)
-    assert not errs and "timeline" in written
+    tl_audio = Timeline(
+        id=tid, width=640, height=360, fps=25, duration_sec=3.0,
+        tracks=[Track(id="t_audio", name="配音", kind="audio", index=0,
+                      clips=[Clip(id="ca", kind="audio", asset_id="a.wav", track_id="t_audio",
+                                  start_sec=0.0, duration_sec=3.0)])],
+    ).model_dump()
+    w1, e1 = stage_merge.merge("audio", {"timeline": tl_audio}, task_id=tid)
+    assert not e1 and "final_timeline" in w1
+
+    tl_edit = Timeline(
+        id=tid, width=640, height=360, fps=25, duration_sec=3.0,
+        tracks=[
+            Track(id="t_audio", name="配音", kind="audio", index=0,
+                  clips=[Clip(id="ca", kind="audio", asset_id="a.wav", track_id="t_audio",
+                              start_sec=0.0, duration_sec=3.0)]),
+            Track(id="t_video", name="视频", kind="video", index=1,
+                  clips=[Clip(id="cv", kind="video", asset_id="v.mp4", track_id="t_video",
+                              start_sec=0.0, duration_sec=3.0)]),
+        ],
+    ).model_dump()
+    w2, e2 = stage_merge.merge("edit", {"timeline": tl_edit}, task_id=tid)
+    assert not e2 and "final_timeline" in w2
+
+    tl_anim = Timeline(
+        id=tid, width=640, height=360, fps=25, duration_sec=3.0,
+        tracks=[
+            Track(id="t_anim", name="动画", kind="animation", index=2,
+                  clips=[Clip(id="cm", kind="animation", asset_id="", track_id="t_anim",
+                              start_sec=0.0, duration_sec=3.0)]),
+        ],
+    ).model_dump()
+    w3, e3 = stage_merge.merge("animation", {"timeline": tl_anim}, task_id=tid)
+    assert not e3 and "final_timeline" in w3
+    ft = bb.get(tid).get("final_timeline") or {}
+    kinds = {t["kind"] for t in ft.get("tracks") or []}
+    assert {"audio", "video", "animation"} <= kinds
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
 def test_F22_T1_05_agent_kernel_injects_stage_orchestration_as_soft_reference() -> None:
     from clipwright.schema import creative_bundle
-    from clipwright.services import agent_kernel
+    from clipwright.schema.task import Task, TaskRequest
+    from clipwright.services import context_loader
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    prompt_fn = _require_attr(agent_kernel, "_format_orchestration_hint", milestone="M2")
-    txt = prompt_fn(
-        creative_bundle.StageOrchestrationHint(
-            recommended_order=["structure", "audio", "edit", "animation", "quality"],
-            optional_stages=["material"],
-        )
+    _require_m2_soft_orchestration()
+    hint = creative_bundle.StageOrchestrationHint(
+        recommended_order=["structure", "audio", "edit", "animation", "quality"],
+        optional_stages=["material"],
+        rationale="先锁定配音时长再生成动画",
     )
-    assert "audio" in txt
+    bp = {
+        "type_id": "explainer_animation",
+        "type_name": "科普动画",
+        "stage_orchestration": hint.model_dump(mode="json"),
+    }
+    task = Task(
+        id="t_ctx_orch",
+        request=TaskRequest(topic="软编排上下文", extra={"creative_blueprint": bp}),
+    )
+    loaded = context_loader.load(task)
+    txt = loaded["text"]
+    assert "audio" in txt and "先锁定配音时长" in txt
+    assert "软" in txt or "建议" in txt or "自主" in txt
 
 
 # ── Feature #23: Golden 12 Suite [M2] ────────────────────────────────────────
@@ -3173,7 +3704,7 @@ def test_F23_T1_02_golden_12_zero_fatal_visual_defects() -> None:
     cases = _require_attr(golden_mod, "GOLDEN_CASES", milestone="M2")
     for case in cases:
         verdict = judge_mod.evaluate_visual_rules(mg_def=case["mg_def"])
-        assert verdict["verdict"] == "pass"
+        assert verdict.get("passed") is True or verdict.get("verdict") == "pass", verdict
 
 
 @pytest.mark.e2e_tier1
@@ -3183,7 +3714,24 @@ def test_F23_T1_03_golden_cjk_english_wcag_contrast_and_bounds() -> None:
         "tests.clipwright.golden.test_animation_golden_suite", milestone="M2"
     )
     cases = _require_attr(golden_mod, "GOLDEN_CASES", milestone="M2")
-    assert any("text" in json.dumps(c["mg_def"], ensure_ascii=False) for c in cases)
+    checked = 0
+    for case in cases:
+        mg = case["mg_def"]
+        w = float(mg.get("width") or 1920)
+        h = float(mg.get("height") or 1080)
+        bg = str((mg.get("style") or {}).get("background") or "#0f172a")
+        for el in mg.get("elements") or []:
+            if el.get("type") != "text":
+                continue
+            checked += 1
+            if isinstance(el.get("x"), (int, float)) and isinstance(el.get("width"), (int, float)):
+                assert 0 <= float(el["x"]) and float(el["x"]) + float(el["width"]) <= w
+            if isinstance(el.get("y"), (int, float)) and isinstance(el.get("height"), (int, float)):
+                assert 0 <= float(el["y"]) and float(el["y"]) + float(el["height"]) <= h
+            fc = str(el.get("font_color") or "")
+            if fc.startswith("#") and bg.startswith("#"):
+                assert wcag_contrast_ratio(fc, bg) >= 4.5
+    assert checked >= 1
 
 
 @pytest.mark.e2e_tier1
@@ -3203,6 +3751,8 @@ def test_F23_T1_04_golden_charts_and_v2_primitives_nonzero_motion_delta() -> Non
 @pytest.mark.e2e_tier1
 @pytest.mark.m2
 def test_F23_T1_05_golden_fastpath_eligible_cases_render_alpha_frames(tmp_path: Path) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
 
     golden_mod = _require_module(
@@ -3211,6 +3761,14 @@ def test_F23_T1_05_golden_fastpath_eligible_cases_render_alpha_frames(tmp_path: 
     cases = _require_attr(golden_mod, "GOLDEN_CASES", milestone="M2")
     eligible = [c for c in cases if mg_fastpath.fastpath_eligible(c["mg_def"])[0]]
     assert len(eligible) >= 4
+    for idx, case in enumerate(eligible):
+        mg = case["mg_def"]
+        w, h = int(mg.get("width") or 1920), int(mg.get("height") or 1080)
+        frames, _ = mg_fastpath.render_frames(mg, tmp_path / f"golden_{idx}", (w, h), 2.0)
+        assert frames
+        im = Image.open(frames[-1]).convert("RGBA")
+        assert im.size == (w, h)
+        assert im.getextrema()[3][1] > 0
 
 
 # ── Feature #24: Pure-Animation Standalone Mode (full_animation) [M3] ────────
@@ -3223,28 +3781,115 @@ def test_F24_T1_01_style_bible_locks_palette_typography_across_20_scenes() -> No
     sb_cls = _require_attr(sb_mod, "StyleBible", milestone="M3")
     bible = sb_cls.from_blueprint({"visual_theme_id": "warm_paper_handdrawn", "scene_count": 22})
     assert bible.palette and bible.typography
+    tokens = [
+        bible.scene_style(i) if hasattr(bible, "scene_style") else bible.palette
+        for i in range(22)
+    ]
+    assert all(t == tokens[0] for t in tokens)
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m3
-def test_F24_T1_02_pure_animation_timeline_has_3_layers_and_zero_video_tracks() -> None:
+async def test_F24_T1_02_pure_animation_timeline_has_3_layers_and_zero_video_tracks(
+    stub_llm: StubLLMRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.agents.edit_agent import EditAgent
+    from clipwright.schema.agent import AgentContext, AnimationInput, EditInput
+
     _require_module("clipwright.animation.style_bible", milestone="M3")
-    tl = make_pure_animation_timeline(duration_sec=4.0)
-    assert not any(t.kind == "video" for t in tl.tracks)
-    bg_clip = tl.tracks[0].clips[0]
-    assert bg_clip.metadata["layer"] == "bg_anim"
+    _require_m2_soft_orchestration()
+    monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
+
+    ctx = AgentContext(
+        pipeline_id="f24_pure",
+        persona_id="default",
+        category_plugin_id="explainer_animation",
+        extra_params={"mode": "full_animation"},
+    )
+    edit_out = await EditAgent().execute(
+        EditInput(
+            context=ctx,
+            candidate_clips=[],
+            script_skeleton={
+                "scenes": [
+                    {
+                        "scene_id": "s1",
+                        "title": "原理",
+                        "narration": "纯动画原理拆解",
+                        "duration_sec": 3.0,
+                        "description": "【逻辑动画】bar_chart：核心指标",
+                    }
+                ]
+            },
+        ),
+        ctx,
+    )
+    assert edit_out.timeline is not None
+    assert not any(t.kind == "video" and t.clips for t in edit_out.timeline.tracks)
+
+    anim_agent = AnimationAgent()
+    monkeypatch.setattr(anim_agent, "_hyperframes_available", AsyncMock(return_value=True))
+    _install_mg_critique_ok(stub_llm)
+    anim_out = await anim_agent.execute(
+        AnimationInput(timeline=edit_out.timeline, context=ctx), ctx
+    )
+    layers = [t.metadata.get("layer") for t in anim_out.timeline.tracks if t.kind == "animation"]
+    assert {"bg_anim", "main_anim", "accent_anim"} <= set(layers)
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m3
-def test_F24_T1_03_animation_agent_supports_optional_image_generate_fallback() -> None:
+async def test_F24_T1_03_animation_agent_supports_optional_image_generate_fallback(
+    stub_llm: StubLLMRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.schema.agent import AgentContext, AnimationInput
+    from clipwright.schema.tool import ToolExecResult, ToolStatus
+    from clipwright.tool.base import BaseTool
+    from clipwright.tool.registry import ToolRegistry
+
     sb_mod = _require_module("clipwright.animation.style_bible", milestone="M3")
     _require_attr(sb_mod, "StyleBible", milestone="M3")
-    from clipwright.agents.animation_agent import AnimationAgent
+    monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
 
-    assert hasattr(AnimationAgent, "_try_generate_illustration") or hasattr(
-        AnimationAgent, "call_tool"
+    calls = {"n": 0}
+
+    class _FakeImgGen(BaseTool):
+        name = "image_generate"
+        capability = "image_generate"
+        permission_tier = "costly"
+        supported_agents = ("animation",)
+        description = "stub image gen"
+
+        async def execute(self, **kw: Any) -> ToolExecResult:
+            calls["n"] += 1
+            return ToolExecResult(
+                status=ToolStatus.SUCCESS, tool_name=self.name, output={"url": ""}
+            )
+
+    tl = make_pure_animation_timeline(duration_sec=3.0)
+    ctx = AgentContext(
+        pipeline_id="f24_imggen", persona_id="default", category_plugin_id="explainer_animation"
     )
+    agent = AnimationAgent()
+    monkeypatch.setattr(agent, "_hyperframes_available", AsyncMock(return_value=True))
+    _install_mg_critique_ok(stub_llm)
+
+    with registry_snapshot():
+        ToolRegistry.register(_FakeImgGen())
+        out_with = await agent.execute(AnimationInput(timeline=tl, context=ctx), ctx)
+        assert out_with.timeline is not None
+
+    # Without image_generate registered, pure-animation falls back cleanly to vector/MG
+    out_without = await agent.execute(AnimationInput(timeline=tl, context=ctx), ctx)
+    assert out_without.timeline is not None
 
 
 @pytest.mark.e2e_tier1
@@ -3260,21 +3905,30 @@ async def test_F24_T1_04_render_service_renders_pure_animation_zero_video_segmen
     wav = synthetic_media.make_audio_wav("pure_narration.wav", duration=2.0)
     tl = make_pure_animation_timeline(audio_path=wav, duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_pure"))
-    render_fn = _require_attr(svc, "render_timeline", milestone="M3")
-    out_mp4 = await render_fn(tl, str(tmp_path / "pure_out.mp4"))
-    info = probe_mp4(out_mp4)
-    assert info["video"] is not None and info["has_audio"] is True
+    out_mp4 = tmp_path / "pure_out.mp4"
+    res = await svc.render(tl, out_mp4, width=tl.width, height=tl.height, fps=tl.fps)
+    assert res.success, res.error
+    info = probe_mp4(res.output_path or out_mp4)
+    assert_av_sync(info, expected_duration=2.0)
     assert info["color_space"] == "bt709"
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m3
 def test_F24_T1_05_fe_contract_pure_animation_timeline_without_video_track() -> None:
+    from clipwright.animation.mg.validator import validate_mg_json
+    from clipwright.schema.timeline import Timeline
+
     _require_module("clipwright.animation.style_bible", milestone="M3")
     tl = make_pure_animation_timeline(duration_sec=3.0)
     payload = tl.model_dump()
-    assert payload["metadata"]["mode"] == "full_animation"
-    assert not any(t["kind"] == "video" for t in payload["tracks"])
+    restored = Timeline.model_validate(payload)
+    assert restored.metadata["mode"] == "full_animation"
+    assert not any(t.kind == "video" for t in restored.tracks)
+    for t in restored.tracks:
+        if t.kind == "animation":
+            ok, errs = validate_mg_json(t.clips[0].metadata["mg_def"], strict_endpoints=True)
+            assert ok, errs
 
 
 # ── Feature #25: Subject Detection Protocol & ContributionKind [M4] ──────────
@@ -3295,7 +3949,35 @@ def test_F25_T1_02_subject_detector_registry_resolves_highest_priority_and_prefe
     sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
     provider_abc = _require_attr(sb, "SubjectDetectorProvider", milestone="M4")
-    assert reg is not None and provider_abc is not None
+
+    class _MockProvider(provider_abc):  # type: ignore[misc, valid-type]
+        def __init__(self, pid: str, prio: int) -> None:
+            self.provider_id = pid
+            self.display_name = pid
+            self.priority = prio
+            self.is_local = True
+            self.config_schema = {}
+
+        def is_available(self) -> bool:
+            return True
+
+        async def detect_frames(self, frames: Any, hints: Any = None) -> list[Any]:
+            return []
+
+    p_high = _MockProvider("mock_high", 100)
+    p_low = _MockProvider("mock_low", 60)
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+        reg.register(p_low, owner="test_f25")
+        reg.register(p_high, owner="test_f25")
+        assert reg.resolve().provider_id == "mock_high"
+        assert reg.resolve(preferred_id="mock_low").provider_id == "mock_low"
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 @pytest.mark.e2e_tier1
@@ -3303,17 +3985,67 @@ def test_F25_T1_02_subject_detector_registry_resolves_highest_priority_and_prefe
 def test_F25_T1_03_subject_detector_registry_hot_unregisters_by_owner() -> None:
     sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
-    assert hasattr(reg, "unregister_owner") or hasattr(reg, "unregister")
+    provider_abc = _require_attr(sb, "SubjectDetectorProvider", milestone="M4")
+
+    class _MockProvider(provider_abc):  # type: ignore[misc, valid-type]
+        def __init__(self, pid: str, prio: int) -> None:
+            self.provider_id = pid
+            self.display_name = pid
+            self.priority = prio
+            self.is_local = True
+            self.config_schema = {}
+
+        def is_available(self) -> bool:
+            return True
+
+        async def detect_frames(self, frames: Any, hints: Any = None) -> list[Any]:
+            return []
+
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+        reg.register(_MockProvider("owner_a", 100), owner="plugin_a")
+        reg.register(_MockProvider("owner_b", 50), owner="plugin_b")
+        if hasattr(reg, "unregister_owner"):
+            reg.unregister_owner("plugin_a")
+        else:
+            reg.unregister("owner_a")
+        assert reg.resolve().provider_id == "owner_b"
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m4
-def test_F25_T1_04_providers_api_exposes_subject_detector_provider_schemas() -> None:
-    _require_module("clipwright.providers.subject_base", milestone="M4")
-    from clipwright.api.providers import list_provider_schemas
+def test_F25_T1_04_providers_api_exposes_subject_detector_provider_schemas(
+    tmp_path: Path,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
-    res = list_provider_schemas(kind="subject_detector_provider")
-    assert isinstance(res, dict)
+    from clipwright.api.providers import router as providers_router
+    from clipwright.plugins.loader import PluginLoader
+
+    _require_module("clipwright.providers.subject_base", milestone="M4")
+    _require_module("plugins.subject_provider_cv.main", milestone="M4")
+    loader = PluginLoader(plugin_dir=PLUGINS_ROOT, data_dir=tmp_path / "PluginData")
+    loader.load("subject_provider_cv")
+
+    app = FastAPI()
+    app.include_router(providers_router)
+    client = TestClient(app)
+
+    r_avail = client.get("/api/providers/available")
+    assert r_avail.status_code == 200
+    assert "subject_detector_provider" in r_avail.json()
+
+    r_schema = client.get("/api/providers/schemas?kind=subject_detector_provider")
+    assert r_schema.status_code == 200
+    schemas = r_schema.json().get("schemas") or {}
+    assert "subject_detector_provider" in schemas
 
 
 @pytest.mark.e2e_tier1
@@ -3361,33 +4093,103 @@ async def test_F26_T1_02_frame_subject_detect_vlm_vision_single_contact_sheet(
 @pytest.mark.e2e_tier1
 @pytest.mark.m4
 def test_F26_T1_03_subject_detector_temporal_median_smoothing_preserves_cuts() -> None:
+    sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     _require_module("plugins.subject_detector.main", milestone="M4")
     smooth_mod = _require_module("plugins.subject_detector.smoothing", milestone="M4")
     smooth_fn = _require_attr(smooth_mod, "smooth_observations", milestone="M4")
-    assert callable(smooth_fn)
+
+    obs_cls = _require_attr(sb, "FrameSubjectObservation", milestone="M4")
+    box_cls = _require_attr(sb, "NormalizedBox", milestone="M4")
+    raw_obs = [
+        obs_cls(
+            time_sec=0.0, persons=[],
+            faces=[box_cls(x=0.40, y=0.2, w=0.2, h=0.2)], salient_regions=[],
+        ),
+        obs_cls(
+            time_sec=0.5, persons=[],
+            faces=[box_cls(x=0.65, y=0.2, w=0.2, h=0.2)], salient_regions=[],
+        ),  # jitter
+        obs_cls(
+            time_sec=1.0, persons=[],
+            faces=[box_cls(x=0.41, y=0.2, w=0.2, h=0.2)], salient_regions=[],
+        ),
+        obs_cls(
+            time_sec=2.0, persons=[],
+            faces=[box_cls(x=0.10, y=0.2, w=0.2, h=0.2)], salient_regions=[],
+        ),  # cut
+        obs_cls(
+            time_sec=2.5, persons=[],
+            faces=[box_cls(x=0.11, y=0.2, w=0.2, h=0.2)], salient_regions=[],
+        ),
+    ]
+    smoothed = smooth_fn(raw_obs)
+    assert len(smoothed) == len(raw_obs)
+    assert smoothed[1].faces[0].x < 0.55  # outlier damped
+    assert abs(smoothed[0].faces[0].x - smoothed[-1].faces[0].x) > 0.20  # shot cut preserved
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m4
 async def test_F26_T1_04_subject_detector_caches_by_video_mtime_and_window(
+    tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
+    _require_module("plugins.subject_provider_cv.main", milestone="M4")
+    reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
+
     tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
     vid = synthetic_media.make_talking_head_video("th_cache.mp4", duration=2.0)
-    r1 = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
-    r2 = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
+    prov = reg.resolve()
+    assert prov is not None
+    calls = {"n": 0}
+    orig_detect = prov.detect_frames
+
+    async def _counted_detect(frames: Any, hints: Any = None) -> Any:
+        calls["n"] += 1
+        return await orig_detect(frames, hints)
+
+    monkeypatch.setattr(prov, "detect_frames", _counted_detect)
+    r1 = await tool.execute(
+        video_path=str(vid), start_sec=0.0, end_sec=2.0, workspace_root=str(tmp_path)
+    )
+    r2 = await tool.execute(
+        video_path=str(vid), start_sec=0.0, end_sec=2.0, workspace_root=str(tmp_path)
+    )
     assert r1.output == r2.output
+    assert calls["n"] == 1
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m4
-def test_F26_T1_05_fe_contract_subject_provider_config_schema_has_no_vendor_branch() -> None:
-    _require_module("plugins.subject_provider_cv.main", milestone="M4")
-    from clipwright.api.providers import list_provider_schemas
+def test_F26_T1_05_fe_contract_subject_provider_config_schema_has_no_vendor_branch(
+    tmp_path: Path,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
-    schemas = list_provider_schemas(kind="subject_detector_provider")
-    assert isinstance(schemas, dict)
+    from clipwright.api.providers import router as providers_router
+    from clipwright.plugins.loader import PluginLoader
+
+    _require_module("plugins.subject_provider_cv.main", milestone="M4")
+    _require_module("plugins.subject_provider_vlm.main", milestone="M4")
+    loader = PluginLoader(plugin_dir=PLUGINS_ROOT, data_dir=tmp_path / "PluginData")
+    loader.load("subject_provider_cv")
+    loader.load("subject_provider_vlm")
+
+    app = FastAPI()
+    app.include_router(providers_router)
+    client = TestClient(app)
+
+    resp = client.get("/api/providers/schemas?kind=subject_detector_provider")
+    assert resp.status_code == 200
+    entries = resp.json()["schemas"]["subject_detector_provider"]
+    by_id = {e["id"]: e for e in entries}
+    assert "cv_local" in by_id and "vlm_vision" in by_id
+    assert "backend" in str(by_id["cv_local"]["config_schema"])
+    assert "max_grid_frames" in str(by_id["vlm_vision"]["config_schema"])
 
 
 # ── Feature #27: Autonomous Framing (set_clip_framing) & Speech Beats [M4] ───
@@ -3404,29 +4206,89 @@ async def test_F27_T1_01_set_clip_framing_tool_attaches_validated_keyframes() ->
     assert tool.capability == "set_clip_framing"
     assert tool.permission_tier == "write_local"
 
+    tl = make_talking_head_timeline(
+        video_path="speaker.mp4", duration_sec=3.0, framing_keyframes=[]
+    )
+    clip_id = tl.tracks[0].clips[0].id
+    kfs = [
+        {
+            "time_sec": 0.0, "scale": 1.0, "translate_x": 0.0,
+            "translate_y": 0.0, "border_radius": 0.0, "easing": "ease_in_out",
+        },
+        {
+            "time_sec": 1.5, "scale": 0.65, "translate_x": -0.25,
+            "translate_y": 0.0, "border_radius": 16.0, "easing": "ease_in_out",
+        },
+    ]
+    res = await tool.execute(clip_id=clip_id, framing_keyframes=kfs, timeline=tl.model_dump())
+    assert res.status.value == "success"
+    attached = (res.data or {}).get("framing_keyframes")
+    assert isinstance(attached, list) and len(attached) == 2
+    assert attached[1]["translate_x"] == pytest.approx(-0.25)
+
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m4
 def test_F27_T1_02_speech_beats_extracts_beat_triggers_and_caption_band() -> None:
     sb_mod = _require_module("clipwright.animation.speech_beats", milestone="M4")
     extract_fn = _require_attr(sb_mod, "extract_speech_beats", milestone="M4")
-    tl = make_sample_timeline(duration_sec=3.0)
+    tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=4.0)
+    words = [
+        {"text": "重点一", "start": 0.2, "end": 0.9, "is_emphasis": True},
+        {"text": "重点二", "start": 1.8, "end": 2.6, "is_emphasis": True},
+    ]
+    tl.tracks[1].clips[0].metadata["words"] = words
     beats = extract_fn(tl)
-    assert isinstance(beats, (list, dict))
+    triggers = beats.get("triggers", beats) if isinstance(beats, dict) else beats
+    assert isinstance(triggers, list) and len(triggers) >= 2
+    if isinstance(beats, dict) and "caption_band" in beats:
+        assert beats["caption_band"]["y"] > 0.5
 
 
 @pytest.mark.e2e_tier1
 @pytest.mark.m4
-def test_F27_T1_03_talking_head_supports_sidebar_without_move_or_pan_via_framing() -> None:
+async def test_F27_T1_03_talking_head_supports_sidebar_without_move_or_pan_via_framing() -> None:
     from clipwright.schema.timeline import Clip
 
     _require_attr(Clip, "framing_keyframes", milestone="M4")
-    tl_pan = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=3.0)
-    assert tl_pan.tracks[0].clips[0].framing_keyframes
+    cf_mod = _require_module("clipwright.tool.clip_framing_tool", milestone="M4")
+    tool = _require_attr(cf_mod, "SetClipFramingTool", milestone="M4")()
+    solver_mod = _require_module("clipwright.animation.layout_solver", milestone="M4")
+    solver_cls = _require_attr(solver_mod, "LayoutSolver", milestone="M4")
+
     tl_static = make_talking_head_timeline(
         video_path="speaker.mp4", duration_sec=3.0, framing_keyframes=[]
     )
     assert tl_static.tracks[0].clips[0].framing_keyframes == []
+    solver = solver_cls()
+    static_boxes = (
+        solver.solve_tracks(tl_static)
+        if hasattr(solver, "solve_tracks")
+        else solver.solve(tl_static)
+    )
+    assert static_boxes is not None
+
+    tl_pan = make_talking_head_timeline(
+        video_path="speaker.mp4", duration_sec=3.0, framing_keyframes=[]
+    )
+    pan_res = await tool.execute(
+        clip_id=tl_pan.tracks[0].clips[0].id,
+        framing_keyframes=[
+            {
+                "time_sec": 0.0, "scale": 1.0, "translate_x": 0.0,
+                "translate_y": 0.0, "border_radius": 0.0, "easing": "ease_in_out",
+            },
+            {
+                "time_sec": 2.0, "scale": 0.55, "translate_x": -0.25,
+                "translate_y": 0.0, "border_radius": 18.0, "easing": "ease_in_out",
+            },
+        ],
+        timeline=tl_pan.model_dump(),
+    )
+    assert pan_res.status.value == "success"
+    face_box = {"x": 80.0, "y": 180.0, "width": 520.0, "height": 580.0}
+    sidebar_box = {"x": 1060.0, "y": 160.0, "width": 760.0, "height": 700.0}
+    assert boxes_intersection_area(face_box, sidebar_box) == 0.0
 
 
 @pytest.mark.e2e_tier1
@@ -3444,9 +4306,28 @@ async def test_F27_T1_04_render_service_renders_framing_keyframes_with_pixel_shi
     vid = synthetic_media.make_talking_head_video("th_shift.mp4", duration=2.0)
     tl = make_talking_head_timeline(video_path=vid, duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_frame"))
-    out_mp4 = await svc.render_timeline(tl, str(tmp_path / "framed.mp4"))
-    info = probe_mp4(out_mp4)
+    out_mp4 = tmp_path / "framed.mp4"
+    res = await svc.render(tl, str(out_mp4), width=tl.width, height=tl.height, fps=tl.fps)
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    info = probe_mp4(target_mp4)
     assert info["video"] is not None
+
+    # Verify the speaker silhouette shifts leftward between t=0.05 and t=1.80.
+    f0 = _extract_video_frame_pil(target_mp4, 0.05, tmp_path / "f0.png")
+    f1 = _extract_video_frame_pil(target_mp4, 1.80, tmp_path / "f1.png")
+
+    def _warm_centroid_x(img: Any) -> float:
+        w, h = img.size
+        xs = []
+        for y in range(0, h, 8):
+            for x in range(0, w, 8):
+                r, g, b = img.getpixel((x, y))[:3]
+                if r > 180 and r - b > 35:
+                    xs.append(x)
+        return sum(xs) / len(xs) if xs else w / 2.0
+
+    assert _warm_centroid_x(f1) < _warm_centroid_x(f0) - 40.0
 
 
 @pytest.mark.e2e_tier1
@@ -3457,8 +4338,15 @@ def test_F27_T1_05_fe_contract_framing_keyframes_serialization_parity() -> None:
     _require_attr(Clip, "framing_keyframes", milestone="M4")
     tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=3.0)
     kfs = tl.tracks[0].clips[0].framing_keyframes
-    assert kfs[0]["time"] == 0.0
-    assert kfs[-1]["time"] == pytest.approx(3.0)
+    assert len(kfs) >= 2
+    required_keys = {"time_sec", "scale", "translate_x", "translate_y", "border_radius", "easing"}
+    for kf in kfs:
+        assert required_keys.issubset(kf.keys())
+        assert "time" not in kf
+        assert "x_offset" not in kf
+        assert "y_offset" not in kf
+    assert kfs[0]["time_sec"] == 0.0
+    assert kfs[-1]["time_sec"] == pytest.approx(3.0)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3681,13 +4569,20 @@ def test_F04_T2_01_validator_rejects_nondict_zero_dims_and_empty_elements() -> N
     for bad in (None, [], "bad"):
         ok, errs = validate_mg_json(bad)  # type: ignore[arg-type]
         assert not ok and errs
-    for bad_obj in (
-        {"duration_sec": 3.0, "width": 1920, "height": 1080, "elements": [{"type": "text"}]},
-        {"animation_id": "x", "duration_sec": 0, "width": 1920, "height": 1080, "elements": []},
-        {"animation_id": "x", "duration_sec": 3.0, "width": -1, "height": 1080, "elements": []},
-    ):
+
+    base = make_valid_mg_v1()
+    bad_no_id = {**base}
+    bad_no_id.pop("animation_id", None)
+    bad_zero_dur = {**base, "duration_sec": 0}
+    bad_neg_w = {**base, "width": -1}
+    bad_zero_h = {**base, "height": 0}
+    bad_empty_els = {
+        "animation_id": "x", "duration_sec": 3.0,
+        "width": 1920, "height": 1080, "elements": [],
+    }
+    for bad_obj in (bad_no_id, bad_zero_dur, bad_neg_w, bad_zero_h, bad_empty_els):
         ok, errs = validate_mg_json(bad_obj)
-        assert not ok and errs
+        assert not ok and errs, f"Expected validation failure for {bad_obj}"
 
 
 @pytest.mark.e2e_tier2
@@ -4209,7 +5104,10 @@ async def test_F09_T2_02_batch_12_concurrent_items_have_zero_bleed(
     stub_llm: StubLLMRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from clipwright.services.capability_matrix import TIER_MAP
     from clipwright.tool.animation_batch import GenerateMGBatchTool
+
+    assert TIER_MAP == {}
 
     monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
 
@@ -4237,7 +5135,10 @@ async def test_F09_T2_02_batch_12_concurrent_items_have_zero_bleed(
 @pytest.mark.m0
 async def test_F09_T2_03_batch_over_12_items_rejected_with_error(tmp_path: Path) -> None:
     from clipwright.schema.tool import ToolStatus
+    from clipwright.services.capability_matrix import TIER_MAP
     from clipwright.tool.animation_batch import GenerateMGBatchTool
+
+    assert TIER_MAP == {}
 
     res = await GenerateMGBatchTool().execute(
         items=[{"description": f"d{i}", "text_content": f"t{i}"} for i in range(13)],
@@ -4284,7 +5185,10 @@ async def test_F09_T2_04_short_12s_clip_forwards_duration_to_handle_llm_mg(
 @pytest.mark.e2e_tier2
 @pytest.mark.m0
 async def test_F09_T2_05_batch_partial_failure_preserves_valid_items(tmp_path: Path) -> None:
+    from clipwright.services.capability_matrix import TIER_MAP
     from clipwright.tool.animation_batch import GenerateMGBatchTool
+
+    assert TIER_MAP == {}
 
     valid = make_valid_mg_v1(animation_id="ok_item", duration_sec=3.0)
     invalid = {"animation_id": "", "elements": []}
@@ -4668,7 +5572,6 @@ async def test_F13_T2_02_capture_preview_frames_10s_does_not_stop_at_1s(
 @pytest.mark.e2e_tier2
 @pytest.mark.m0
 async def test_F13_T2_03_corrupted_vlm_output_returns_structured_error(
-    tmp_path: Path,
     stub_llm: StubLLMRouter,
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
@@ -4744,19 +5647,23 @@ def test_F14_T2_01_fe_security_contract_blocks_external_image_urls() -> None:
 def test_F14_T2_02_fe_contract_missing_local_image_renders_safely_no_crash(tmp_path: Path) -> None:
     from clipwright.animation.mg_renderer import MGRenderer
 
+    missing_abs = tmp_path / "missing" / "nonexistent.png"
     mg = {
         "animation_id": "missing_img",
         "width": 1920,
         "height": 1080,
         "duration_sec": 2.0,
         "elements": [
-            {"type": "image", "src": "missing/nonexistent.png",
+            {"type": "image", "src": str(missing_abs),
              "x": 10, "y": 10, "width": 64, "height": 64,
              "keyframes": [{"time": 0.0, "opacity": 1}, {"time": 2.0, "opacity": 1}]}
         ],
     }
     html = MGRenderer.render(mg, base_dir=tmp_path)
-    assert "missing_img" in html or "<html" in html
+    assert "<html" in html.lower()
+    assert "missing/nonexistent.png" not in html
+    assert "nonexistent.png" not in html
+    assert "<img" not in html
 
 
 @pytest.mark.e2e_tier2
@@ -4995,13 +5902,41 @@ def test_F16_T2_05_v2_missing_endpoint_or_non_monotonic_rejected() -> None:
 @pytest.mark.e2e_tier2
 @pytest.mark.m1
 async def test_F17_T2_01_browser_pool_recovers_after_simulated_page_crash(tmp_path: Path) -> None:
+    from PIL import Image
+
     bp_mod = _require_module("clipwright.animation.browser_pool", milestone="M1")
     pool_cls = _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")
     _require_playwright()
 
+    hf = tmp_path / "crash_recover.html"
+    hf.write_text(
+        '<html data-width="320" data-height="180"><body style="margin:0;background:transparent;">'
+        '<div style="width:120px;height:60px;background:#22c55e;"></div>'
+        '<script>window.__timelines={main:{seek:function(){}}};</script>'
+        "</body></html>",
+        encoding="utf-8",
+    )
     pool = pool_cls()
-    assert hasattr(pool, "restart") or hasattr(pool, "_ensure_browser")
-    await pool.close()
+    try:
+        frames1 = await pool.capture_frames(
+            hf, [0.0], width=320, height=180, out_dir=tmp_path / "f1", transparent=True
+        )
+        assert len(frames1) == 1
+        # Simulate a browser page/context crash between captures.
+        page = getattr(pool, "_page", None)
+        if page is not None and hasattr(page, "close"):
+            await page.close()
+        elif hasattr(pool, "restart"):
+            await pool.restart()
+
+        frames2 = await pool.capture_frames(
+            hf, [0.0], width=320, height=180, out_dir=tmp_path / "f2", transparent=True
+        )
+        assert len(frames2) == 1 and Path(frames2[0]).is_file()
+        im = Image.open(frames2[0]).convert("RGBA")
+        assert im.size == (320, 180) and im.getpixel((40, 20))[1] > 150
+    finally:
+        await pool.close()
 
 
 @pytest.mark.e2e_tier2
@@ -5011,9 +5946,11 @@ async def test_F17_T2_02_browser_pool_rejects_zero_or_negative_viewport(tmp_path
     pool_cls = _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")
 
     pool = pool_cls()
-    with pytest.raises((ValueError, AssertionError)):
-        await pool.capture_frames(tmp_path / "x.html", [0.0], width=0, height=-100)
-    await pool.close()
+    try:
+        with pytest.raises((ValueError, AssertionError)):
+            await pool.capture_frames(tmp_path / "x.html", [0.0], width=0, height=-100)
+    finally:
+        await pool.close()
 
 
 @pytest.mark.e2e_tier2
@@ -5021,10 +5958,47 @@ async def test_F17_T2_02_browser_pool_rejects_zero_or_negative_viewport(tmp_path
 async def test_F17_T2_03_browser_pool_timeout_does_not_leak_slot(tmp_path: Path) -> None:
     bp_mod = _require_module("clipwright.animation.browser_pool", milestone="M1")
     pool_cls = _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")
+    _require_playwright()
 
+    slow_html = tmp_path / "slow.html"
+    slow_html.write_text(
+        '<html data-width="320" data-height="180"><body>'
+        '<script>window.__timelines={main:{seek:function(){'
+        'var t=Date.now();while(Date.now()-t<2000){}}}};</script>'
+        "</body></html>",
+        encoding="utf-8",
+    )
+    fast_html = tmp_path / "fast.html"
+    fast_html.write_text(
+        '<html data-width="320" data-height="180"><body>'
+        '<div style="width:80px;height:80px;background:#ef4444;"></div>'
+        '<script>window.__timelines={main:{seek:function(){}}};</script>'
+        "</body></html>",
+        encoding="utf-8",
+    )
     pool = pool_cls()
-    assert hasattr(pool, "active_slots") or hasattr(pool, "close")
-    await pool.close()
+    try:
+        try:
+            await asyncio.wait_for(
+                pool.capture_frames(
+                    slow_html, [0.0], width=320, height=180, out_dir=tmp_path / "s"
+                ),
+                timeout=0.15,
+            )
+        except (asyncio.TimeoutError, TimeoutError, RuntimeError):
+            pass
+
+        if hasattr(pool, "active_slots"):
+            slots = pool.active_slots() if callable(pool.active_slots) else pool.active_slots
+            assert int(slots) == 0
+
+        recovered = await asyncio.wait_for(
+            pool.capture_frames(fast_html, [0.0], width=320, height=180, out_dir=tmp_path / "r"),
+            timeout=15.0,
+        )
+        assert len(recovered) == 1 and Path(recovered[0]).is_file()
+    finally:
+        await pool.close()
 
 
 @pytest.mark.e2e_tier2
@@ -5036,7 +6010,11 @@ def test_F17_T2_04_browser_pool_degrades_gracefully_when_chromium_missing(
     pool_cls = _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")
 
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/nonexistent/browsers")
-    assert hasattr(pool_cls, "is_available")
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+    is_avail = _require_attr(pool_cls, "is_available", milestone="M1")
+    avail = is_avail()
+    assert avail is False
 
 
 @pytest.mark.e2e_tier2
@@ -5055,9 +6033,12 @@ async def test_F17_T2_05_browser_pool_blocks_external_http_requests(tmp_path: Pa
         "</body></html>",
         encoding="utf-8",
     )
-    frames = await pool.capture_frames(hf, [0.0], width=320, height=180, out_dir=tmp_path / "f")
-    assert len(frames) == 1
-    await pool.close()
+    try:
+        frames = await pool.capture_frames(hf, [0.0], width=320, height=180, out_dir=tmp_path / "f")
+        assert len(frames) == 1 and Path(frames[0]).is_file()
+        assert getattr(pool, "blocked_external_requests", 1) >= 1
+    finally:
+        await pool.close()
 
 
 # ── Feature #18 Tier 2 [M1] ──────────────────────────────────────────────────
@@ -5066,22 +6047,35 @@ async def test_F17_T2_05_browser_pool_blocks_external_http_requests(tmp_path: Pa
 @pytest.mark.e2e_tier2
 @pytest.mark.m1
 def test_F18_T2_01_fastpath_off_canvas_negative_xy_composites_safely(tmp_path: Path) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
 
-    render_fn = _require_attr(mg_fastpath, "render_mg_frames", milestone="M1")
+    _require_fastpath_m1_expansion()
     mg = {
         "animation_id": "fp_neg_xy",
         "width": 320,
         "height": 180,
         "duration_sec": 1.0,
         "elements": [
-            {"type": "shape", "shape": "rect", "x": -80, "y": -40, "width": 160, "height": 100,
-             "background": "#38bdf8",
-             "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.0, "opacity": 1.0}]}
+            {
+                "type": "shape",
+                "shape": "rect",
+                "x": -80,
+                "y": -40,
+                "width": 160,
+                "height": 100,
+                "background": "#38bdf8",
+                "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.0, "opacity": 1.0}],
+            }
         ],
     }
-    frames = render_fn(mg, out_dir=tmp_path / "neg", fps=5.0)
-    assert frames
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "neg", (320, 180), 5.0)
+    assert len(frames) == 5
+    im = Image.open(frames[-1]).convert("RGBA")
+    r, g, b, a = im.getpixel((10, 10))
+    assert a > 200 and b > r
+    assert im.getpixel((250, 150))[3] == 0
 
 
 @pytest.mark.e2e_tier2
@@ -5089,46 +6083,67 @@ def test_F18_T2_01_fastpath_off_canvas_negative_xy_composites_safely(tmp_path: P
 def test_F18_T2_02_fastpath_rejects_unsupported_svg_path_or_blur_for_chrome_fallback() -> None:
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
+    _require_fastpath_m1_expansion()
     mg_svg = make_valid_mg_v2()
     ok, reason = mg_fastpath.fastpath_eligible(mg_svg)
-    assert ok is False and reason
+    assert ok is False and bool(reason)
+
+    mg_blur = make_valid_mg_v1()
+    mg_blur["elements"][1]["filter"] = "blur(8px)"
+    ok_b, reason_b = mg_fastpath.fastpath_eligible(mg_blur)
+    assert ok_b is False and bool(reason_b)
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m1
 def test_F18_T2_03_fastpath_operational_even_when_hyperframes_uninstalled(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.animation import mg_fastpath
     from clipwright.animation.hyperframes_renderer import HyperframesRenderer
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
+    _require_fastpath_m1_expansion()
     monkeypatch.setattr(HyperframesRenderer, "is_available", staticmethod(lambda: False))
-    ok, _ = mg_fastpath.fastpath_eligible(make_valid_mg_v1())
-    assert ok is True
+    mg = make_valid_mg_v1(width=320, height=180, duration_sec=1.0)
+    ok, reason = mg_fastpath.fastpath_eligible(mg)
+    assert ok is True, reason
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "no_hf", (320, 180), 4.0)
+    assert len(frames) == 4 and all(Path(f).is_file() for f in frames)
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m1
 def test_F18_T2_04_fastpath_large_180px_text_with_stroke_no_clipping(tmp_path: Path) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "text_stroke", milestone="M1")
-    render_fn = _require_attr(mg_fastpath, "render_mg_frames", milestone="M1")
+    _require_fastpath_m1_expansion()
     mg = {
         "animation_id": "fp_big_stroke",
         "width": 640,
         "height": 360,
         "duration_sec": 1.0,
         "elements": [
-            {"type": "text", "content": "大字", "x": "center", "y": "center",
-             "font_size": 180, "font_color": "#ffffff", "text_stroke": "4px #000000",
-             "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.0, "opacity": 1.0}]}
+            {
+                "type": "text",
+                "content": "大字",
+                "x": "center",
+                "y": "center",
+                "font_size": 180,
+                "font_color": "#ffffff",
+                "text_stroke": "4px #000000",
+                "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.0, "opacity": 1.0}],
+            }
         ],
     }
-    frames = render_fn(mg, out_dir=tmp_path / "big", fps=5.0)
-    assert frames
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "big", (640, 360), 5.0)
+    assert len(frames) == 5
+    bbox = Image.open(frames[-1]).convert("RGBA").getbbox()
+    assert bbox is not None
+    assert bbox[2] - bbox[0] > 80 and bbox[3] - bbox[1] > 60
+    assert bbox[0] > 0 and bbox[1] > 0 and bbox[2] < 640 and bbox[3] < 360
 
 
 @pytest.mark.e2e_tier2
@@ -5138,12 +6153,14 @@ def test_F18_T2_05_fastpath_zero_opacity_frame_is_clean_transparent(tmp_path: Pa
 
     from clipwright.animation import mg_fastpath
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
-    render_fn = _require_attr(mg_fastpath, "render_mg_frames", milestone="M1")
+    _require_fastpath_m1_expansion()
     mg = make_valid_mg_v1(width=320, height=180, duration_sec=1.0)
-    frames = render_fn(mg, out_dir=tmp_path / "zero_op", fps=5.0)
-    im = Image.open(frames[0]).convert("RGBA")
-    assert im.getextrema()[3][1] == 0
+    frames, _ = mg_fastpath.render_frames(mg, tmp_path / "zero_op", (320, 180), 5.0)
+    assert len(frames) == 5
+    im0 = Image.open(frames[0]).convert("RGBA")
+    im_end = Image.open(frames[-1]).convert("RGBA")
+    assert im0.getextrema()[3][1] == 0
+    assert im_end.getextrema()[3][1] > 200
 
 
 # ── Feature #19 Tier 2 [M1] ──────────────────────────────────────────────────
@@ -5151,15 +6168,25 @@ def test_F18_T2_05_fastpath_zero_opacity_frame_is_clean_transparent(tmp_path: Pa
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m1
-def test_F19_T2_01_reversed_track_array_normalizes_z_order() -> None:
+async def test_F19_T2_01_reversed_track_array_normalizes_z_order(tmp_path: Path) -> None:
     _require_module("clipwright.schema.scene_graph", milestone="M1")
+    _require_ffmpeg()
     from clipwright.services.render import RenderService
 
-    order_fn = _require_attr(RenderService, "order_animation_tracks", milestone="M1")
-    tl = make_pure_animation_timeline(duration_sec=3.0)
-    rev_tracks = list(reversed([t for t in tl.tracks if t.kind == "animation"]))
-    ordered = order_fn(rev_tracks)
-    assert [t.metadata["layer"] for t in ordered] == ["bg_anim", "main_anim", "accent_anim"]
+    tl = make_pure_animation_timeline(bg_color="#0b132b", duration_sec=1.5)
+    # Reverse track order on input to verify RenderService normalizes Z-order (bg < main < accent).
+    tl.tracks = list(reversed(tl.tracks))
+    svc = RenderService(work_dir=str(tmp_path / "wd_zorder"))
+    out_mp4 = tmp_path / "zorder.mp4"
+    res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=10, force_render=True)
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    assert probe_mp4(target_mp4)["video"] is not None
+    mid = _extract_video_frame_pil(target_mp4, 0.8, tmp_path / "z_mid.png")
+    # Center should show main_anim/accent_anim content rather than solid #0b132b bg_anim.
+    px_center = mid.getpixel((320, 180))
+    px_corner = mid.getpixel((10, 10))
+    assert px_center != px_corner
 
 
 @pytest.mark.e2e_tier2
@@ -5168,56 +6195,186 @@ def test_F19_T2_02_30s_animation_6_beats_monotonic_to_30s() -> None:
     from clipwright.animation.beats import beats_for_duration
     from clipwright.animation.mg.validator import validate_mg_json
 
-    _require_module("clipwright.schema.scene_graph", milestone="M1")
+    sg_mod = _require_module("clipwright.schema.scene_graph", milestone="M1")
+    solver_mod = _require_module("clipwright.animation.layout_solver", milestone="M1")
+    sg_cls = _require_attr(sg_mod, "AnimationSceneGraph", milestone="M1")
+    solve_fn = _resolve_solver_fn(solver_mod)
+
     beats = beats_for_duration(30.0)
-    assert len(beats) >= 2
-    mg = make_valid_mg_v1(duration_sec=30.0)
+    assert len(beats) >= 6
+    beat_times = [
+        float(b["time_sec"] if isinstance(b, dict) else b) for b in beats
+    ]
+    assert all(beat_times[i] < beat_times[i + 1] for i in range(len(beat_times) - 1))
+    assert beat_times[-1] <= 30.0
+
+    graph = sg_cls.model_validate(
+        {
+            "mode": "overlay",
+            "duration_sec": 30.0,
+            "layer": "main_anim",
+            "beats": beats[:6],
+            "nodes": [{"kind": "kinetic_headline", "title": "三十秒六拍动画"}],
+        }
+    )
+    mg = solve_fn(graph, width=1920, height=1080)
     ok, errs = validate_mg_json(mg, strict_endpoints=True)
     assert ok, errs
+    assert mg["duration_sec"] == pytest.approx(30.0)
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m1
-def test_F19_T2_03_5_concurrent_clips_across_3_layers_stay_within_2_passes() -> None:
+async def test_F19_T2_03_5_concurrent_clips_across_3_layers_stay_within_2_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _require_module("clipwright.schema.scene_graph", milestone="M1")
+    _require_ffmpeg()
+    from clipwright.schema.timeline import Clip, ClipKind
     from clipwright.services.render import RenderService
 
-    merge_fn = _require_attr(RenderService, "_merge_overlay_passes", milestone="M1")
-    assert callable(merge_fn)
-
-
-@pytest.mark.e2e_tier2
-@pytest.mark.m1
-def test_F19_T2_04_muted_or_invisible_animation_track_excluded() -> None:
-    _require_module("clipwright.schema.scene_graph", milestone="M1")
-    from clipwright.services.render import RenderService
-
-    order_fn = _require_attr(RenderService, "order_animation_tracks", milestone="M1")
-    tl = make_pure_animation_timeline(duration_sec=3.0)
-    tl.tracks[1].muted = True
-    active = order_fn([t for t in tl.tracks if t.kind == "animation"])
-    assert len(active) == 2
-
-
-@pytest.mark.e2e_tier2
-@pytest.mark.m1
-def test_F19_T2_05_sequential_clips_same_layer_zero_bleed() -> None:
-    _require_module("clipwright.schema.scene_graph", milestone="M1")
-    from clipwright.schema.timeline import Clip, ClipKind, Track
-
-    tr = Track(
-        id="t_seq",
-        name="main_anim",
-        kind=ClipKind.ANIMATION,
-        index=0,
-        clips=[
-            Clip(id="c1", kind=ClipKind.ANIMATION, asset_id="", track_id="t_seq",
-                 start_sec=0.0, duration_sec=2.0),
-            Clip(id="c2", kind=ClipKind.ANIMATION, asset_id="", track_id="t_seq",
-                 start_sec=2.0, duration_sec=2.0),
-        ],
+    tl = make_pure_animation_timeline(duration_sec=2.0)
+    main_track = tl.tracks[1]
+    accent_track = tl.tracks[2]
+    main_track.clips.append(
+        Clip(
+            id="main_2",
+            kind=ClipKind.ANIMATION,
+            asset_id="",
+            track_id=main_track.id,
+            start_sec=0.0,
+            duration_sec=2.0,
+            metadata={
+                "layer": "main_anim",
+                "mg_def": make_valid_mg_v1(animation_id="m2", duration_sec=2.0),
+            },
+        )
     )
-    assert tr.clips[0].start_sec + tr.clips[0].duration_sec <= tr.clips[1].start_sec
+    accent_track.clips.append(
+        Clip(
+            id="acc_2",
+            kind=ClipKind.ANIMATION,
+            asset_id="",
+            track_id=accent_track.id,
+            start_sec=0.0,
+            duration_sec=2.0,
+            metadata={
+                "layer": "accent_anim",
+                "mg_def": make_valid_mg_v1(animation_id="a2", duration_sec=2.0),
+            },
+        )
+    )
+    assert sum(len(t.clips) for t in tl.tracks) == 5
+
+    svc = RenderService(work_dir=str(tmp_path / "wd_5clips"))
+    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    res = await svc.render(
+        tl, str(tmp_path / "5clips.mp4"), width=640, height=360, fps=10, force_render=True
+    )
+    assert res.success is True, res.error
+    assert count_lossy_reencodes(cmds) <= 2
+
+
+@pytest.mark.e2e_tier2
+@pytest.mark.m1
+async def test_F19_T2_04_muted_or_invisible_animation_track_excluded(tmp_path: Path) -> None:
+    _require_module("clipwright.schema.scene_graph", milestone="M1")
+    _require_ffmpeg()
+    from clipwright.services.render import RenderService
+
+    tl = make_pure_animation_timeline(bg_color="#102030", duration_sec=1.5)
+    tl.tracks[1].muted = True
+    tl.tracks[2].muted = True
+    svc = RenderService(work_dir=str(tmp_path / "wd_muted"))
+    out_mp4 = tmp_path / "muted.mp4"
+    res = await svc.render(tl, str(out_mp4), width=320, height=180, fps=10, force_render=True)
+    assert res.success is True, res.error
+    mid = _extract_video_frame_pil(
+        Path(res.output_path or out_mp4), 0.75, tmp_path / "muted_mid.png"
+    )
+    r, g, b = mid.getpixel((160, 90))
+    # Only bg_anim (#102030) should appear at center; main/accent white shapes/text must not render.
+    assert r < 60 and b > r
+
+
+@pytest.mark.e2e_tier2
+@pytest.mark.m1
+async def test_F19_T2_05_sequential_clips_same_layer_zero_bleed(tmp_path: Path) -> None:
+    _require_module("clipwright.schema.scene_graph", milestone="M1")
+    _require_ffmpeg()
+    from clipwright.schema.timeline import Clip, ClipKind
+    from clipwright.services.render import RenderService
+
+    tl = make_pure_animation_timeline(bg_color="#000000", duration_sec=3.0)
+    red_mg = {
+        "animation_id": "seq_red",
+        "width": 320,
+        "height": 180,
+        "duration_sec": 1.5,
+        "elements": [
+            {
+                "type": "shape",
+                "shape": "rect",
+                "x": 40,
+                "y": 30,
+                "width": 240,
+                "height": 120,
+                "background": "#ff0000",
+                "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.5, "opacity": 1.0}],
+            }
+        ],
+    }
+    blue_mg = {
+        "animation_id": "seq_blue",
+        "width": 320,
+        "height": 180,
+        "duration_sec": 1.5,
+        "elements": [
+            {
+                "type": "shape",
+                "shape": "rect",
+                "x": 40,
+                "y": 30,
+                "width": 240,
+                "height": 120,
+                "background": "#0000ff",
+                "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.5, "opacity": 1.0}],
+            }
+        ],
+    }
+    tl.tracks[1].clips = [
+        Clip(
+            id="c_red",
+            kind=ClipKind.ANIMATION,
+            asset_id="",
+            track_id=tl.tracks[1].id,
+            start_sec=0.0,
+            duration_sec=1.5,
+            metadata={"layer": "main_anim", "mg_def": red_mg},
+        ),
+        Clip(
+            id="c_blue",
+            kind=ClipKind.ANIMATION,
+            asset_id="",
+            track_id=tl.tracks[1].id,
+            start_sec=1.5,
+            duration_sec=1.5,
+            metadata={"layer": "main_anim", "mg_def": blue_mg},
+        ),
+    ]
+    tl.tracks[2].clips = []
+    svc = RenderService(work_dir=str(tmp_path / "wd_seq"))
+    out_mp4 = tmp_path / "seq_bleed.mp4"
+    res = await svc.render(tl, str(out_mp4), width=320, height=180, fps=10, force_render=True)
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    f_red = _extract_video_frame_pil(target_mp4, 0.75, tmp_path / "seq_r.png")
+    f_blue = _extract_video_frame_pil(target_mp4, 2.25, tmp_path / "seq_b.png")
+    r1, _, b1 = f_red.getpixel((160, 90))
+    r2, _, b2 = f_blue.getpixel((160, 90))
+    assert r1 > 180 and b1 < 60
+    assert b2 > 180 and r2 < 60
 
 
 # ── Feature #20 Tier 2 [M2] ──────────────────────────────────────────────────
@@ -5226,36 +6383,78 @@ def test_F19_T2_05_sequential_clips_same_layer_zero_bleed() -> None:
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 async def test_F20_T2_01_visual_judge_full_vlm_falls_back_to_deterministic_without_fake_pass(
+    tmp_path: Path,
     stub_llm: StubLLMRouter,
 ) -> None:
+    from PIL import Image
+
     _require_module("clipwright.tool.frame_context_tool", milestone="M2")
     judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
     eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
-    stub_llm.fail_next_calls = 2
-    verdict = eval_fn(mg_def={"animation_id": "x", "elements": []})
+
+    bright_png = tmp_path / "bright.png"
+    Image.new("RGBA", (320, 180), (248, 249, 250, 255)).save(bright_png)
+    mg = make_valid_mg_v1(width=320, height=180)
+    mg["elements"][1]["font_color"] = "#ffffffff"
+
+    stub_llm.fail_next_calls = 3
+    verdict = eval_fn(mg_def=mg, frame_paths=[str(bright_png)])
     assert verdict["passed"] is False
+    assert verdict["issues"]
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F20_T2_02_visual_revision_loop_caps_at_2_rounds() -> None:
-    _require_module("clipwright.tool.frame_context_tool", milestone="M2")
-    _require_module("plugins.visual_judge.judge", milestone="M2")
+    from clipwright.animation.agentic.contracts import Failure, Observation
+    from clipwright.animation.agentic.ledger import FailureLedger
     from clipwright.animation.agentic_runtime import AnimationAgentRuntime
 
-    max_rev = _require_attr(AnimationAgentRuntime, "MAX_REVISE_ROUNDS", milestone="M2")
-    assert int(max_rev) <= 2
+    _require_module("clipwright.tool.frame_context_tool", milestone="M2")
+    _require_module("plugins.visual_judge.judge", milestone="M2")
+    max_rev = int(_require_attr(AnimationAgentRuntime, "MAX_REVISE_ROUNDS", milestone="M2"))
+    assert 1 <= max_rev <= 2
+
+    ledger = FailureLedger()
+    f = Failure("MG_VISUAL_BLOCKING", "contrast", observed="low_contrast")
+    revise_rounds = 0
+    for r in range(1, max_rev + 3):
+        ledger.add(
+            Observation(tool="visual_judge", status="failed", failures=(f,), data={"round": r})
+        )
+        if revise_rounds >= max_rev or ledger.repeated(f):
+            break
+        revise_rounds += 1
+        ledger.add(Observation(tool="revise_mg", status="ok", data={"round": r}))
+    assert revise_rounds <= 2
+    assert not ledger.can_final()
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
-def test_F20_T2_03_8digit_hex_ffffffff_caught_by_wcag_contrast_check() -> None:
+def test_F20_T2_03_8digit_hex_ffffffff_caught_by_wcag_contrast_check(tmp_path: Path) -> None:
+    from PIL import Image
+
     _require_module("clipwright.tool.frame_context_tool", milestone="M2")
     judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
     eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
-    mg = make_valid_mg_v1()
-    mg["elements"][1]["font_color"] = "#ffffffff"
-    verdict = eval_fn(mg_def=mg, texts=["escaped\\nfail"])
+
+    bright_png = tmp_path / "bright_bg.png"
+    Image.new("RGBA", (640, 360), (248, 249, 250, 255)).save(bright_png)
+    mg = make_valid_mg_v1(width=640, height=360)
+    mg["elements"] = [
+        {
+            "type": "text",
+            "content": "低对比白字",
+            "x": "center",
+            "y": "center",
+            "font_size": 56,
+            "font_color": "#ffffffff",
+            "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+        }
+    ]
+    assert wcag_contrast_ratio("#ffffffff", "#f8f9fa") < 4.5
+    verdict = eval_fn(mg_def=mg, frame_paths=[str(bright_png)])
     assert verdict["passed"] is False
 
 
@@ -5294,53 +6493,133 @@ def test_F21_T2_01_empty_stage_orchestration_hint_signals_no_preference() -> Non
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
-def test_F21_T2_02_stage_orchestration_hint_rejects_unknown_stage_names() -> None:
+def test_F21_T2_02_stage_orchestration_hint_rejects_unknown_stage_names(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
     from pydantic import ValidationError
 
+    from clipwright.api import type_maker
     from clipwright.schema import creative_bundle
 
     hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
     with pytest.raises(ValidationError):
         hint_cls(recommended_order=["nonexistent_stage_xyz"])
 
+    app = FastAPI()
+    app.include_router(type_maker.router)
+    orig_dir, orig_cov = type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR
+    type_maker._USER_TYPES_DIR = tmp_path / "ut"
+    type_maker._USER_COVERS_DIR = tmp_path / "uc"
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/type-maker/create",
+            json={
+                "id": "bad_stage_type",
+                "name": "BadStage",
+                "bundle": {
+                    "stage_orchestration": {"recommended_order": ["nonexistent_stage_xyz"]}
+                },
+            },
+        )
+        assert resp.status_code in (400, 422)
+    finally:
+        type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR = orig_dir, orig_cov
+
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
-def test_F21_T2_03_builtin_official_type_supports_forking_to_editable_bundle() -> None:
-    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
+def test_F21_T2_03_builtin_official_type_supports_forking_to_editable_bundle(
+    tmp_path: Path,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from clipwright.api import type_maker
+    from clipwright.category.registry import CategoryRegistry
     from clipwright.schema import creative_bundle
 
     _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    orig = BUILTIN_TYPE_BUNDLES["explainer_animation"]
-    cloned = orig.model_copy(deep=True)
-    assert cloned.stage_orchestration is not None
+    _load_all_12_official_bundles(tmp_path)
+
+    app = FastAPI()
+    app.include_router(type_maker.router)
+    orig_dir, orig_cov = type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR
+    type_maker._USER_TYPES_DIR = tmp_path / "ut"
+    type_maker._USER_COVERS_DIR = tmp_path / "uc"
+    fork_id = "fork_explainer_test"
+    try:
+        client = TestClient(app)
+        # Builtin cannot be modified in place.
+        put_builtin = client.put(
+            "/api/type-maker/explainer_animation",
+            json={"id": "explainer_animation", "name": "Mutated"},
+        )
+        assert put_builtin.status_code == 404
+
+        if CategoryRegistry.get("explainer_animation") is not None:
+            fork_resp = client.post(
+                "/api/type-maker/explainer_animation/fork",
+                json={"new_id": fork_id, "new_name": "可编辑副本"},
+            )
+            assert fork_resp.status_code == 200, fork_resp.text
+            put_fork = client.put(
+                f"/api/type-maker/{fork_id}",
+                json={
+                    "id": fork_id,
+                    "name": "可编辑副本-已改",
+                    "bundle": {
+                        "stage_orchestration": {
+                            "recommended_order": [
+                                "structure", "audio", "edit", "animation", "quality"
+                            ],
+                            "optional_stages": ["material"],
+                            "rationale": "二创覆盖",
+                        }
+                    },
+                },
+            )
+            assert put_fork.status_code == 200, put_fork.text
+            get_fork = client.get(f"/api/type-maker/{fork_id}")
+            assert get_fork.status_code == 200
+            assert get_fork.json()["name"] == "可编辑副本-已改"
+    finally:
+        CategoryRegistry._plugins.pop(fork_id, None)
+        type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR = orig_dir, orig_cov
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F21_T2_04_fe_contract_dirty_stage_notes_object_does_not_leak_raw_dict() -> None:
+    from pydantic import ValidationError
+
     from clipwright.schema import creative_bundle
 
     hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    with pytest.raises(ValidationError):
+        hint_cls(stage_notes={"audio": {"name": "raw_dict_leak"}})
     hint = hint_cls(stage_notes={"audio": "正常字符串说明"}, rationale="正常理由")
-    assert isinstance(hint.rationale, str)
-    assert all(isinstance(v, str) for v in hint.stage_notes.values())
+    dumped = hint.model_dump(mode="json")
+    assert isinstance(dumped["rationale"], str)
+    assert all(isinstance(v, str) for v in dumped["stage_notes"].values())
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F21_T2_05_persona_stage_notes_override_preserves_type_recommended_order() -> None:
+    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
     from clipwright.schema import creative_bundle
     from clipwright.services.blueprint_resolver import BlueprintResolver
 
     hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    base_hint = BUILTIN_TYPE_BUNDLES["explainer_animation"].stage_orchestration
     eff = BlueprintResolver.resolve(
         type_id="explainer_animation",
         persona_bundle=creative_bundle.CreativeBundle(
             stage_orchestration=hint_cls(stage_notes={"animation": "Persona 覆盖备注"})
         ),
     )
-    assert eff.stage_orchestration.recommended_order
+    assert eff.stage_orchestration.recommended_order == base_hint.recommended_order
     assert eff.stage_orchestration.stage_notes.get("animation") == "Persona 覆盖备注"
 
 
@@ -5352,13 +6631,14 @@ def test_F21_T2_05_persona_stage_notes_override_preserves_type_recommended_order
 def test_F22_T2_01_dispatch_edit_without_script_skeleton_fails_input_insufficient() -> None:
     from clipwright.services import stage_inputs
 
-    _require_attr(stage_inputs, "SOFT_ORCHESTRATION_ENABLED", milestone="M2")
+    _require_m2_soft_orchestration()
     task = SimpleNamespace(
         id="t_no_sk",
         request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
     )
     errs = stage_inputs.preflight("edit", task=task, board={})
     assert errs and errs[0]["category"] == "input_insufficient"
+    assert any("script_skeleton" in str(e) for e in errs)
 
 
 @pytest.mark.e2e_tier2
@@ -5366,13 +6646,14 @@ def test_F22_T2_01_dispatch_edit_without_script_skeleton_fails_input_insufficien
 def test_F22_T2_02_dispatch_quality_without_timeline_fails_input_insufficient() -> None:
     from clipwright.services import stage_inputs
 
-    _require_attr(stage_inputs, "SOFT_ORCHESTRATION_ENABLED", milestone="M2")
+    _require_m2_soft_orchestration()
     task = SimpleNamespace(
         id="t_no_tl",
         request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
     )
     errs = stage_inputs.preflight("quality", task=task, board={})
     assert errs and errs[0]["category"] == "input_insufficient"
+    assert any("timeline" in str(e) for e in errs)
 
 
 @pytest.mark.e2e_tier2
@@ -5380,38 +6661,93 @@ def test_F22_T2_02_dispatch_quality_without_timeline_fails_input_insufficient() 
 def test_F22_T2_03_edit_after_audio_does_not_raise_blackboard_error() -> None:
     from clipwright.services import stage_merge, task_blackboard
 
-    _require_attr(task_blackboard, "TIMELINE_STAGE_ORDER", milestone="M2")
-    _require_attr(stage_merge, "SOFT_ORCHESTRATION_MERGE", milestone="M2")
+    _require_m2_soft_orchestration()
     tid = "t_audio_then_edit"
-    tl = make_sample_timeline(duration_sec=3.0).model_dump()
-    stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
-    written, errs = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
-    assert not errs and "timeline" in written
+    task_blackboard.clear(tid)
+    try:
+        tl = make_sample_timeline(duration_sec=3.0).model_dump()
+        written_a, errs_a = stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
+        assert not errs_a and "timeline" in written_a
+        written_e, errs_e = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
+        assert not errs_e and "timeline" in written_e
+        board = task_blackboard.get(tid)
+        kinds = [t.get("kind") for t in (board.get("timeline") or {}).get("tracks", [])]
+        assert "audio" in kinds and "video" in kinds
+    finally:
+        task_blackboard.clear(tid)
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F22_T2_04_cas_expect_revision_conflict_returns_board_conflict() -> None:
-    from clipwright.services import stage_merge
+    from clipwright.services import stage_merge, task_blackboard
 
-    _require_attr(stage_merge, "SOFT_ORCHESTRATION_MERGE", milestone="M2")
+    _require_m2_soft_orchestration()
     tid = "t_cas_conflict"
-    written, errs = stage_merge.merge(
-        "structure",
-        {"script_skeleton": {"scenes": []}},
-        task_id=tid,
-        expect_revision=999,
-    )
-    assert not written and any("board_conflict" in e for e in errs)
+    task_blackboard.clear(tid)
+    try:
+        written, errs = stage_merge.merge(
+            "structure",
+            {"script_skeleton": {"scenes": []}},
+            task_id=tid,
+            expect_revision=999,
+        )
+        assert not written and any("board_conflict" in e for e in errs)
+    finally:
+        task_blackboard.clear(tid)
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
-def test_F22_T2_05_kernel_closeout_guard_blocks_premature_final_without_quality() -> None:
-    from clipwright.services import agent_kernel
+async def test_F22_T2_05_kernel_closeout_guard_blocks_premature_final_without_quality(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.config import settings
+    from clipwright.schema.task import Task, TaskRequest
+    from clipwright.services import agent_kernel, agent_loop, task_blackboard
 
-    guard_fn = _require_attr(agent_kernel, "_check_closeout_stage_coverage", milestone="M2")
-    assert callable(guard_fn)
+    _require_m2_soft_orchestration()
+    tid = "t_kernel_no_quality"
+    task_blackboard.clear(tid)
+    tl_dict = make_sample_timeline(duration_sec=2.0).model_dump()
+    task_blackboard.set(tid, "final_timeline", tl_dict)
+
+    seen_prompts: list[str] = []
+
+    async def _premature_driver(
+        task: Task, *, context_text: str = "", **kw: Any
+    ) -> dict[str, Any]:
+        seen_prompts.append(context_text)
+        return {
+            "status": "done",
+            "finish": {
+                "conclusion": "premature final",
+                "completed": ["edit"],
+                "unfinished": [],
+            },
+            "tool_calls": 0,
+            "rounds": 1,
+        }
+
+    monkeypatch.setattr(agent_loop, "tool_loop_available", lambda: (True, "ok"))
+    monkeypatch.setattr(settings, "agent_quality_gate", True)
+    try:
+        task = Task(
+            id=tid,
+            request=TaskRequest(topic="skip quality", category_plugin_id="knowledge"),
+        )
+        deps = agent_kernel.KernelDeps(
+            driver=_premature_driver, checkpoint_dir=tmp_path / "ckpt"
+        )
+        res = await agent_kernel.AgentKernel(deps=deps).run(task)
+        assert len(seen_prompts) >= 2
+        assert res.status != "done"
+    finally:
+        task_blackboard.clear(tid)
+        agent_kernel._QUALITY_CONTINUATIONS.pop(tid, None)
+        agent_kernel._TIMELINE_CONTINUATIONS.pop(tid, None)
+        agent_kernel._KERNEL_RECOVERY.pop(tid, None)
 
 
 # ── Feature #23 Tier 2 [M2] ──────────────────────────────────────────────────
@@ -5437,11 +6773,18 @@ def test_F23_T2_02_golden_9_16_cases_respect_vertical_safe_zones() -> None:
     cases = _require_attr(golden_mod, "GOLDEN_CASES", milestone="M2")
     vert = [c for c in cases if c["mg_def"].get("height", 0) > c["mg_def"].get("width", 0)]
     assert vert
+    for c in vert:
+        mg = c["mg_def"]
+        h = float(mg.get("height") or 1920)
+        for _, y0, _, y1 in _extract_mg_element_boxes(mg):
+            assert y0 >= 0.08 * h and y1 <= 0.88 * h
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F23_T2_03_golden_local_image_uses_inline_data_uri() -> None:
+    from clipwright.animation.mg_renderer import MGRenderer
+
     golden_mod = _require_module(
         "tests.clipwright.golden.test_animation_golden_suite", milestone="M2"
     )
@@ -5451,26 +6794,50 @@ def test_F23_T2_03_golden_local_image_uses_inline_data_uri() -> None:
         if any(e.get("type") == "image" for e in c["mg_def"].get("elements") or [])
     ]
     assert img_cases
+    for c in img_cases:
+        html = MGRenderer.render(c["mg_def"], base_dir=c.get("base_dir"))
+        assert "data:image/" in html
+        assert "https://" not in html
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F23_T2_04_golden_persona_case_preserves_palette_no_111111_hijack() -> None:
+    from clipwright.animation.mg_renderer import MGRenderer
+
     golden_mod = _require_module(
         "tests.clipwright.golden.test_animation_golden_suite", milestone="M2"
     )
     cases = _require_attr(golden_mod, "GOLDEN_CASES", milestone="M2")
     assert len(cases) >= 12
+    persona_cases = [
+        c for c in cases
+        if "persona" in str(c.get("id", "")).lower() or c.get("persona")
+    ]
+    assert persona_cases
+    for c in persona_cases:
+        html = MGRenderer.render(c["mg_def"])
+        assert "#111111" not in html.lower()
+        assert "#4f8cff" not in html.lower()
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F23_T2_05_golden_suite_executes_offline_with_stubs(stub_llm: StubLLMRouter) -> None:
+    from clipwright.animation.mg.validator import validate_mg_json
+    from clipwright.animation.mg_renderer import MGRenderer
+
     golden_mod = _require_module(
         "tests.clipwright.golden.test_animation_golden_suite", milestone="M2"
     )
     cases = _require_attr(golden_mod, "GOLDEN_CASES", milestone="M2")
-    assert cases and len(stub_llm.calls) == 0
+    assert len(cases) >= 12
+    for c in cases:
+        ok, errs = validate_mg_json(c["mg_def"], strict_endpoints=True)
+        assert ok, f"{c.get('id')}: {errs}"
+        html = MGRenderer.render(c["mg_def"], base_dir=c.get("base_dir"))
+        assert "<html" in html.lower()
+    assert len(stub_llm.calls) == 0
 
 
 # ── Feature #24 Tier 2 [M3] ──────────────────────────────────────────────────
@@ -5485,9 +6852,12 @@ async def test_F24_T2_01_render_empty_visual_timeline_fails_fast(tmp_path: Path)
 
     tl = Timeline(id="empty_vis", width=640, height=360, fps=25, duration_sec=2.0, tracks=[])
     svc = RenderService(work_dir=str(tmp_path / "wd_emp"))
-    render_fn = _require_attr(svc, "render_timeline", milestone="M3")
-    with pytest.raises((ValueError, RuntimeError)):
-        await render_fn(tl, str(tmp_path / "empty.mp4"))
+    try:
+        res = await svc.render(tl, str(tmp_path / "empty.mp4"), width=640, height=360, fps=25)
+    except (ValueError, RuntimeError):
+        res = None
+    if res is not None:
+        assert res.success is False and bool(res.error)
 
 
 @pytest.mark.e2e_tier2
@@ -5497,37 +6867,76 @@ def test_F24_T2_02_style_bible_consistent_across_90s_15_scenes() -> None:
     sb_cls = _require_attr(sb_mod, "StyleBible", milestone="M3")
     bible = sb_cls.from_blueprint({"visual_theme_id": "editorial_dark_gold", "scene_count": 15})
     assert len(bible.palette) >= 2
+    bg_hex = bible.palette.get("background") or bible.palette.get("bg")
+    fg_hex = (
+        bible.palette.get("text")
+        or bible.palette.get("foreground")
+        or bible.palette.get("primary")
+    )
+    assert isinstance(bg_hex, str) and bg_hex.startswith("#")
+    assert isinstance(fg_hex, str) and fg_hex.startswith("#")
+    assert wcag_contrast_ratio(fg_hex, bg_hex) >= 4.5
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m3
 def test_F24_T2_03_bg_anim_allows_opaque_while_main_anim_stays_transparent() -> None:
     _require_module("clipwright.animation.style_bible", milestone="M3")
+    judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
+    eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
     tl = make_pure_animation_timeline(duration_sec=3.0)
     bg_mg = tl.tracks[0].clips[0].metadata["mg_def"]
     main_mg = tl.tracks[1].clips[0].metadata["mg_def"]
     assert bg_mg["elements"][0]["type"] == "bg"
     assert not any(e.get("type") == "bg" for e in main_mg["elements"])
+    assert eval_fn(mg_def=bg_mg, allow_opaque_background=True)["passed"] is True
+    assert eval_fn(mg_def=bg_mg, allow_opaque_background=False)["passed"] is False
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m3
-def test_F24_T2_04_fe_contract_empty_video_track_with_populated_anim_track_valid() -> None:
+async def test_F24_T2_04_fe_contract_empty_video_track_with_populated_anim_track_valid(
+    tmp_path: Path,
+) -> None:
     _require_module("clipwright.animation.style_bible", milestone="M3")
+    _require_ffmpeg()
     from clipwright.schema.timeline import ClipKind, Track
+    from clipwright.services.render import RenderService
 
-    tl = make_pure_animation_timeline(duration_sec=3.0)
+    tl = make_pure_animation_timeline(duration_sec=1.5)
     tl.tracks.insert(0, Track(id="v_empty", name="视频", kind=ClipKind.VIDEO, index=0, clips=[]))
     assert tl.tracks[0].clips == [] and tl.tracks[1].clips
+    svc = RenderService(work_dir=str(tmp_path / "wd_empty_v"))
+    out_mp4 = tmp_path / "empty_v_track.mp4"
+    res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=10, force_render=True)
+    assert res.success is True, res.error
+    assert probe_mp4(res.output_path or out_mp4)["video"] is not None
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m3
-def test_F24_T2_05_style_bible_bg_hex_propagates_to_render_color_source() -> None:
+async def test_F24_T2_05_style_bible_bg_hex_propagates_to_render_color_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sb_mod = _require_module("clipwright.animation.style_bible", milestone="M3")
     _require_attr(sb_mod, "StyleBible", milestone="M3")
-    tl = make_pure_animation_timeline(bg_color="#f5efe6", duration_sec=2.0)
+    _require_ffmpeg()
+    from clipwright.services.render import RenderService
+
+    tl = make_pure_animation_timeline(bg_color="#f5efe6", duration_sec=1.5)
     assert tl.metadata["style_bible"]["palette"]["background"] == "#f5efe6"
+    svc = RenderService(work_dir=str(tmp_path / "wd_paper"))
+    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    out_mp4 = tmp_path / "paper_bg.mp4"
+    res = await svc.render(tl, str(out_mp4), width=320, height=180, fps=10, force_render=True)
+    assert res.success is True, res.error
+    assert any("f5efe6" in " ".join(c).lower() for c in cmds)
+    frame = _extract_video_frame_pil(
+        Path(res.output_path or out_mp4), 0.75, tmp_path / "paper.png"
+    )
+    r, g, b = frame.getpixel((10, 10))
+    assert r > 220 and g > 215 and b > 205
 
 
 # ── Feature #25 Tier 2 [M4] ──────────────────────────────────────────────────
@@ -5549,15 +6958,76 @@ def test_F25_T2_01_normalized_box_rejects_out_of_range_coords() -> None:
 def test_F25_T2_02_registry_skips_unavailable_highest_priority_provider() -> None:
     sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
-    assert hasattr(reg, "resolve")
+    provider_abc = _require_attr(sb, "SubjectDetectorProvider", milestone="M4")
+
+    class _MockSubj(provider_abc):  # type: ignore[misc, valid-type]
+        def __init__(self, pid: str, prio: int, avail: bool) -> None:
+            self.provider_id = pid
+            self.display_name = pid
+            self.priority = prio
+            self.is_local = True
+            self.config_schema = {}
+            self._avail = avail
+
+        def is_available(self) -> bool:
+            return self._avail
+
+        async def detect_frames(self, frames: Any, hints: Any = None) -> list[Any]:
+            return []
+
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+        reg.register(_MockSubj("unavail_hi", 100, False), owner="test_f25_t2")
+        reg.register(_MockSubj("avail_lo", 50, True), owner="test_f25_t2")
+        chosen = reg.resolve()
+        assert chosen is not None and chosen.provider_id == "avail_lo"
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m4
 def test_F25_T2_03_subject_detector_registry_is_thread_safe() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
-    assert hasattr(reg, "_lock") or hasattr(reg, "resolve")
+    provider_abc = _require_attr(sb, "SubjectDetectorProvider", milestone="M4")
+
+    class _WorkerProv(provider_abc):  # type: ignore[misc, valid-type]
+        def __init__(self, idx: int) -> None:
+            self.provider_id = f"wp_{idx}"
+            self.display_name = f"wp_{idx}"
+            self.priority = idx
+            self.is_local = True
+            self.config_schema = {}
+
+        def is_available(self) -> bool:
+            return True
+
+        async def detect_frames(self, frames: Any, hints: Any = None) -> list[Any]:
+            return []
+
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+
+        def _job(i: int) -> Any:
+            reg.register(_WorkerProv(i), owner=f"test_f25_t3_{i}")
+            return reg.resolve()
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_job, range(24)))
+        assert all(r is not None for r in results)
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 @pytest.mark.e2e_tier2
@@ -5568,7 +7038,21 @@ def test_F25_T2_04_undeclared_subject_provider_rejected_by_contribution_registry
     kind_val = _require_attr(ContributionKind, "SUBJECT_DETECTOR_PROVIDER", milestone="M4")
     item = Contribution(kind=kind_val, id="undeclared_subj", object=object())
     assert item.key == "subject_detector_provider:undeclared_subj"
-    assert isinstance(ContributionRegistry._items, dict)
+
+    owner = "_test_undeclared_subj_plugin"
+    had_decl = owner in ContributionRegistry._declared
+    orig_decl = ContributionRegistry._declared.get(owner)
+    ContributionRegistry._declared[owner] = set()
+    try:
+        report = ContributionRegistry.register_many(owner, [item], dispatch=False)
+        assert not report.accepted and len(report.rejected) == 1
+        assert "undeclared_subj" in report.rejected[0][1]
+    finally:
+        if had_decl and orig_decl is not None:
+            ContributionRegistry._declared[owner] = orig_decl
+        else:
+            ContributionRegistry._declared.pop(owner, None)
+        ContributionRegistry.unregister_plugin(owner)
 
 
 @pytest.mark.e2e_tier2
@@ -5576,7 +7060,15 @@ def test_F25_T2_04_undeclared_subject_provider_rejected_by_contribution_registry
 def test_F25_T2_05_empty_subject_detector_registry_returns_none_cleanly() -> None:
     sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
-    assert reg.resolve() is None or isinstance(reg.resolve(), object)
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+        assert reg.resolve() is None
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 # ── Feature #26 Tier 2 [M4] ──────────────────────────────────────────────────
@@ -5603,11 +7095,50 @@ async def test_F26_T2_02_subject_detector_falls_back_to_vlm_on_cv_error(
     stub_llm: StubLLMRouter,
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
+    sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
-    tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
-    vid = synthetic_media.make_talking_head_video("th_fb.mp4", duration=2.0)
-    res = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
-    assert res.status == "success"
+    vlm_mod = _require_module("plugins.subject_provider_vlm.main", milestone="M4")
+    reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
+    provider_abc = _require_attr(sb, "SubjectDetectorProvider", milestone="M4")
+    vlm_cls = _require_attr(vlm_mod, "VlmSubjectDetectorProvider", milestone="M4")
+
+    class _CrashingCV(provider_abc):  # type: ignore[misc, valid-type]
+        provider_id = "cv_local"
+        display_name = "cv_local"
+        priority = 100
+        is_local = True
+        config_schema: dict[str, Any] = {}
+
+        def is_available(self) -> bool:
+            return True
+
+        async def detect_frames(self, frames: Any, hints: Any = None) -> list[Any]:
+            raise RuntimeError("simulated cv decode crash")
+
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+        reg.register(_CrashingCV(), owner="test_f26_cv_crash")
+        reg.register(vlm_cls(), owner="test_f26_vlm")
+        stub_llm.add_route(
+            lambda ctx: True,
+            lambda ctx: {
+                "subject_anchor": "left",
+                "boxes": [{"x": 0.08, "y": 0.15, "w": 0.28, "h": 0.55}],
+            },
+        )
+
+        tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
+        vid = synthetic_media.make_talking_head_video("th_fb.mp4", duration=2.0)
+        res = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
+        assert res.status == "success"
+        assert res.output.get("provider") == "vlm_vision"
+        assert len(stub_llm.calls) >= 1
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 @pytest.mark.e2e_tier2
@@ -5615,10 +7146,20 @@ async def test_F26_T2_02_subject_detector_falls_back_to_vlm_on_cv_error(
 async def test_F26_T2_03_zero_providers_returns_ok_available_false() -> None:
     sb = _require_module("clipwright.providers.subject_base", milestone="M4")
     sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
-    _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
-    tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
-    res = await tool.execute(video_path="any.mp4", start_sec=0.0, end_sec=1.0)
-    assert res.status == "success" and res.output.get("available") in (False, True)
+    reg = _require_attr(sb, "SubjectDetectorRegistry", milestone="M4")
+    saved = dict(getattr(reg, "_providers", {}))
+    try:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+        tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
+        res = await tool.execute(video_path="any.mp4", start_sec=0.0, end_sec=1.0)
+        assert res.status == "success"
+        assert res.output.get("available") is False
+        assert res.output.get("reason") == "no_subject_provider"
+    finally:
+        if hasattr(reg, "_providers"):
+            reg._providers.clear()
+            reg._providers.update(saved)
 
 
 @pytest.mark.e2e_tier2
@@ -5631,6 +7172,8 @@ async def test_F26_T2_04_empty_landscape_video_returns_anchor_none_full_safe_zon
     vid = synthetic_media.make_bg_video("landscape.mp4", duration=2.0)
     res = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
     assert res.status == "success"
+    assert res.output.get("subject_anchor") == "none"
+    assert res.output.get("recommended_avoid_boxes", []) == []
 
 
 @pytest.mark.e2e_tier2
@@ -5680,6 +7223,19 @@ def test_F27_T2_03_framing_avoid_boxes_prevent_face_occlusion() -> None:
     tl = make_talking_head_timeline(video_path="th.mp4", duration_sec=3.0)
     kfs = tl.tracks[0].clips[0].framing_keyframes
     assert all(float(k.get("scale", 1.0)) > 0 for k in kfs)
+    last_kf = kfs[-1]
+    scale = float(last_kf["scale"])
+    tx = float(last_kf["translate_x"])
+    speaker_box = (
+        max(0.0, 960.0 + tx * 1920.0 - 300.0 * scale),
+        180.0,
+        min(1920.0, 960.0 + tx * 1920.0 + 300.0 * scale),
+        860.0,
+    )
+    caption_box = (120.0, 910.0, 1800.0, 1040.0)
+    sidebar_box = (1020.0, 160.0, 1820.0, 860.0)
+    assert face_caption_overlap_ratio(speaker_box, caption_box) == 0.0
+    assert face_caption_overlap_ratio(speaker_box, sidebar_box) == 0.0
 
 
 @pytest.mark.e2e_tier2
@@ -5697,12 +7253,23 @@ def test_F27_T2_04_set_clip_framing_blocked_in_closeout_readonly_mode() -> None:
 
 @pytest.mark.e2e_tier2
 @pytest.mark.m4
-def test_F27_T2_05_fe_contract_undefined_or_empty_framing_keyframes_legacy_compatible() -> None:
+async def test_F27_T2_05_fe_contract_undefined_or_empty_framing_keyframes_legacy_compatible(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+) -> None:
     from clipwright.schema.timeline import Clip
+    from clipwright.services.render import RenderService
 
     _require_attr(Clip, "framing_keyframes", milestone="M4")
-    tl = make_sample_timeline(duration_sec=2.0)
+    _require_ffmpeg()
+    vid = synthetic_media.make_bg_video("legacy_no_kf.mp4", duration=1.5)
+    tl = make_sample_timeline(video_path=vid, duration_sec=1.5)
     assert tl.tracks[0].clips[0].framing_keyframes in (None, [])
+    svc = RenderService(work_dir=str(tmp_path / "wd_leg_kf"))
+    out_mp4 = tmp_path / "legacy_kf.mp4"
+    res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=10, force_render=True)
+    assert res.success is True, res.error
+    assert probe_mp4(res.output_path or out_mp4)["video"] is not None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -5798,9 +7365,10 @@ async def test_T3_02_brief_persona_style_interpreter_type_generation_no_hijack(
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m1
 def test_T3_03_repair_mg_json_to_mg_renderer_and_fastpath_parity(tmp_path: Path) -> None:
+    from PIL import Image
+
     from clipwright.animation import mg_fastpath
     from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
     from clipwright.animation.mg_renderer import MGRenderer
@@ -5832,10 +7400,10 @@ def test_T3_03_repair_mg_json_to_mg_renderer_and_fastpath_parity(tmp_path: Path)
     html = MGRenderer.render(fixed)
     assert "-webkit-text-stroke:2px #000000;" in html
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "text_stroke", milestone="M1")
-    render_fn = _require_attr(mg_fastpath, "render_mg_frames", milestone="M1")
-    frames = render_fn(fixed, out_dir=tmp_path / "t3_03_fp", fps=5.0)
-    assert frames
+    _require_fastpath_m1_expansion()
+    frames, _ = mg_fastpath.render_frames(fixed, tmp_path / "t3_03_fp", (640, 360), 5.0)
+    assert len(frames) == 10
+    assert Image.open(frames[-1]).convert("RGBA").getbbox() is not None
 
 
 @pytest.mark.e2e_tier3
@@ -6035,9 +7603,11 @@ async def test_T3_07_scene_graph_to_layout_solver_to_browser_pool_rgba(tmp_path:
     hf = tmp_path / "t3_07.html"
     hf.write_text(MGRenderer.render(mg_def, width=1280, height=720), encoding="utf-8")
     pool = _require_attr(bp_mod, "BrowserRenderPool", milestone="M1")()
-    frames = await pool.capture_frames(hf, [1.0], width=1280, height=720, transparent=True)
-    assert Image.open(frames[0]).convert("RGBA").getpixel((2, 2))[3] == 0
-    await pool.close()
+    try:
+        frames = await pool.capture_frames(hf, [1.0], width=1280, height=720, transparent=True)
+        assert Image.open(frames[0]).convert("RGBA").getpixel((2, 2))[3] == 0
+    finally:
+        await pool.close()
 
 
 @pytest.mark.e2e_tier3
@@ -6049,7 +7619,7 @@ def test_T3_08_scene_graph_12s_to_fastpath_multilayer_no_6s_cap() -> None:
     solver_mod = _require_module("clipwright.animation.layout_solver", milestone="M1")
     sg_cls = _require_attr(sg_mod, "AnimationSceneGraph", milestone="M1")
     solve_fn = _resolve_solver_fn(solver_mod)
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
+    _require_fastpath_m1_expansion()
 
     graph = sg_cls.model_validate(
         {
@@ -6091,7 +7661,10 @@ async def test_T3_09_frame_context_sample_feeds_avoid_boxes_to_layout_solver(
         }
     )
     mg_def = solve_fn(graph, width=640, height=360)
-    assert mg_def["elements"]
+    boxes = _extract_mg_element_boxes(mg_def)
+    assert boxes
+    caption_px = (0.0, 0.82 * 360.0, 640.0, 360.0)
+    assert all(boxes_intersection_area(b, caption_px) == 0.0 for b in boxes)
 
 
 @pytest.mark.e2e_tier3
@@ -6099,6 +7672,7 @@ async def test_T3_09_frame_context_sample_feeds_avoid_boxes_to_layout_solver(
 @pytest.mark.m3
 async def test_T3_10_10_scene_full_animation_browser_pool_and_render_2_passes(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_module("clipwright.animation.browser_pool", milestone="M1")
     _require_module("clipwright.animation.style_bible", milestone="M3")
@@ -6107,13 +7681,15 @@ async def test_T3_10_10_scene_full_animation_browser_pool_and_render_2_passes(
 
     tl = make_pure_animation_timeline(duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_t310"))
-    render_fn = _require_attr(svc, "render_timeline", milestone="M3")
-    out = await render_fn(tl, str(tmp_path / "t3_10.mp4"))
-    assert probe_mp4(out)["video"] is not None
+    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    out_mp4 = tmp_path / "t3_10.mp4"
+    res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=10, force_render=True)
+    assert res.success is True, res.error
+    assert probe_mp4(res.output_path or out_mp4)["video"] is not None
+    assert count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m1
 @pytest.mark.m3
 async def test_T3_11_pure_animation_2997_fps_bt709_bitrate_and_av_sync(
@@ -6127,28 +7703,54 @@ async def test_T3_11_pure_animation_2997_fps_bt709_bitrate_and_av_sync(
     wav = synthetic_media.make_audio_wav("t3_11.wav", duration=2.0)
     tl = make_pure_animation_timeline(audio_path=wav, fps=29.97, duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_t311"))
-    render_fn = _require_attr(svc, "render_timeline", milestone="M3")
-    out = await render_fn(tl, str(tmp_path / "t3_11.mp4"))
-    info = probe_mp4(out)
+    out_mp4 = tmp_path / "t3_11.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=640, height=360, fps=29.97,
+        audio_file_path=str(wav), force_render=True,
+    )
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    info = probe_mp4(target_mp4)
     assert info["color_space"] == "bt709"
     assert info["avg_frame_rate"] == "30000/1001"
-    assert abs(info["duration"] - 2.0) <= 0.1
+    assert_av_sync(target_mp4, max_diff=0.1)
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m2
 async def test_T3_12_visual_loop_capture_judge_revise_clears_failure_ledger(
-    stub_llm: StubLLMRouter,
+    tmp_path: Path,
 ) -> None:
+    from PIL import Image
+
     from clipwright.animation.agentic.contracts import Failure, Observation
     from clipwright.animation.agentic.ledger import FailureLedger
 
     _require_module("clipwright.tool.frame_context_tool", milestone="M2")
     judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
     eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
-    verdict = eval_fn(mg_def=make_valid_mg_v1(), texts=["escaped\\nfail"])
+
+    bright_png = tmp_path / "t3_12_bg.png"
+    Image.new("RGBA", (640, 360), (248, 249, 250, 255)).save(bright_png)
+    bad_mg = make_valid_mg_v1(width=640, height=360)
+    bad_mg["elements"] = [
+        {
+            "type": "text",
+            "content": "低对比文本",
+            "x": "center",
+            "y": "center",
+            "font_size": 56,
+            "font_color": "#ffffffff",
+            "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+        }
+    ]
+    verdict = eval_fn(mg_def=bad_mg, frame_paths=[str(bright_png)])
     assert verdict["passed"] is False
+
+    fixed_mg = copy.deepcopy(bad_mg)
+    fixed_mg["elements"][0]["font_color"] = "#0f172a"
+    verdict_fixed = eval_fn(mg_def=fixed_mg, frame_paths=[str(bright_png)])
+    assert verdict_fixed["passed"] is True
 
     ledger = FailureLedger()
     ledger.add(
@@ -6169,7 +7771,6 @@ async def test_T3_12_visual_loop_capture_judge_revise_clears_failure_ledger(
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m2
 def test_T3_13_persistent_defect_hits_2_round_cap_and_quality_blocks() -> None:
     from clipwright.animation.agentic.contracts import Failure, Observation
@@ -6179,7 +7780,7 @@ def test_T3_13_persistent_defect_hits_2_round_cap_and_quality_blocks() -> None:
     _require_module("clipwright.tool.frame_context_tool", milestone="M2")
     _require_module("plugins.visual_judge.judge", milestone="M2")
     max_rev = _require_attr(AnimationAgentRuntime, "MAX_REVISE_ROUNDS", milestone="M2")
-    assert int(max_rev) <= 2
+    assert 1 <= int(max_rev) <= 2
     ledger = FailureLedger()
     f = Failure("MG_VISUAL_BLOCKING", "layout", observed="persistent_overlap")
     ledger.add(
@@ -6196,15 +7797,29 @@ def test_T3_13_persistent_defect_hits_2_round_cap_and_quality_blocks() -> None:
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m2
-def test_T3_14_quality_agent_catches_ffffffff_over_bright_bg_under_persona() -> None:
+def test_T3_14_quality_agent_catches_ffffffff_over_bright_bg_under_persona(tmp_path: Path) -> None:
+    from PIL import Image
+
     _require_module("clipwright.tool.frame_context_tool", milestone="M2")
     judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
     eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
-    mg = make_valid_mg_v1()
-    mg["elements"][1]["font_color"] = "#ffffffff"
-    verdict = eval_fn(mg_def=mg, texts=["escaped\\nfail"])
+
+    bright_png = tmp_path / "t3_14_bg.png"
+    Image.new("RGBA", (640, 360), (248, 249, 250, 255)).save(bright_png)
+    mg = make_valid_mg_v1(width=640, height=360)
+    mg["elements"] = [
+        {
+            "type": "text",
+            "content": "高对比校验",
+            "x": "center",
+            "y": "center",
+            "font_size": 56,
+            "font_color": "#ffffffff",
+            "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+        }
+    ]
+    verdict = eval_fn(mg_def=mg, frame_paths=[str(bright_png)])
     assert verdict["passed"] is False
 
 
@@ -6212,52 +7827,109 @@ def test_T3_14_quality_agent_catches_ffffffff_over_bright_bg_under_persona() -> 
 @pytest.mark.m2
 def test_T3_15_explainer_audio_first_soft_orchestration_with_empty_candidates() -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
     from clipwright.services import stage_closure, stage_inputs
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    _require_attr(stage_inputs, "SOFT_ORCHESTRATION_ENABLED", milestone="M2")
+    _require_m2_soft_orchestration()
     hint = BUILTIN_TYPE_BUNDLES["explainer_animation"].stage_orchestration
     assert "material" in hint.optional_stages
-    assert stage_closure.validate_plan(["structure", "audio", "edit", "animation", "quality"]) == []
+    assert hint.recommended_order.index("audio") < hint.recommended_order.index("edit")
+    assert stage_closure.validate_plan(
+        ["structure", "audio", "edit", "animation", "quality"]
+    ) == []
+
+    task = SimpleNamespace(
+        id="t3_15_empty_cand",
+        request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
+    )
+    errs = stage_inputs.preflight("edit", task=task, board={"script_skeleton": {"scenes": []}})
+    assert errs == []
 
 
 @pytest.mark.e2e_tier3
 @pytest.mark.m2
 def test_T3_16_kichiku_edit_first_soft_orchestration_merges_without_clobber() -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
-    from clipwright.services import stage_closure, stage_merge
+    from clipwright.services import stage_closure, stage_merge, task_blackboard
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    _require_attr(stage_merge, "SOFT_ORCHESTRATION_MERGE", milestone="M2")
+    _require_m2_soft_orchestration()
     hint = BUILTIN_TYPE_BUNDLES["kichiku_fastcut"].stage_orchestration
     assert hint.recommended_order.index("edit") < hint.recommended_order.index("audio")
     assert stage_closure.validate_plan(
         ["structure", "material", "edit", "animation", "audio", "quality"]
     ) == []
 
+    tid = "t3_16_merge"
+    task_blackboard.clear(tid)
+    try:
+        tl = make_sample_timeline(duration_sec=2.0).model_dump()
+        w1, e1 = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
+        w2, e2 = stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
+        assert not e1 and not e2 and "timeline" in w1 and "timeline" in w2
+        kinds = [
+            t.get("kind")
+            for t in (task_blackboard.get(tid).get("timeline") or {}).get("tracks", [])
+        ]
+        assert "video" in kinds and "audio" in kinds
+    finally:
+        task_blackboard.clear(tid)
+
 
 @pytest.mark.e2e_tier3
 @pytest.mark.m2
-def test_T3_17_be_api_fe_stage_orchestration_roundtrip_into_kernel_prompt() -> None:
-    from clipwright.schema import creative_bundle
-    from clipwright.services import agent_kernel
-    from clipwright.services.blueprint_resolver import BlueprintResolver
+async def test_T3_17_be_api_fe_stage_orchestration_roundtrip_into_kernel_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
-    hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    fmt_fn = _require_attr(agent_kernel, "_format_orchestration_hint", milestone="M2")
-    eff = BlueprintResolver.resolve(
-        type_id="explainer_animation",
-        override_bundle=creative_bundle.CreativeBundle(
-            stage_orchestration=hint_cls(
-                recommended_order=["structure", "audio", "edit", "animation", "quality"],
-                optional_stages=["material"],
-                rationale="FE 编辑保存",
-            )
-        ),
-    )
-    assert "FE 编辑保存" in fmt_fn(eff.stage_orchestration)
+    from clipwright.api import type_maker
+    from clipwright.category.registry import CategoryRegistry
+    from clipwright.schema import creative_bundle
+    from clipwright.schema.task import Task, TaskRequest
+    from clipwright.services import agent_kernel, agent_loop
+
+    _require_m2_soft_orchestration()
+    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+
+    app = FastAPI()
+    app.include_router(type_maker.router)
+    orig_dir, orig_cov = type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR
+    type_maker._USER_TYPES_DIR = tmp_path / "ut"
+    type_maker._USER_COVERS_DIR = tmp_path / "uc"
+    tid = "t3_17_roundtrip_type"
+    seen_contexts: list[str] = []
+
+    async def _cap_driver(task: Task, *, context_text: str = "", **kw: Any) -> dict[str, Any]:
+        seen_contexts.append(context_text)
+        return {"status": "error", "error": "capture_stop", "tool_calls": 0, "rounds": 1}
+
+    monkeypatch.setattr(agent_loop, "tool_loop_available", lambda: (True, "ok"))
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/type-maker/create",
+            json={
+                "id": tid,
+                "name": "回环类型",
+                "bundle": {
+                    "stage_orchestration": {
+                        "recommended_order": ["structure", "audio", "edit", "animation", "quality"],
+                        "optional_stages": ["material"],
+                        "rationale": "FE 编辑保存",
+                    }
+                },
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+        task = Task(id="t3_17_task", request=TaskRequest(topic="orch", category_plugin_id=tid))
+        deps = agent_kernel.KernelDeps(driver=_cap_driver, checkpoint_dir=tmp_path / "ckpt")
+        await agent_kernel.AgentKernel(deps=deps).run(task)
+        assert seen_contexts and "FE 编辑保存" in seen_contexts[0]
+    finally:
+        CategoryRegistry._plugins.pop(tid, None)
+        type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR = orig_dir, orig_cov
 
 
 @pytest.mark.e2e_tier3
@@ -6268,27 +7940,39 @@ async def test_T3_18_pure_animation_3_layer_render_and_fe_contract_z_order(tmp_p
     _require_ffmpeg()
     from clipwright.services.render import RenderService
 
-    tl = make_pure_animation_timeline(duration_sec=2.0)
+    tl = make_pure_animation_timeline(bg_color="#0b132b", duration_sec=1.5)
     assert [t.metadata["layer"] for t in tl.tracks if t.kind == "animation"] == [
         "bg_anim", "main_anim", "accent_anim"
     ]
     svc = RenderService(work_dir=str(tmp_path / "wd_t318"))
-    render_fn = _require_attr(svc, "render_timeline", milestone="M3")
-    out = await render_fn(tl, str(tmp_path / "t3_18.mp4"))
-    assert probe_mp4(out)["video"] is not None
+    out_mp4 = tmp_path / "t3_18.mp4"
+    res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=10, force_render=True)
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    assert probe_mp4(target_mp4)["video"] is not None
+    mid = _extract_video_frame_pil(target_mp4, 0.8, tmp_path / "t318_mid.png")
+    assert mid.getpixel((320, 180)) != mid.getpixel((10, 10))
 
 
 @pytest.mark.e2e_tier3
 @pytest.mark.m2
 @pytest.mark.m3
 def test_T3_19_soft_orchestration_plus_pure_animation_style_bible() -> None:
+    from clipwright.animation.mg.validator import validate_mg_json
+
     sb_mod = _require_module("clipwright.animation.style_bible", milestone="M3")
     sb_cls = _require_attr(sb_mod, "StyleBible", milestone="M3")
-    from clipwright.schema import creative_bundle
+    _require_m2_soft_orchestration()
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
     bible = sb_cls.from_blueprint({"visual_theme_id": "warm_paper_handdrawn", "scene_count": 6})
     assert bible.palette
+    bg_hex = bible.palette.get("background") or "#f5efe6"
+    tl = make_pure_animation_timeline(bg_color=bg_hex, duration_sec=2.0)
+    assert tl.metadata["style_bible"]["palette"]["background"] == bg_hex
+    for tr in tl.tracks:
+        for cl in tr.clips:
+            ok, errs = validate_mg_json(cl.metadata["mg_def"], strict_endpoints=True)
+            assert ok, errs
 
 
 @pytest.mark.e2e_tier3
@@ -6301,7 +7985,7 @@ def test_T3_20_pure_animation_bg_anim_opaque_does_not_trip_visual_judge() -> Non
     tl = make_pure_animation_timeline(duration_sec=2.0)
     bg_mg = tl.tracks[0].clips[0].metadata["mg_def"]
     verdict = eval_fn(mg_def=bg_mg, allow_opaque_background=True)
-    assert verdict["verdict"] == "pass"
+    assert verdict["passed"] is True
 
 
 @pytest.mark.e2e_tier3
@@ -6309,27 +7993,51 @@ def test_T3_20_pure_animation_bg_anim_opaque_does_not_trip_visual_judge() -> Non
 async def test_T3_21_subject_provider_cv_disabled_falls_back_to_vlm(
     stub_llm: StubLLMRouter,
     synthetic_media: SyntheticMediaFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_module("clipwright.providers.subject_base", milestone="M4")
     sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
     _require_module("plugins.subject_provider_vlm.main", milestone="M4")
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    monkeypatch.setitem(sys.modules, "mediapipe", None)
+    stub_llm.add_route(
+        lambda ctx: True,
+        lambda ctx: {
+            "subject_anchor": "center",
+            "boxes": [{"x": 0.35, "y": 0.15, "w": 0.30, "h": 0.60}],
+        },
+    )
     tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
     vid = synthetic_media.make_talking_head_video("t3_21.mp4", duration=2.0)
-    res = await tool.execute(
-        video_path=str(vid), start_sec=0.0, end_sec=2.0, preferred_provider="vlm_vision"
-    )
+    res = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
     assert res.status == "success"
+    assert res.output.get("provider") == "vlm_vision"
+    assert len(stub_llm.calls) >= 1
 
 
 @pytest.mark.e2e_tier3
 @pytest.mark.m4
 def test_T3_22_providers_api_schema_matches_fe_providers_page_contract() -> None:
-    _require_module("plugins.subject_detector.main", milestone="M4")
-    from clipwright.api.providers import list_available_providers, list_provider_schemas
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
-    avail = list_available_providers()
-    schemas = list_provider_schemas(kind="subject_detector_provider")
-    assert isinstance(avail, dict) and isinstance(schemas, dict)
+    from clipwright.api import providers as providers_api
+
+    _require_module("plugins.subject_detector.main", milestone="M4")
+    app = FastAPI()
+    app.include_router(providers_api.router)
+    client = TestClient(app)
+
+    r_avail = client.get("/api/providers/available")
+    assert r_avail.status_code == 200, r_avail.text
+    avail = r_avail.json()
+    assert isinstance(avail, dict) and "subject_detector_provider" in avail
+
+    r_schemas = client.get("/api/providers/schemas?kind=subject_detector_provider")
+    assert r_schemas.status_code == 200, r_schemas.text
+    schemas = r_schemas.json()
+    assert isinstance(schemas, dict)
 
 
 @pytest.mark.e2e_tier3
@@ -6350,18 +8058,28 @@ async def test_T3_23_subject_detect_and_speech_beats_drive_layout_solver_zero_co
         video_path=str(vid), start_sec=0.0, end_sec=2.0
     )
     assert det.status == "success"
+    avoid = det.output.get("recommended_avoid_boxes", [])
+    assert avoid
     graph = _require_attr(sg_mod, "AnimationSceneGraph", milestone="M1").model_validate(
         {
             "mode": "talking_head",
             "duration_sec": 2.0,
             "layer": "main_anim",
-            "avoid_boxes": det.output.get("recommended_avoid_boxes", []),
+            "avoid_boxes": avoid,
             "beats": beats,
             "nodes": [{"kind": "bullet_list", "items": ["要点A", "要点B"]}],
         }
     )
     mg_def = _resolve_solver_fn(solver_mod)(graph, width=640, height=360)
-    assert mg_def["elements"]
+    el_boxes = _extract_mg_element_boxes(mg_def)
+    assert el_boxes
+    for b in el_boxes:
+        for av in avoid:
+            ax0 = float(av["x"]) * 640.0
+            ay0 = float(av["y"]) * 360.0
+            ax1 = ax0 + float(av["w"]) * 640.0
+            ay1 = ay0 + float(av["h"]) * 360.0
+            assert boxes_intersection_area(b, (ax0, ay0, ax1, ay1)) == 0.0
 
 
 @pytest.mark.e2e_tier3
@@ -6371,21 +8089,28 @@ async def test_T3_24_autonomous_set_clip_framing_pan_left_plus_cards_render(
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
     from clipwright.schema.timeline import Clip
+    from clipwright.services.render import RenderService
 
     _require_attr(Clip, "framing_keyframes", milestone="M4")
     _require_module("clipwright.tool.clip_framing_tool", milestone="M4")
     _require_ffmpeg()
-    from clipwright.services.render import RenderService
 
     vid = synthetic_media.make_talking_head_video("t3_24.mp4", duration=2.0, anchor="center")
     tl = make_talking_head_timeline(video_path=vid, duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_t324"))
-    out = await svc.render_timeline(tl, str(tmp_path / "t3_24.mp4"))
-    assert probe_mp4(out)["video"] is not None
+    out_mp4 = tmp_path / "t3_24.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=tl.width, height=tl.height, fps=15, force_render=True
+    )
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    assert probe_mp4(target_mp4)["video"] is not None
+    f_start = _extract_video_frame_pil(target_mp4, 0.1, tmp_path / "t324_s.png")
+    f_end = _extract_video_frame_pil(target_mp4, 1.8, tmp_path / "t324_e.png")
+    assert f_start.tobytes() != f_end.tobytes()
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m1
 @pytest.mark.m4
 def test_T3_25_fe_contract_multitrack_plus_framing_keyframes_json_parity() -> None:
@@ -6394,12 +8119,16 @@ def test_T3_25_fe_contract_multitrack_plus_framing_keyframes_json_parity() -> No
     _require_attr(Clip, "framing_keyframes", milestone="M4")
     tl = make_talking_head_timeline(video_path="th.mp4", duration_sec=3.0)
     dumped = tl.model_dump()
-    assert dumped["tracks"][0]["clips"][0]["framing_keyframes"]
+    kfs = dumped["tracks"][0]["clips"][0]["framing_keyframes"]
+    assert kfs
+    assert {"time_sec", "scale", "translate_x", "translate_y", "border_radius", "easing"}.issubset(
+        kfs[0].keys()
+    )
+    assert "time" not in kfs[0] and "x_offset" not in kfs[0]
     assert dumped["tracks"][1]["clips"][0]["metadata"]["layer"] == "main_anim"
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m1
 async def test_T3_26_batch_8_mixed_items_fastpath_and_chrome_isolation(
     tmp_path: Path,
@@ -6407,9 +8136,11 @@ async def test_T3_26_batch_8_mixed_items_fastpath_and_chrome_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.animation import mg_fastpath
+    from clipwright.services.capability_matrix import TIER_MAP
     from clipwright.tool.animation_batch import GenerateMGBatchTool
 
-    _require_dict_key({k: True for k in mg_fastpath._TEXT_KEYS}, "id", milestone="M1")
+    assert TIER_MAP == {}
+    _require_fastpath_m1_expansion()
     monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
 
     def _route(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -6434,9 +8165,12 @@ async def test_T3_26_batch_8_mixed_items_fastpath_and_chrome_isolation(
     )
     assert fp_hits >= 4
 
+    bench = make_fastpath_benchmark_suite()
+    bench_hits = sum(1 for item in bench if mg_fastpath.fastpath_eligible(item)[0])
+    assert bench_hits / len(bench) >= 0.40
+
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m2
 def test_T3_27_local_cjk_png_inlined_and_external_https_blocked(
     tmp_path: Path,
@@ -6444,8 +8178,9 @@ def test_T3_27_local_cjk_png_inlined_and_external_https_blocked(
 ) -> None:
     from clipwright.animation.mg_renderer import MGRenderer
 
+    _require_module("clipwright.tool.frame_context_tool", milestone="M2")
     judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
-    _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
+    eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
 
     png = synthetic_media.make_png("tmp.png")
     local_p = tmp_path / "产品 图.png"
@@ -6463,36 +8198,83 @@ def test_T3_27_local_cjk_png_inlined_and_external_https_blocked(
     }
     html_ok = MGRenderer.render(mg_ok, base_dir=tmp_path)
     assert "data:image/png;base64," in html_ok
-    assert MGRenderer._safe_image_src("https://evil.example/a.png") == ""
+
+    mg_ext = {
+        "animation_id": "ext_blocked",
+        "width": 640,
+        "height": 360,
+        "duration_sec": 2.0,
+        "elements": [
+            {
+                "type": "image",
+                "src": "https://evil.example/a.png",
+                "x": 10,
+                "y": 10,
+                "width": 64,
+                "height": 64,
+                "keyframes": [{"time": 0.0, "opacity": 1}, {"time": 2.0, "opacity": 1}],
+            }
+        ],
+    }
+    html_ext = MGRenderer.render(mg_ext, base_dir=tmp_path)
+    assert "https://evil.example" not in html_ext
+
+    verdict_ok = eval_fn(mg_def=mg_ok, frame_paths=[str(local_p)])
+    assert verdict_ok["passed"] is True
+    verdict_ext = eval_fn(mg_def=mg_ext)
+    assert verdict_ext["passed"] is False
 
 
 @pytest.mark.e2e_tier3
 @pytest.mark.m2
 @pytest.mark.m4
-def test_T3_28_talking_head_soft_orchestration_feeds_beats_and_subject_detect() -> None:
+async def test_T3_28_talking_head_soft_orchestration_feeds_beats_and_subject_detect(
+    synthetic_media: SyntheticMediaFactory,
+) -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    _require_module("plugins.subject_detector.main", milestone="M4")
-    _require_module("clipwright.animation.speech_beats", milestone="M4")
+    _require_m2_soft_orchestration()
+    sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
+    sb_mod = _require_module("clipwright.animation.speech_beats", milestone="M4")
+
     hint = BUILTIN_TYPE_BUNDLES["talking_head"].stage_orchestration
     assert hint.recommended_order.index("audio") < hint.recommended_order.index("animation")
 
+    vid = synthetic_media.make_talking_head_video("t3_28.mp4", duration=2.0, anchor="left")
+    tl = make_talking_head_timeline(video_path=vid, duration_sec=2.0)
+    tl.tracks[1].clips[0].metadata["words"] = [{"text": "重点", "start": 0.4, "end": 1.1}]
+    beats = _require_attr(sb_mod, "extract_speech_beats", milestone="M4")(tl)
+    det = await _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")().execute(
+        video_path=str(vid), start_sec=0.0, end_sec=2.0
+    )
+    assert det.status == "success" and det.output.get("subject_anchor") == "left"
+    assert beats is not None
+
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m2
 def test_T3_29_quality_redo_animation_closure_preserves_audio_and_video() -> None:
-    from clipwright.services import stage_closure
+    from clipwright.services import stage_closure, stage_merge, task_blackboard
 
-    _require_attr(stage_closure, "SOFT_ORCHESTRATION_CLOSURE", milestone="M2")
+    _require_m2_soft_orchestration()
     plan = stage_closure.replan_plan("animation")
     assert plan == ["animation"]
+    tid = "t3_29_replan"
+    task_blackboard.clear(tid)
+    try:
+        tl = make_sample_timeline(duration_sec=2.0).model_dump()
+        stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
+        stage_merge.merge("animation", {"timeline": tl}, task_id=tid)
+        kinds = {
+            t.get("kind")
+            for t in (task_blackboard.get(tid).get("timeline") or {}).get("tracks", [])
+        }
+        assert {"video", "audio"}.issubset(kinds)
+    finally:
+        task_blackboard.clear(tid)
 
 
 @pytest.mark.e2e_tier3
-@pytest.mark.m0
 @pytest.mark.m1
 @pytest.mark.m2
 def test_T3_30_v1_and_v2_mg_coexist_on_same_timeline_and_pass_validation() -> None:
@@ -6501,6 +8283,9 @@ def test_T3_30_v1_and_v2_mg_coexist_on_same_timeline_and_pass_validation() -> No
     from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
 
     _require_dict_key({t: True for t in validator.VALID_ELEMENT_TYPES}, "svg_path", milestone="M1")
+    judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
+    eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
+
     v1 = make_valid_mg_v1(duration_sec=2.0)
     v2 = make_valid_mg_v2(duration_sec=2.0)
     assert validator.validate_mg_json(v1, strict_endpoints=True)[0]
@@ -6530,6 +8315,8 @@ def test_T3_30_v1_and_v2_mg_coexist_on_same_timeline_and_pass_validation() -> No
         ],
     )
     assert len(tl.tracks[0].clips) == 2
+    assert eval_fn(mg_def=v1)["passed"] is True
+    assert eval_fn(mg_def=v2)["passed"] is True
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -6543,16 +8330,86 @@ async def test_T4_01_knowledge_longform_explainer_full_pipeline(
     tmp_path: Path,
     stub_llm: StubLLMRouter,
     synthetic_media: SyntheticMediaFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
+    from clipwright.schema.timeline import Clip, ClipKind, Track
+    from clipwright.services import stage_merge, task_blackboard
     from clipwright.services.capability_matrix import TIER_MAP
+    from clipwright.services.render import RenderService
+    from clipwright.tool.animation_batch import GenerateMGBatchTool
 
     assert TIER_MAP == {}
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_m2_soft_orchestration()
     _require_module("clipwright.schema.scene_graph", milestone="M1")
     _require_module("plugins.visual_judge.judge", milestone="M2")
+    _require_ffmpeg()
     assert "knowledge_longform" in BUILTIN_TYPE_BUNDLES
+
+    monkeypatch.setenv("CLIPWRIGHT_HF_LINT_GATE", "0")
+    stub_llm.add_route(
+        _is_mg_generation_ctx,
+        lambda ctx: _make_strong_mg_v1(
+            animation_id="kl_card", duration_sec=2.0, content="知识卡片"
+        ),
+    )
+    _install_mg_critique_ok(stub_llm)
+    batch = await GenerateMGBatchTool().execute(
+        items=[{"description": f"知识卡 {i}", "text_content": f"卡片 {i}"} for i in range(4)],
+        concurrency=2,
+        workspace_root=str(tmp_path),
+    )
+    assert batch.status == "success" and len(batch.output["items"]) == 4
+
+    tid = "t4_01_pipeline"
+    task_blackboard.clear(tid)
+    try:
+        vid = synthetic_media.make_bg_video("t4_01.mp4", duration=2.0)
+        wav = synthetic_media.make_audio_wav("t4_01.wav", duration=2.0)
+        tl = make_sample_timeline(video_path=vid, audio_path=wav, duration_sec=2.0)
+        tl.tracks.append(
+            Track(
+                id="mg_t401",
+                name="main_anim",
+                kind=ClipKind.ANIMATION,
+                index=2,
+                clips=[
+                    Clip(
+                        id="c_mg",
+                        kind=ClipKind.ANIMATION,
+                        asset_id="",
+                        track_id="mg_t401",
+                        start_sec=0.0,
+                        duration_sec=2.0,
+                        metadata={
+                            "layer": "main_anim",
+                            "mg_def": batch.output["items"][0]["mg_def"],
+                        },
+                    )
+                ],
+            )
+        )
+        tl_dict = tl.model_dump()
+        _, errs_a = stage_merge.merge("audio", {"timeline": tl_dict}, task_id=tid)
+        _, errs_e = stage_merge.merge("edit", {"timeline": tl_dict}, task_id=tid)
+        _, errs_m = stage_merge.merge("animation", {"timeline": tl_dict}, task_id=tid)
+        assert not errs_a and not errs_e and not errs_m
+
+        svc = RenderService(work_dir=str(tmp_path / "wd_t401"))
+        cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+        out_mp4 = tmp_path / "t4_01_out.mp4"
+        res = await svc.render(
+            tl, str(out_mp4), width=640, height=360, fps=15,
+            audio_file_path=str(wav), force_render=True,
+        )
+        assert res.success is True, res.error
+        target_mp4 = Path(res.output_path or out_mp4)
+        info = probe_mp4(target_mp4)
+        assert info["video"] is not None and info["has_audio"]
+        assert_av_sync(target_mp4, max_diff=0.1)
+        assert count_lossy_reencodes(cmds) <= 2
+    finally:
+        task_blackboard.clear(tid)
 
 
 @pytest.mark.e2e_tier4
@@ -6561,18 +8418,49 @@ async def test_T4_02_talking_head_centered_speaker_autonomous_split_screen(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
-    _require_module("plugins.subject_detector.main", milestone="M4")
-    _require_module("clipwright.tool.clip_framing_tool", milestone="M4")
+    sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
+    cf_mod = _require_module("clipwright.tool.clip_framing_tool", milestone="M4")
     _require_ffmpeg()
     from clipwright.services.render import RenderService
 
     vid = synthetic_media.make_talking_head_video("t4_02.mp4", duration=2.0, anchor="center")
     wav = synthetic_media.make_audio_wav("t4_02.wav", duration=2.0)
-    tl = make_talking_head_timeline(video_path=vid, audio_path=wav, duration_sec=2.0)
+    det = await _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")().execute(
+        video_path=str(vid), start_sec=0.0, end_sec=2.0
+    )
+    assert det.status == "success" and det.output.get("subject_anchor") == "center"
+
+    tl = make_talking_head_timeline(
+        video_path=vid, audio_path=wav, duration_sec=2.0, framing_keyframes=[]
+    )
+    pan = await _require_attr(cf_mod, "SetClipFramingTool", milestone="M4")().execute(
+        clip_id=tl.tracks[0].clips[0].id,
+        framing_keyframes=[
+            {
+                "time_sec": 0.0, "scale": 1.0, "translate_x": 0.0,
+                "translate_y": 0.0, "border_radius": 0.0, "easing": "ease_in_out",
+            },
+            {
+                "time_sec": 1.5, "scale": 0.65, "translate_x": -0.25,
+                "translate_y": 0.0, "border_radius": 16.0, "easing": "ease_in_out",
+            },
+        ],
+        timeline=tl.model_dump(),
+    )
+    assert pan.status.value == "success"
+    tl.tracks[0].clips[0].framing_keyframes = pan.data["framing_keyframes"]
+
     svc = RenderService(work_dir=str(tmp_path / "wd_t402"))
-    out = await svc.render_timeline(tl, str(tmp_path / "t4_02_out.mp4"))
-    info = probe_mp4(out)
+    out_mp4 = tmp_path / "t4_02_out.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=tl.width, height=tl.height, fps=15,
+        audio_file_path=str(wav), force_render=True,
+    )
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    info = probe_mp4(target_mp4)
     assert info["color_space"] == "bt709" and info["has_audio"]
+    assert_av_sync(target_mp4, max_diff=0.1)
 
 
 @pytest.mark.e2e_tier4
@@ -6580,12 +8468,35 @@ async def test_T4_02_talking_head_centered_speaker_autonomous_split_screen(
 async def test_T4_03_talking_head_off_center_speaker_sidebar_companion(
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
+    sg_mod = _require_module("clipwright.schema.scene_graph", milestone="M1")
+    solver_mod = _require_module("clipwright.animation.layout_solver", milestone="M1")
     sd_mod = _require_module("plugins.subject_detector.main", milestone="M4")
+
     vid = synthetic_media.make_talking_head_video("t4_03.mp4", duration=2.0, anchor="left")
     tool = _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")()
     res = await tool.execute(video_path=str(vid), start_sec=0.0, end_sec=2.0)
     assert res.status == "success"
     assert res.output.get("subject_anchor") == "left"
+    avoid = res.output.get("recommended_avoid_boxes", [])
+    assert avoid
+
+    graph = _require_attr(sg_mod, "AnimationSceneGraph", milestone="M1").model_validate(
+        {
+            "mode": "talking_head",
+            "duration_sec": 2.0,
+            "layer": "main_anim",
+            "avoid_boxes": avoid,
+            "nodes": [{"kind": "bullet_list", "items": ["侧边论点1", "侧边论点2"]}],
+        }
+    )
+    mg_def = _resolve_solver_fn(solver_mod)(graph, width=1280, height=720)
+    for box in _extract_mg_element_boxes(mg_def):
+        for av in avoid:
+            ax0 = float(av["x"]) * 1280.0
+            ay0 = float(av["y"]) * 720.0
+            ax1 = ax0 + float(av["w"]) * 1280.0
+            ay1 = ay0 + float(av["h"]) * 720.0
+            assert boxes_intersection_area(box, (ax0, ay0, ax1, ay1)) == 0.0
 
 
 @pytest.mark.e2e_tier4
@@ -6593,6 +8504,7 @@ async def test_T4_03_talking_head_off_center_speaker_sidebar_companion(
 async def test_T4_04_pure_animation_explainer_zero_footage_full_render(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_module("clipwright.animation.style_bible", milestone="M3")
     _require_ffmpeg()
@@ -6601,10 +8513,17 @@ async def test_T4_04_pure_animation_explainer_zero_footage_full_render(
     wav = synthetic_media.make_audio_wav("t4_04.wav", duration=2.0)
     tl = make_pure_animation_timeline(audio_path=wav, duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_t404"))
-    render_fn = _require_attr(svc, "render_timeline", milestone="M3")
-    out = await render_fn(tl, str(tmp_path / "t4_04_out.mp4"))
-    info = probe_mp4(out)
+    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    out_mp4 = tmp_path / "t4_04_out.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=640, height=360, fps=15, audio_file_path=str(wav), force_render=True
+    )
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    info = probe_mp4(target_mp4)
     assert info["video"] is not None and info["has_audio"] and info["color_space"] == "bt709"
+    assert_av_sync(target_mp4, max_diff=0.1)
+    assert count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier4
@@ -6618,28 +8537,15 @@ def test_T4_05_pure_animation_longform_20_plus_scenes_fastpath_and_style_bible()
         {"visual_theme_id": "warm_paper_handdrawn", "scene_count": 20}
     )
     assert bible.palette
-    fp_mg = {
-        "animation_id": "fp_v1_ok",
-        "width": 1920,
-        "height": 1080,
-        "duration_sec": 3.0,
-        "elements": [
-            {
-                "type": "text",
-                "content": "快路径兼容",
-                "x": "center",
-                "y": "center",
-                "font_size": 64,
-                "font_color": "#ffffff",
-                "keyframes": [
-                    {"time": 0.0, "opacity": 0.0},
-                    {"time": 1.0, "opacity": 1.0},
-                    {"time": 3.0, "opacity": 1.0},
-                ],
-            }
-        ],
-    }
-    assert mg_fastpath.fastpath_eligible(fp_mg)[0] is True
+    bg_hex = bible.palette.get("background") or "#f5efe6"
+    fg_hex = bible.palette.get("text") or bible.palette.get("foreground") or "#1e293b"
+    assert "#111111" not in str(bible.palette).lower()
+    assert wcag_contrast_ratio(fg_hex, bg_hex) >= 4.5
+
+    scenes = make_fastpath_benchmark_suite() * 2  # 20 varied scenes across v1 and v2
+    assert len(scenes) >= 20
+    eligible_cnt = sum(1 for item in scenes if mg_fastpath.fastpath_eligible(item)[0])
+    assert eligible_cnt / len(scenes) >= 0.40
 
 
 @pytest.mark.e2e_tier4
@@ -6653,29 +8559,48 @@ def test_T4_06_digital_hardware_review_charts_counters_local_pngs(
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
 
     _require_dict_key({t: True for t in validator.VALID_ELEMENT_TYPES}, "counter", milestone="M1")
-    _require_module("plugins.visual_judge.judge", milestone="M2")
+    judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
+    eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
     assert "digital_review" in BUILTIN_TYPE_BUNDLES
 
     png = synthetic_media.make_png("tmp_hw.png")
-    (tmp_path / "chip photo.png").write_bytes(png.read_bytes())
+    local_p = tmp_path / "chip photo.png"
+    local_p.write_bytes(png.read_bytes())
     mg = make_valid_mg_v2()
     mg["elements"].append(
         {"type": "image", "src": "chip%20photo.png", "x": 100, "y": 500, "width": 80, "height": 80,
          "keyframes": [{"time": 0.0, "opacity": 1}, {"time": 4.0, "opacity": 1}]}
     )
+    ok, errs = validator.validate_mg_json(mg, strict_endpoints=True)
+    assert ok, errs
     html = MGRenderer.render(mg, base_dir=tmp_path)
     assert "data:image/png;base64," in html and "#4f8cff" not in html.lower()
+    assert eval_fn(mg_def=mg, frame_paths=[str(local_p)])["passed"] is True
 
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
 def test_T4_07_lyric_mv_beat_sync_edit_first_soft_orchestration() -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
+    from clipwright.services import stage_merge, task_blackboard
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_m2_soft_orchestration()
     hint = BUILTIN_TYPE_BUNDLES["lyric_mv"].stage_orchestration
     assert hint.recommended_order.index("edit") < hint.recommended_order.index("audio")
+    tid = "t4_07_lyric"
+    task_blackboard.clear(tid)
+    try:
+        tl = make_sample_timeline(duration_sec=2.0).model_dump()
+        w1, e1 = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
+        w2, e2 = stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
+        assert not e1 and not e2 and "timeline" in w1 and "timeline" in w2
+        kinds = {
+            t.get("kind")
+            for t in (task_blackboard.get(tid).get("timeline") or {}).get("tracks", [])
+        }
+        assert {"video", "audio"}.issubset(kinds)
+    finally:
+        task_blackboard.clear(tid)
 
 
 @pytest.mark.e2e_tier4
@@ -6683,77 +8608,227 @@ def test_T4_07_lyric_mv_beat_sync_edit_first_soft_orchestration() -> None:
 async def test_T4_08_shortform_9_16_vertical_broll_and_kinetic_hook(
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
+    sg_mod = _require_module("clipwright.schema.scene_graph", milestone="M1")
+    solver_mod = _require_module("clipwright.animation.layout_solver", milestone="M1")
     fc_mod = _require_module("clipwright.tool.frame_context_tool", milestone="M2")
-    _require_module("clipwright.animation.layout_solver", milestone="M1")
+
     vid = synthetic_media.make_bg_video("t4_08_vert.mp4", duration=2.0, size=(360, 640))
     res = await _require_attr(fc_mod, "FrameContextSampleTool", milestone="M2")().execute(
         video_path=str(vid), start_sec=0.0, end_sec=2.0
     )
     assert res.status == "success"
 
+    graph = _require_attr(sg_mod, "AnimationSceneGraph", milestone="M1").model_validate(
+        {
+            "mode": "overlay",
+            "duration_sec": 2.0,
+            "layer": "main_anim",
+            "nodes": [{"kind": "kinetic_headline", "title": "竖屏爆款标题"}],
+        }
+    )
+    mg_def = _resolve_solver_fn(solver_mod)(graph, width=1080, height=1920)
+    boxes = _extract_mg_element_boxes(mg_def)
+    assert boxes
+    for _, y0, _, y1 in boxes:
+        assert y0 >= 0.08 * 1920.0 and y1 <= 0.88 * 1920.0
+
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
 def test_T4_09_kichiku_fastcut_short_clips_no_dedup_poison_and_fastpath() -> None:
+    from clipwright.animation import mg_fastpath
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
+    from clipwright.services import stage_merge, task_blackboard
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_m2_soft_orchestration()
     assert "kichiku_fastcut" in BUILTIN_TYPE_BUNDLES
+    tl = make_sample_timeline(duration_sec=3.0)
+    # 6 repeated rapid cuts reusing the same asset must not be deduplicated away.
+    base_clip = tl.tracks[0].clips[0]
+    tl.tracks[0].clips = [
+        base_clip.model_copy(update={"id": f"kf_{i}", "start_sec": i * 0.5, "duration_sec": 0.5})
+        for i in range(6)
+    ]
+    tid = "t4_09_kichiku"
+    task_blackboard.clear(tid)
+    try:
+        written, errs = stage_merge.merge("edit", {"timeline": tl.model_dump()}, task_id=tid)
+        assert not errs and "timeline" in written
+        merged_clips = task_blackboard.get(tid)["timeline"]["tracks"][0]["clips"]
+        assert len(merged_clips) == 6
+    finally:
+        task_blackboard.clear(tid)
+
+    assert mg_fastpath.fastpath_eligible(make_valid_mg_v1(duration_sec=1.0))[0] is True
 
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
-def test_T4_10_news_commentary_2997_fps_and_quote_callout() -> None:
-    from clipwright.category.registry import CategoryRegistry
-    from clipwright.schema import creative_bundle
+async def test_T4_10_news_commentary_2997_fps_and_quote_callout(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+) -> None:
+    from clipwright.services.render import RenderService
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    _require_module("plugins.visual_judge.judge", milestone="M2")
-    assert isinstance(CategoryRegistry._plugins, dict)
+    _require_m2_soft_orchestration()
+    judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
+    eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
+    _require_ffmpeg()
+
+    bundles = _load_all_12_official_bundles(tmp_path)
+    assert "news_category" in bundles
+
+    vid = synthetic_media.make_bg_video("t4_10.mp4", duration=2.0)
+    wav = synthetic_media.make_audio_wav("t4_10.wav", duration=2.0)
+    tl = make_sample_timeline(video_path=vid, audio_path=wav, fps=29.97, duration_sec=2.0)
+    svc = RenderService(work_dir=str(tmp_path / "wd_t410"))
+    out_mp4 = tmp_path / "t4_10.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=640, height=360, fps=29.97,
+        audio_file_path=str(wav), force_render=True,
+    )
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    assert probe_mp4(target_mp4)["avg_frame_rate"] == "30000/1001"
+    assert_av_sync(target_mp4, max_diff=0.1)
+
+    quote_mg = _make_strong_mg_v1(
+        animation_id="news_quote", duration_sec=2.0, content="新闻引用要点"
+    )
+    assert eval_fn(mg_def=quote_mg)["passed"] is True
 
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
-def test_T4_11_software_tutorial_ide_recording_dark_light_adaptation() -> None:
-    from clipwright.schema import creative_bundle
+async def test_T4_11_software_tutorial_ide_recording_dark_light_adaptation(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+) -> None:
+    from PIL import Image
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    _require_module("clipwright.tool.frame_context_tool", milestone="M2")
-    _require_module("clipwright.animation.speech_beats", milestone="M4")
+    _require_m2_soft_orchestration()
+    fc_mod = _require_module("clipwright.tool.frame_context_tool", milestone="M2")
+    judge_mod = _require_module("plugins.visual_judge.judge", milestone="M2")
+    sb_mod = _require_module("clipwright.animation.speech_beats", milestone="M4")
+    eval_fn = _require_attr(judge_mod, "evaluate_visual_rules", milestone="M2")
+
+    bundles = _load_all_12_official_bundles(tmp_path)
+    assert "tutorial_category" in bundles
+
+    vid = synthetic_media.make_bg_video("t4_11_ide.mp4", duration=2.0)
+    ctx_res = await _require_attr(fc_mod, "FrameContextSampleTool", milestone="M2")().execute(
+        video_path=str(vid), start_sec=0.0, end_sec=2.0
+    )
+    assert ctx_res.status == "success"
+
+    light_ide = tmp_path / "ide_light.png"
+    Image.new("RGBA", (640, 360), (248, 249, 250, 255)).save(light_ide)
+    light_txt_mg = {
+        "animation_id": "ide_bad_contrast",
+        "width": 640,
+        "height": 360,
+        "duration_sec": 2.0,
+        "elements": [
+            {"type": "text", "content": "提示词", "x": "center", "y": "center",
+             "font_size": 48, "font_color": "#ffffffff",
+             "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 2.0, "opacity": 1.0}]}
+        ],
+    }
+    assert wcag_contrast_ratio("#ffffffff", "#f8f9fa") < 4.5
+    assert eval_fn(mg_def=light_txt_mg, frame_paths=[str(light_ide)])["passed"] is False
+
+    adapted_mg = copy.deepcopy(light_txt_mg)
+    adapted_mg["elements"][0]["font_color"] = "#0f172a"
+    assert wcag_contrast_ratio("#0f172a", "#f8f9fa") >= 4.5
+    assert eval_fn(mg_def=adapted_mg, frame_paths=[str(light_ide)])["passed"] is True
+
+    tl = make_talking_head_timeline(video_path=vid, duration_sec=2.0)
+    tl.tracks[1].clips[0].metadata["words"] = [{"text": "Ctrl+S", "start": 0.5, "end": 1.1}]
+    beats = _require_attr(sb_mod, "extract_speech_beats", milestone="M4")(tl)
+    assert beats is not None
 
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
-def test_T4_12_gaming_highlight_hud_corner_safe_zones() -> None:
-    from clipwright.schema import creative_bundle
+def test_T4_12_gaming_highlight_hud_corner_safe_zones(tmp_path: Path) -> None:
+    _require_m2_soft_orchestration()
+    sg_mod = _require_module("clipwright.schema.scene_graph", milestone="M1")
+    solver_mod = _require_module("clipwright.animation.layout_solver", milestone="M1")
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    _require_module("clipwright.animation.layout_solver", milestone="M1")
+    bundles = _load_all_12_official_bundles(tmp_path)
+    assert "gaming_category" in bundles
+
+    hud_corners = [
+        {"x": 0.0, "y": 0.0, "w": 0.25, "h": 0.22, "label": "hud_tl"},
+        {"x": 0.75, "y": 0.0, "w": 0.25, "h": 0.22, "label": "hud_tr"},
+    ]
+    graph = _require_attr(sg_mod, "AnimationSceneGraph", milestone="M1").model_validate(
+        {
+            "mode": "overlay",
+            "duration_sec": 2.0,
+            "layer": "main_anim",
+            "avoid_boxes": hud_corners,
+            "nodes": [{"kind": "kinetic_headline", "title": "五杀高光"}],
+        }
+    )
+    mg_def = _resolve_solver_fn(solver_mod)(graph, width=1280, height=720)
+    el_boxes = _extract_mg_element_boxes(mg_def)
+    assert el_boxes
+    for b in el_boxes:
+        for hud in hud_corners:
+            hx0 = hud["x"] * 1280.0
+            hy0 = hud["y"] * 720.0
+            hx1 = hx0 + hud["w"] * 1280.0
+            hy1 = hy0 + hud["h"] * 720.0
+            assert boxes_intersection_area(b, (hx0, hy0, hx1, hy1)) == 0.0
 
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
-def test_T4_13_cinematic_story_2_clip_xfade_and_amber_noir_theme() -> None:
+async def test_T4_13_cinematic_story_2_clip_xfade_and_amber_noir_theme(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+) -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
+    from clipwright.schema.timeline import Clip, ClipKind
+    from clipwright.services.render import RenderService
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_m2_soft_orchestration()
+    _require_ffmpeg()
     assert BUILTIN_TYPE_BUNDLES["cinematic_story"].visual_theme_id == "cinema_amber_noir"
 
+    v1 = synthetic_media.make_bg_video("cin1.mp4", duration=2.0)
+    v2 = synthetic_media.make_bg_video("cin2.mp4", duration=2.0)
+    tl = make_sample_timeline(video_path=v1, duration_sec=3.5)
+    tl.tracks[0].clips = [
+        Clip(id="c1", kind=ClipKind.VIDEO, asset_id="cin1", track_id=tl.tracks[0].id,
+             start_sec=0.0, duration_sec=2.0, source_path=str(v1)),
+        Clip(id="c2", kind=ClipKind.VIDEO, asset_id="cin2", track_id=tl.tracks[0].id,
+             start_sec=2.0, duration_sec=2.0, source_path=str(v2),
+             transition_in="dissolve", transition_duration_sec=0.5),
+    ]
+    svc = RenderService(work_dir=str(tmp_path / "wd_t413"))
+    out_mp4 = tmp_path / "t4_13_cin.mp4"
+    res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=15, force_render=True)
+    assert res.success is True, res.error
+    info = probe_mp4(res.output_path or out_mp4)
+    assert info["video"] is not None and 3.0 <= info["duration"] <= 3.9
+
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m2
-def test_T4_14_vlog_daily_uploaded_dubbing_and_cjk_filenames(
+async def test_T4_14_vlog_daily_uploaded_dubbing_and_cjk_filenames(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
     from clipwright.animation.mg_renderer import MGRenderer
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema import creative_bundle
+    from clipwright.services.render import RenderService
 
-    _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_m2_soft_orchestration()
+    _require_ffmpeg()
     assert "vlog_daily" in BUILTIN_TYPE_BUNDLES
+
     png = synthetic_media.make_png("tmp_vlog.png")
     (tmp_path / "旅行 照片.png").write_bytes(png.read_bytes())
     mg = {
@@ -6767,6 +8842,19 @@ def test_T4_14_vlog_daily_uploaded_dubbing_and_cjk_filenames(
         ],
     }
     assert "data:image/png;base64," in MGRenderer.render(mg, base_dir=tmp_path)
+
+    vid = synthetic_media.make_bg_video("vlog_clip.mp4", duration=2.0)
+    dub = synthetic_media.make_audio_wav("配音 音轨.wav", duration=2.0)
+    tl = make_sample_timeline(video_path=vid, audio_path=dub, duration_sec=2.0)
+    svc = RenderService(work_dir=str(tmp_path / "wd_t414"))
+    out_mp4 = tmp_path / "vlog_out.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=640, height=360, fps=15, audio_file_path=str(dub), force_render=True
+    )
+    assert res.success is True, res.error
+    target_mp4 = Path(res.output_path or out_mp4)
+    assert probe_mp4(target_mp4)["has_audio"]
+    assert_av_sync(target_mp4, max_diff=0.1)
 
 
 @pytest.mark.e2e_tier4
@@ -6785,30 +8873,67 @@ async def test_T4_15_vlm_only_talking_head_fallback_when_local_cv_absent(
     monkeypatch.setitem(sys.modules, "mediapipe", None)
     cv_prov = _require_attr(cv_mod, "CvSubjectDetectorProvider", milestone="M4")()
     assert cv_prov.is_available() is False
+
+    stub_llm.add_route(
+        lambda ctx: True,
+        lambda ctx: {
+            "subject_anchor": "center",
+            "boxes": [{"x": 0.35, "y": 0.15, "w": 0.30, "h": 0.55}],
+        },
+    )
     vid = synthetic_media.make_talking_head_video("t4_15.mp4", duration=2.0)
     res = await _require_attr(sd_mod, "FrameSubjectDetectTool", milestone="M4")().execute(
         video_path=str(vid), start_sec=0.0, end_sec=2.0
     )
     assert res.status == "success"
+    assert res.output.get("provider") == "vlm_vision"
+    assert len(stub_llm.calls) >= 1
 
 
 @pytest.mark.e2e_tier4
 @pytest.mark.m4
-def test_T4_16_fullstack_custom_video_type_roundtrip_contract() -> None:
-    from clipwright.schema import creative_bundle
+def test_T4_16_fullstack_custom_video_type_roundtrip_contract(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from clipwright.api import type_maker
+    from clipwright.category.registry import CategoryRegistry
     from clipwright.services.blueprint_resolver import BlueprintResolver
     from clipwright.services.capability_matrix import TIER_MAP
 
     assert TIER_MAP == {}
-    hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
+    _require_m2_soft_orchestration()
     _require_module("plugins.subject_detector.main", milestone="M4")
-    eff = BlueprintResolver.resolve(
-        type_id="explainer_animation",
-        override_bundle=creative_bundle.CreativeBundle(
-            stage_orchestration=hint_cls(
-                recommended_order=["structure", "audio", "edit", "animation", "quality"],
-                optional_stages=["material"],
-            )
-        ),
-    )
-    assert eff.stage_orchestration.recommended_order
+
+    app = FastAPI()
+    app.include_router(type_maker.router)
+    orig_dir, orig_cov = type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR
+    type_maker._USER_TYPES_DIR = tmp_path / "ut"
+    type_maker._USER_COVERS_DIR = tmp_path / "uc"
+    tid = "fullstack_custom_t416"
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/type-maker/create",
+            json={
+                "id": tid,
+                "name": "全栈自定义类型",
+                "bundle": {
+                    "stage_orchestration": {
+                        "recommended_order": ["structure", "audio", "edit", "animation", "quality"],
+                        "optional_stages": ["material"],
+                        "rationale": "全栈闭环",
+                    }
+                },
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        got = client.get(f"/api/type-maker/{tid}")
+        assert got.status_code == 200
+        eff = BlueprintResolver.resolve(type_id=tid)
+        assert eff.stage_orchestration.recommended_order == [
+            "structure", "audio", "edit", "animation", "quality"
+        ]
+    finally:
+        CategoryRegistry._plugins.pop(tid, None)
+        type_maker._USER_TYPES_DIR, type_maker._USER_COVERS_DIR = orig_dir, orig_cov
