@@ -1450,25 +1450,49 @@ class StructureAgent(BaseAgent[StructureInput, StructureOutput]):
                 break
             out_parts.append(desc[pos:m.start()])
             tail = desc[m.end():]
-            # 检查标记后是否紧跟多行 JSON（如 mg_dynamic:{...}）
-            name_sep = re.match(r"([^：:—:\s【\r\n]+)(?:[ \t]*[：:—\-:][ \t]*)?", tail)
+            # 检查标记后是否紧跟名称 + 可选分隔符 + JSON 或参数
+            name_sep = re.match(
+                r"([^：:—\-:\s【\r\n，。；、！？,.;!?]+)(?:[ \t]*([：:—\-:])[ \t]*)?",
+                tail,
+            )
             stripped_end = m.end()
             if name_sep:
+                has_sep = bool(name_sep.group(2))
                 after_sep_start = m.end() + name_sep.end()
                 after_sep = desc[after_sep_start:]
-                if after_sep.startswith("{"):
-                    try:
-                        _, json_end = decoder.raw_decode(after_sep)
-                        stripped_end = after_sep_start + json_end
-                    except Exception:
-                        nl = desc.find("\n", m.end())
-                        stripped_end = nl if nl != -1 else len(desc)
+                if has_sep:
+                    json_offset = 0
+                    if name_sep.group(2) in (":", "："):
+                        nl_json = re.match(r"^\r?\n[ \t]*\{", after_sep)
+                        if nl_json:
+                            json_offset = nl_json.end() - 1
+                    json_tail = after_sep[json_offset:]
+                    if json_tail.startswith("{"):
+                        try:
+                            _, json_end = decoder.raw_decode(json_tail)
+                            stripped_end = after_sep_start + json_offset + json_end
+                        except Exception:
+                            bound_candidates = []
+                            nt = tag_re.search(json_tail)
+                            if nt:
+                                bound_candidates.append(nt.start())
+                            nl = json_tail.find("\n")
+                            if nl != -1:
+                                bound_candidates.append(nl)
+                            end_idx = min(bound_candidates) if bound_candidates else len(json_tail)
+                            stripped_end = after_sep_start + json_offset + end_idx
+                    else:
+                        bound_candidates = []
+                        nt = tag_re.search(after_sep)
+                        if nt:
+                            bound_candidates.append(nt.start())
+                        nl = after_sep.find("\n")
+                        if nl != -1:
+                            bound_candidates.append(nl)
+                        end_idx = min(bound_candidates) if bound_candidates else len(after_sep)
+                        stripped_end = after_sep_start + end_idx
                 else:
-                    nl = desc.find("\n", m.end())
-                    stripped_end = nl if nl != -1 else len(desc)
-            else:
-                nl = desc.find("\n", m.end())
-                stripped_end = nl if nl != -1 else len(desc)
+                    stripped_end = after_sep_start
             pos = stripped_end
 
         stripped = re.sub(r"[ \t]+", " ", "".join(out_parts)).strip()
