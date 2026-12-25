@@ -61,7 +61,12 @@ function collect(el){
   return out;
 }
 var specs=scopes.map(function(el){
-  return {el:el,start:parseFloat(el.getAttribute('data-start'))||0,anims:collect(el)};
+  return {
+    el:el,
+    start:parseFloat(el.getAttribute('data-start'))||0,
+    dur:parseFloat(el.getAttribute('data-duration'))||0,
+    anims:collect(el)
+  };
 });
 function settle(el,localMs){
   // WAAPI 不可用时的确定性回退：按 data-anim-dur 线性淡入
@@ -73,7 +78,12 @@ function seek(t){
   var time=(typeof t==='number'&&isFinite(t))?t:0;
   for(var i=0;i<specs.length;i++){
     var s=specs[i];
+    var isHf=s.el.classList?s.el.classList.contains('hf-el'):false;
+    var fullSpanMg=!isHf&&s.start===0&&total>0&&Math.abs(s.dur-total)<=0.02;
+    var outOfWin=time<s.start||(s.dur>0&&(fullSpanMg?time>s.start+s.dur+1e-6:time>=s.start+s.dur));
+    s.el.style.visibility=outOfWin?'hidden':'';
     var localMs=Math.max(0,(time-s.start)*1000);
+    if(s.dur>0){localMs=Math.min(localMs,s.dur*1000);}
     if(!s.anims.length){s.anims=collect(s.el);}
     if(s.anims.length){
       for(var j=0;j<s.anims.length;j++){
