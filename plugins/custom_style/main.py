@@ -21,6 +21,14 @@ from clipwright.plugins.base import StyleInterpreterPlugin
 from clipwright.plugins.contribution import Contribution, ContributionKind
 
 
+_CUSTOM_PRESETS = {
+    "custom_style",
+    "custom_tech",
+    "custom_warm",
+    "custom_academic",
+}
+
+
 class CustomStylePlugin(StyleInterpreterPlugin):
     """完全自定义的风格解释器插件。
 
@@ -51,18 +59,48 @@ class CustomStylePlugin(StyleInterpreterPlugin):
         visual_config: dict[str, Any],
         persona_context: dict[str, Any],
     ) -> dict[str, Any]:
-        """根据 Persona 语境生成图解样式。
+        """仅在显式匹配/配置自定义风格时介入；否则弃权让 StyleInterpreter._llm_interpret 执行。"""
+        cfg = getattr(self, "config", None) or {}
+        visual_config = visual_config or {}
+        persona_context = persona_context or {}
+        extra = persona_context.get("extra_params") or {}
 
-        这是一个完全自定义的解释器，不依赖内置 LLM。
-        创作者可完全改写此方法。
-        """
-        identity = persona_context.get("identity", {})
-        tone = identity.get("tone", "neutral")
-        palette_desc = (visual_config.get("palette") or "").lower()
-        font_desc = (visual_config.get("font") or "").lower()
+        explicit_flag = bool(
+            visual_config.get("custom_style")
+            or persona_context.get("custom_style")
+            or extra.get("custom_style")
+            or visual_config.get("style_provider") == "custom_style"
+            or persona_context.get("style_provider") == "custom_style"
+        )
+        preset_req = str(
+            visual_config.get("style_preset") or cfg.get("style_preset") or ""
+        ).strip()
+        explicit_preset = bool(
+            preset_req
+            and (
+                preset_req in _CUSTOM_PRESETS
+                or preset_req.startswith("custom_")
+                or preset_req in (cfg.get("presets") or {})
+            )
+        )
+        explicit_cfg = bool(
+            cfg.get("enabled") is True
+            or cfg.get("force") is True
+            or cfg.get("style_overrides")
+            or cfg.get("palette")
+        )
+        if not (explicit_flag or explicit_preset or explicit_cfg):
+            return {}
 
-        # ── 1. 根据 tone 选择基础色板 ──
-        if any(w in tone for w in ["批判", "冷峻", "理性", "科技"]):
+        identity = persona_context.get("identity") or {}
+        tone = str(identity.get("tone") or "neutral")
+        palette_desc = str(visual_config.get("palette") or cfg.get("palette") or "").lower()
+        font_desc = str(visual_config.get("font") or "").lower()
+
+        # ── 1. 按显式预设或 tone 选择基础色板 ──
+        if preset_req == "custom_tech" or (
+            not preset_req and any(w in tone for w in ["批判", "冷峻", "理性", "科技"])
+        ):
             base = {
                 "primary_color": "#2563eb",
                 "secondary_color": "#475569",
@@ -73,7 +111,9 @@ class CustomStylePlugin(StyleInterpreterPlugin):
                 "stagger_delay": 0.3,
                 "font": "sans-serif",
             }
-        elif any(w in tone for w in ["热情", "吐槽", "轻松", "温暖"]):
+        elif preset_req == "custom_warm" or (
+            not preset_req and any(w in tone for w in ["热情", "吐槽", "轻松", "温暖"])
+        ):
             base = {
                 "primary_color": "#ea580c",
                 "secondary_color": "#f97316",
@@ -84,7 +124,9 @@ class CustomStylePlugin(StyleInterpreterPlugin):
                 "stagger_delay": 0.2,
                 "font": "sans-serif",
             }
-        elif any(w in tone for w in ["学术", "深度"]):
+        elif preset_req == "custom_academic" or (
+            not preset_req and any(w in tone for w in ["学术", "深度"])
+        ):
             base = {
                 "primary_color": "#1e3a5f",
                 "secondary_color": "#4a5568",
@@ -129,4 +171,17 @@ class CustomStylePlugin(StyleInterpreterPlugin):
         elif "粗" in font_desc:
             base["font_size"] = base.get("font_size", 28) + 4
 
+        # ── 4. 合并配置覆盖与显式字典 ──
+        if isinstance(cfg.get("presets"), dict) and preset_req in cfg["presets"]:
+            p_ov = cfg["presets"][preset_req]
+            if isinstance(p_ov, dict):
+                base.update(p_ov)
+        if isinstance(cfg.get("style_overrides"), dict):
+            base.update(cfg["style_overrides"])
+        if isinstance(visual_config.get("custom_style"), dict):
+            base.update(visual_config["custom_style"])
+
+        tc = base.get("font_color") or base.get("text_color") or "#ffffff"
+        base["text_color"] = tc
+        base["font_color"] = tc
         return base
