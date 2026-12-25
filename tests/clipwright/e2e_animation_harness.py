@@ -14,11 +14,13 @@ Provides:
 - `SyntheticMediaFactory` & `probe_mp4`: deterministic `tmp_path` MP4, talking-head,
   silence/tone WAV, and PNG generation plus `ffprobe` JSON stream inspection.
 - Milestone & dependency guards: `require_all_milestones`, `_require_module`,
-  `_require_attr`, `_require_dict_key`, `_require_ffmpeg`, `_require_playwright`,
-  `_mediapipe_available`, `_cv2_available`.
-- Canonical fixture builders: `make_valid_mg_v1`, `make_valid_mg_v2`,
+  `_require_attr`, `_require_dict_key`, `_require_condition`, `_require_ffmpeg`,
+  `_require_playwright`, `_mediapipe_available`, `_cv2_available`.
+- Canonical fixture builders & audit helpers: `make_valid_mg_v1`, `make_valid_mg_v2`,
   `make_sample_timeline`, `make_pure_animation_timeline`,
-  `make_talking_head_timeline`.
+  `make_talking_head_timeline`, `make_fastpath_benchmark_suite`,
+  `count_lossy_reencodes`, `boxes_intersection_area`, `face_caption_overlap_ratio`,
+  `assert_av_sync`, `wcag_contrast_ratio`.
 """
 
 from __future__ import annotations
@@ -85,6 +87,16 @@ def _require_dict_key(mapping: Any, key: str, *, milestone: str) -> Any:
     if require_all_milestones():
         pytest.fail(msg)
     pytest.skip(msg)
+
+
+def _require_condition(condition: bool, msg: str, *, milestone: str) -> None:
+    """Require an M1–M4 observable contract condition; skip or fail strictly."""
+    if condition:
+        return
+    full_msg = f"[{milestone}] pending implementation: {msg}"
+    if require_all_milestones():
+        pytest.fail(full_msg)
+    pytest.skip(full_msg)
 
 
 def _ffmpeg_available() -> bool:
@@ -490,6 +502,16 @@ class StubLLMRouter:
             return router._dispatch(ctx)
 
         monkeypatch.setattr(LLMService, "_build_client", _blocked_build_client)
+        if hasattr(LLMService, "_construct_client"):
+            def _blocked_construct_client(provider: str = "", *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError(
+                    f"Live network LLM call blocked by StubLLMRouter "
+                    f"(_construct_client provider={provider})"
+                )
+
+            monkeypatch.setattr(
+                LLMService, "_construct_client", staticmethod(_blocked_construct_client)
+            )
         monkeypatch.setattr(LLMService, "generate", _fake_generate)
         monkeypatch.setattr(LLMService, "structured_output", _fake_structured_output)
         monkeypatch.setattr(LLMService, "ask", _fake_ask)
@@ -715,9 +737,466 @@ def probe_mp4(path: str | Path) -> dict[str, Any]:
         "pix_fmt": pix_fmt,
         "has_alpha": ("a" in pix_fmt and pix_fmt not in ("yuv420p", "yuv422p", "yuv444p")),
         "duration": float(fmt.get("duration") or (video or {}).get("duration") or 0.0),
+        "video_duration": float((video or {}).get("duration") or fmt.get("duration") or 0.0),
+        "audio_duration": float((audio or {}).get("duration") or fmt.get("duration") or 0.0),
         "bit_rate": int(fmt.get("bit_rate") or (video or {}).get("bit_rate") or 0),
         "has_audio": audio is not None,
     }
+
+
+def assert_av_sync(
+    info: dict[str, Any],
+    *,
+    max_drift_sec: float = 0.1,
+    expected_duration: float | None = None,
+) -> None:
+    """Assert rendered video and audio streams exist and match within `max_drift_sec`."""
+    assert info.get("video") is not None, "Rendered media missing video stream"
+    assert info.get("audio") is not None and info.get("has_audio") is True, (
+        "Rendered media missing audio stream"
+    )
+    v_dur = float(
+        info.get("video_duration")
+        or (info.get("video") or {}).get("duration")
+        or info.get("duration")
+        or 0.0
+    )
+    a_dur = float(
+        info.get("audio_duration")
+        or (info.get("audio") or {}).get("duration")
+        or info.get("duration")
+        or 0.0
+    )
+    assert v_dur > 0.0 and a_dur > 0.0, f"Invalid stream durations: video={v_dur}, audio={a_dur}"
+    drift = abs(v_dur - a_dur)
+    assert drift <= max_drift_sec, (
+        f"AV sync drift {drift:.3f}s exceeds {max_drift_sec:.3f}s "
+        f"(video={v_dur:.3f}s, audio={a_dur:.3f}s)"
+    )
+    if expected_duration is not None:
+        assert abs(v_dur - expected_duration) <= max_drift_sec, (
+            f"Video duration {v_dur:.3f}s deviates from expected {expected_duration:.3f}s"
+        )
+
+
+def count_lossy_reencodes(cmds: list[list[str]], *, include_trims: bool = False) -> int:
+    """Count FFmpeg timeline-level lossy video encode passes from recorded command lists."""
+    lossless_or_alpha_codecs = {"copy", "qtrle", "prores", "prores_ks", "ffv1", "png", "rawvideo"}
+    video_exts = {".mp4", ".mkv", ".mov", ".webm", ".ts"}
+    lossy_count = 0
+    for cmd in cmds:
+        if not cmd:
+            continue
+        exe = Path(str(cmd[0])).stem.lower()
+        if "ffmpeg" not in exe:
+            continue
+        out_path = str(cmd[-1])
+        if Path(out_path).suffix.lower() not in video_exts:
+            continue
+        out_name = Path(out_path).name.lower()
+        if not include_trims and (
+            "trim_cache" in out_path.lower()
+            or out_name.startswith(("trim_", "fallback_", "gap"))
+        ):
+            continue
+        if Path(out_path).suffix.lower() == ".mov":
+            continue
+        vcodec = ""
+        for idx, tok in enumerate(cmd[:-1]):
+            if tok in ("-c:v", "-vcodec", "-codec:v") and idx + 1 < len(cmd):
+                vcodec = str(cmd[idx + 1]).strip().lower()
+            elif tok == "-c" and idx + 1 < len(cmd):
+                vcodec = str(cmd[idx + 1]).strip().lower()
+        if vcodec in lossless_or_alpha_codecs:
+            continue
+        if "-vn" in cmd:
+            continue
+        lossy_count += 1
+    return lossy_count
+
+
+def boxes_intersection_area(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Return intersection area between two `(x0, y0, x1, y1)` bounding boxes."""
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+    iy = max(0.0, min(ay1, by1) - max(ay0, by0))
+    return ix * iy
+
+
+def face_caption_overlap_ratio(
+    avoid_boxes: list[tuple[float, float, float, float]],
+    anim_boxes: list[tuple[float, float, float, float]],
+) -> float:
+    """Return total intersection / total avoid-box area (`0.0` means zero collision)."""
+    if not avoid_boxes or not anim_boxes:
+        return 0.0
+    total_avoid = sum(max(0.0, (x1 - x0) * (y1 - y0)) for x0, y0, x1, y1 in avoid_boxes)
+    if total_avoid <= 0.0:
+        return 0.0
+    overlap = sum(boxes_intersection_area(ab, eb) for ab in avoid_boxes for eb in anim_boxes)
+    return overlap / total_avoid
+
+
+def _parse_hex_rgb(color: str | tuple[int, int, int]) -> tuple[int, int, int]:
+    if isinstance(color, tuple):
+        return int(color[0]), int(color[1]), int(color[2])
+    s = str(color or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    elif len(s) == 8:
+        s = s[:6]
+    if len(s) != 6:
+        raise ValueError(f"Unsupported hex color: {color!r}")
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+
+
+def wcag_contrast_ratio(
+    fg_color: str | tuple[int, int, int],
+    bg_color: str | tuple[int, int, int],
+) -> float:
+    """Compute WCAG 2.1 contrast ratio (>= 4.5 for AA normal text)."""
+    def _rel_luma(rgb: tuple[int, int, int]) -> float:
+        chans: list[float] = []
+        for c in rgb:
+            cs = c / 255.0
+            chans.append(cs / 12.92 if cs <= 0.03928 else ((cs + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
+
+    l1 = _rel_luma(_parse_hex_rgb(fg_color))
+    l2 = _rel_luma(_parse_hex_rgb(bg_color))
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def make_fastpath_benchmark_suite() -> list[tuple[str, dict[str, Any]]]:
+    """Build a varied 10-item benchmark (titles, lower-thirds, kinetic, cards, rings, v2)."""
+    items: list[tuple[str, dict[str, Any]]] = [
+        (
+            "title_reveal",
+            {
+                "animation_id": "bench_title",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 3.0,
+                "style": {"background": "transparent"},
+                "elements": [
+                    {
+                        "type": "text",
+                        "id": "title_0",
+                        "name": "主标题",
+                        "content": "核心突破标题",
+                        "x": "center",
+                        "y": "center",
+                        "text_align": "center",
+                        "text_stroke": "2px #0f172a",
+                        "font_size": 76,
+                        "font_color": "#ffffff",
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0.0, "translate_y": 24},
+                            {"time": 0.6, "opacity": 1.0, "translate_y": 0},
+                            {"time": 3.0, "opacity": 1.0, "translate_y": 0},
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "lower_third",
+            {
+                "animation_id": "bench_lower_third",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 3.0,
+                "elements": [
+                    {
+                        "type": "shape",
+                        "id": "lt_bg",
+                        "shape": "rect",
+                        "x": "left",
+                        "y": "bottom",
+                        "x_offset": 80,
+                        "y_offset": 120,
+                        "width": 520,
+                        "height": 96,
+                        "background": "#0f172a",
+                        "border_radius": 12,
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0.0, "translate_x": -40},
+                            {"time": 0.5, "opacity": 1.0, "translate_x": 0},
+                            {"time": 3.0, "opacity": 1.0, "translate_x": 0},
+                        ],
+                    },
+                    {
+                        "type": "text",
+                        "id": "lt_txt",
+                        "content": "主讲人 · 架构师",
+                        "x": "left",
+                        "y": "bottom",
+                        "x_offset": 104,
+                        "y_offset": 144,
+                        "font_size": 42,
+                        "font_color": "#f8fafc",
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0.0},
+                            {"time": 0.5, "opacity": 1.0},
+                            {"time": 3.0, "opacity": 1.0},
+                        ],
+                    },
+                ],
+            },
+        ),
+        (
+            "kinetic_text",
+            {
+                "animation_id": "bench_kinetic",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 2.5,
+                "elements": [
+                    {
+                        "type": "text",
+                        "id": "kin_0",
+                        "name": "动能字",
+                        "content": "效率提升 300%",
+                        "x": "center",
+                        "y": "center",
+                        "font_size": 84,
+                        "font_color": "#fbbf24",
+                        "keyframes": [
+                            {
+                                "time": 0.0,
+                                "opacity": 0.0,
+                                "scale_x": 0.7,
+                                "scale_y": 0.7,
+                                "rotate": -6,
+                            },
+                            {
+                                "time": 0.5,
+                                "opacity": 1.0,
+                                "scale_x": 1.0,
+                                "scale_y": 1.0,
+                                "rotate": 0,
+                            },
+                            {
+                                "time": 2.5,
+                                "opacity": 1.0,
+                                "scale_x": 1.0,
+                                "scale_y": 1.0,
+                                "rotate": 0,
+                            },
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "bar_card",
+            {
+                "animation_id": "bench_bar_card",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 3.0,
+                "elements": [
+                    {
+                        "type": "shape",
+                        "shape": "rect",
+                        "x": 200,
+                        "y": 300,
+                        "width": 600,
+                        "height": 220,
+                        "background": "#1e293b",
+                        "border_radius": 16,
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0.0},
+                            {"time": 0.4, "opacity": 1.0},
+                            {"time": 3.0, "opacity": 1.0},
+                        ],
+                    },
+                    {
+                        "type": "line",
+                        "x": 240,
+                        "y": 420,
+                        "width": 440,
+                        "height": 16,
+                        "color": "#38bdf8",
+                        "keyframes": [
+                            {"time": 0.0, "width": 20},
+                            {"time": 1.0, "width": 440},
+                            {"time": 3.0, "width": 440},
+                        ],
+                    },
+                    {
+                        "type": "text",
+                        "content": "吞吐量对比",
+                        "x": 240,
+                        "y": 340,
+                        "font_size": 44,
+                        "font_color": "#ffffff",
+                        "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+                    },
+                ],
+            },
+        ),
+        (
+            "ring_stat",
+            {
+                "animation_id": "bench_ring_stat",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 3.0,
+                "elements": [
+                    {
+                        "type": "ring",
+                        "x": 860,
+                        "y": 440,
+                        "width": 200,
+                        "height": 200,
+                        "stroke_width": 12,
+                        "stroke_color": "#38bdf8",
+                        "keyframes": [
+                            {"time": 0.0, "scale": 0.6, "opacity": 0.0},
+                            {"time": 0.6, "scale": 1.0, "opacity": 1.0},
+                            {"time": 3.0, "scale": 1.0, "opacity": 1.0},
+                        ],
+                    },
+                    {
+                        "type": "circle",
+                        "x": 910,
+                        "y": 490,
+                        "width": 100,
+                        "height": 100,
+                        "background": "#0f172a",
+                        "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+                    },
+                    {
+                        "type": "text",
+                        "content": "96%",
+                        "x": "center",
+                        "y": "center",
+                        "font_size": 48,
+                        "font_color": "#ffffff",
+                        "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+                    },
+                ],
+            },
+        ),
+        (
+            "centered_line",
+            {
+                "animation_id": "bench_centered_line",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 2.0,
+                "elements": [
+                    {
+                        "type": "line",
+                        "id": "rule_line",
+                        "x": "center",
+                        "y": "center",
+                        "width": 320,
+                        "height": 6,
+                        "color": "#f59e0b",
+                        "keyframes": [
+                            {"time": 0.0, "scale_x": 0.1},
+                            {"time": 0.5, "scale_x": 1.0},
+                            {"time": 2.0, "scale_x": 1.0},
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "cjk_card",
+            {
+                "animation_id": "bench_cjk_card",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 3.0,
+                "elements": [
+                    {
+                        "type": "bg",
+                        "background": "#0f172a",
+                        "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 3.0, "opacity": 1.0}],
+                    },
+                    {
+                        "type": "text",
+                        "content": "中文排版与自动换行验证",
+                        "x": "center",
+                        "y": "center",
+                        "text_align": "center",
+                        "font_size": 56,
+                        "font_color": "#f8fafc",
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0.0},
+                            {"time": 0.5, "opacity": 1.0},
+                            {"time": 3.0, "opacity": 1.0},
+                        ],
+                    },
+                ],
+            },
+        ),
+        (
+            "arc_gauge",
+            {
+                "animation_id": "bench_arc_gauge",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 2.0,
+                "elements": [
+                    {
+                        "type": "arc",
+                        "x": 800,
+                        "y": 400,
+                        "width": 240,
+                        "height": 240,
+                        "stroke_width": 10,
+                        "stroke_color": "#22c55e",
+                        "keyframes": [
+                            {"time": 0.0, "rotate": -90},
+                            {"time": 0.8, "rotate": 0},
+                            {"time": 2.0, "rotate": 0},
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "complex_svg_v2",
+            {
+                "animation_id": "bench_svg_v2",
+                "width": 1920,
+                "height": 1080,
+                "duration_sec": 3.0,
+                "elements": [
+                    {
+                        "type": "svg_path",
+                        "id": "curve_0",
+                        "x": 200,
+                        "y": 200,
+                        "width": 400,
+                        "height": 200,
+                        "d": "M 0 150 Q 150 20 400 80",
+                        "stroke_color": "#38bdf8",
+                        "stroke_width": 6,
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0.0, "stroke_dashoffset": 500},
+                            {"time": 1.0, "opacity": 1.0, "stroke_dashoffset": 0},
+                            {"time": 3.0, "opacity": 1.0, "stroke_dashoffset": 0},
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "complex_counter_wipe",
+            make_valid_mg_v2(duration_sec=3.0),
+        ),
+    ]
+    return items
 
 
 class SyntheticMediaFactory:
@@ -1454,10 +1933,32 @@ def make_talking_head_timeline(
     v_str = str(video_path)
     eff_framing = copy.deepcopy(
         framing_keyframes
-        or [
-            {"time": 0.0, "scale": 1.0, "x_offset": 0.0, "y_offset": 0.0, "easing": "ease-out"},
-            {"time": 0.6, "scale": 0.72, "x_offset": -0.22, "y_offset": 0.0, "easing": "ease-out"},
-            {"time": duration_sec, "scale": 0.72, "x_offset": -0.22, "y_offset": 0.0},
+        if framing_keyframes is not None
+        else [
+            {
+                "time_sec": 0.0,
+                "scale": 1.0,
+                "translate_x": 0.0,
+                "translate_y": 0.0,
+                "border_radius": 0,
+                "easing": "ease-out",
+            },
+            {
+                "time_sec": round(min(0.6, duration_sec * 0.4), 3),
+                "scale": 0.72,
+                "translate_x": -0.22,
+                "translate_y": 0.0,
+                "border_radius": 24,
+                "easing": "ease-out",
+            },
+            {
+                "time_sec": duration_sec,
+                "scale": 0.72,
+                "translate_x": -0.22,
+                "translate_y": 0.0,
+                "border_radius": 24,
+                "easing": "ease-out",
+            },
         ]
     )
     eff_mg = copy.deepcopy(
@@ -1618,16 +2119,22 @@ __all__ = [
     "_mediapipe_available",
     "_playwright_available",
     "_require_attr",
+    "_require_condition",
     "_require_dict_key",
     "_require_ffmpeg",
     "_require_module",
     "_require_playwright",
     "apply_e2e_isolation",
+    "assert_av_sync",
+    "boxes_intersection_area",
     "build_sample_mg_v1",
     "build_sample_mg_v2",
     "count_generation_files",
+    "count_lossy_reencodes",
     "e2e_isolation",
     "e2e_isolation_guard",
+    "face_caption_overlap_ratio",
+    "make_fastpath_benchmark_suite",
     "make_pure_animation_timeline",
     "make_sample_timeline",
     "make_talking_head_timeline",
@@ -1640,4 +2147,5 @@ __all__ = [
     "stub_llm",
     "synthetic_media",
     "verify_generations_baseline",
+    "wcag_contrast_ratio",
 ]
