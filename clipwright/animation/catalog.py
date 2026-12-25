@@ -345,7 +345,7 @@ class AnimationCatalog:
             return []
 
         tag_re = re.compile(
-            r'【(文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】([^：:—\-:\s【\r\n]+)'
+            r'【(文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】([^：:—\-:\s【\r\n，。；、！？,.;!?]+)'
         )
         next_tag_re = re.compile(
             r'【(?:文字动画|逻辑动画|转场动画|过渡动画|转场|动画)】'
@@ -378,9 +378,15 @@ class AnimationCatalog:
             if sep_m:
                 after_sep_start = m.end() + sep_m.end()
                 after_sep = desc[after_sep_start:]
-                if after_sep.startswith("{"):
+                json_offset = 0
+                if not after_sep.startswith("{") and sep_m.group(1) in (":", "："):
+                    nl_json = re.match(r'^\r?\n[ \t]*\{', after_sep)
+                    if nl_json:
+                        json_offset = nl_json.end() - 1
+                json_tail = after_sep[json_offset:]
+                if json_tail.startswith("{"):
                     try:
-                        payload, json_end = decoder.raw_decode(after_sep)
+                        payload, json_end = decoder.raw_decode(json_tail)
                     except Exception:
                         payload = None
                         json_end = 0
@@ -404,19 +410,19 @@ class AnimationCatalog:
                             info["data"] = payload["data"]
                         info["full_match"] = m.group(0)
                         results.append(info)
-                        pos = after_sep_start + json_end
+                        pos = after_sep_start + json_offset + json_end
                         continue
 
                     # 损坏的 JSON：不得吞掉后续标记或把原始 { 片段泄露为屏上文字
                     bound_candidates: list[int] = []
-                    nt = next_tag_re.search(after_sep)
+                    nt = next_tag_re.search(json_tail)
                     if nt:
                         bound_candidates.append(nt.start())
-                    nl_m = re.search(r'\r?\n', after_sep)
+                    nl_m = re.search(r'\r?\n', json_tail)
                     if nl_m:
                         bound_candidates.append(nl_m.start())
-                    end_idx = min(bound_candidates) if bound_candidates else len(after_sep)
-                    next_pos = after_sep_start + end_idx
+                    end_idx = min(bound_candidates) if bound_candidates else len(json_tail)
+                    next_pos = after_sep_start + json_offset + end_idx
                 else:
                     bound_candidates = []
                     nt = next_tag_re.search(after_sep)
@@ -748,13 +754,23 @@ class AnimationCatalog:
     @staticmethod
     def get_css_keyframes_all() -> str:
         """返回所有 CSS @keyframes 定义 + 出口淡出。"""
-        seen = set()
+        import re
+
+        seen: set[str] = set()
+        seen_names: set[str] = set(
+            re.findall(r"@keyframes\s+([A-Za-z0-9_-]+)", AnimationCatalog._CSS_EXIT_KEYFRAMES)
+        )
         parts = [AnimationCatalog._CSS_EXIT_KEYFRAMES]
         for anim in AnimationCatalog._CSS_ANIMATIONS.values():
             kfs = anim.get("keyframes", "")
-            if kfs and kfs not in seen:
-                parts.append(kfs)
-                seen.add(kfs)
+            if not kfs or kfs in seen:
+                continue
+            names = re.findall(r"@keyframes\s+([A-Za-z0-9_-]+)", kfs)
+            if names and all(n in seen_names for n in names):
+                continue
+            parts.append(kfs)
+            seen.add(kfs)
+            seen_names.update(names)
         return "\n".join(parts)
 
     @staticmethod
