@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,38 @@ def _audio_gate_problems(timeline: Any, *, expect_voice: bool = False) -> list[s
     return problems
 
 
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[\u4e00-\u9fff]")
+
+
+def build_word_timestamps(text: str, start_sec: float, end_sec: float) -> list[dict[str, Any]]:
+    """确定性词级时间戳（CJK 按字、英文按词），无外部依赖。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    tokens = _WORD_TOKEN_RE.findall(raw)
+    if not tokens:
+        tokens = [raw]
+    start = float(start_sec or 0.0)
+    end = max(start, float(end_sec or start))
+    span = end - start
+    weights = [max(1, len(tok)) for tok in tokens]
+    total = sum(weights) or 1
+    cursor = start
+    out: list[dict[str, Any]] = []
+    for idx, (tok, weight) in enumerate(zip(tokens, weights)):
+        if idx == len(tokens) - 1:
+            t_end = end
+        else:
+            t_end = cursor + span * weight / total
+        out.append({
+            "text": tok,
+            "start": round(cursor, 3),
+            "end": round(t_end, 3),
+        })
+        cursor = t_end
+    return out
+
+
 class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
     """音效 Agent：BGM 匹配、混音编排。"""
 
@@ -122,12 +155,279 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
         super().__init__()
         self._llm = LLMService()
 
+    @staticmethod
+    def _kind_value(kind: Any) -> str:
+        return str(getattr(kind, "value", kind) or "")
+
+    @staticmethod
+    def _scene_text(scene: dict[str, Any]) -> str:
+        if not isinstance(scene, dict):
+            return ""
+        for key in ("voiceover_script", "narration", "voiceover", "text", "description", "title"):
+            val = str(scene.get(key) or "").strip()
+            if val:
+                return val
+        return ""
+
+    @staticmethod
+    def _probe_audio_duration(audio_path: str) -> float:
+        if not audio_path or not Path(audio_path).exists():
+            return 0.0
+        try:
+            import subprocess as _sub
+
+            _pr = _sub.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "json", audio_path],
+                capture_output=True, text=True, timeout=15,
+            )
+            return float((json.loads(_pr.stdout or "{}").get("format", {}) or {})
+                         .get("duration", 0) or 0)
+        except Exception:  # noqa: BLE001 — 探测失败按未提供时长处理
+            return 0.0
+
+    def _build_script_first_timeline(
+        self,
+        input_data: AudioInput,
+        context: AgentContext,
+        notes: list[str],
+    ) -> Timeline:
+        """仅凭 `script_skeleton` 先行构造 `audio_timeline` + 词级字幕（离线确定性）。"""
+        extra = dict(getattr(context, "extra_params", {}) or {})
+        skeleton = dict(getattr(input_data, "script_skeleton", {}) or {})
+        plan = (
+            input_data.production_plan
+            if isinstance(input_data.production_plan, dict)
+            else (extra.get("production_plan") if isinstance(extra.get("production_plan"), dict) else {})
+        )
+        scenes = skeleton.get("scenes") if isinstance(skeleton.get("scenes"), list) else []
+        if not scenes and isinstance(plan, dict):
+            scenes = plan.get("raw_scenes") or plan.get("scenes") or []
+        if not scenes:
+            fallback_text = str(
+                skeleton.get("voiceover") or skeleton.get("script")
+                or extra.get("script_text") or skeleton.get("topic") or extra.get("topic") or ""
+            ).strip()
+            if fallback_text:
+                scenes = [{"title": str(skeleton.get("title") or "口播"), "voiceover_script": fallback_text}]
+        scenes = [s for s in scenes if isinstance(s, dict)]
+
+        orientation = str(extra.get("orientation") or "landscape").lower()
+        width, height = (1080, 1920) if orientation == "portrait" else (1920, 1080)
+        try:
+            width = int(extra.get("width") or width)
+            height = int(extra.get("height") or height)
+        except (TypeError, ValueError):
+            pass
+        try:
+            fps = float(extra.get("fps") or 30.0) or 30.0
+        except (TypeError, ValueError):
+            fps = 30.0
+
+        items: list[dict[str, Any]] = []
+        for idx, scene in enumerate(scenes):
+            text = self._scene_text(scene) or str(scene.get("title") or "").strip()
+            try:
+                dur = float(scene.get("duration_sec") or 0.0 or 0.0)
+            except (TypeError, ValueError):
+                dur = 0.0
+            if dur <= 0:
+                units = len(re.findall(r"[\u4e00-\u9fff]|[A-Za-z0-9]+", text))
+                dur = max(1.0, min(30.0, round(units / 4.0, 2) if units >= 4 else 2.0))
+            items.append({"index": idx, "scene": scene, "text": text, "duration": dur})
+
+        audio_config = input_data.audio_config or {}
+        voice_id = str(
+            audio_config.get("voice_id") or extra.get("voice_id") or ""
+        ).strip()
+        audio_path = str(extra.get("audio_path") or "").strip()
+        try:
+            audio_dur_extra = float(extra.get("audio_duration_sec") or 0.0 or 0.0)
+        except (TypeError, ValueError):
+            audio_dur_extra = 0.0
+        if audio_path:
+            probed = self._probe_audio_duration(audio_path)
+            if probed > 0:
+                audio_dur_extra = probed
+
+        total_scene_dur = sum(float(it["duration"]) for it in items)
+        has_dub = bool(audio_path and audio_dur_extra > 0)
+        if audio_dur_extra > 0:
+            total_dur = audio_dur_extra
+            if total_scene_dur > 0:
+                scale = total_dur / total_scene_dur
+                for it in items:
+                    it["duration"] = round(max(0.2, float(it["duration"]) * scale), 3)
+            elif items:
+                items[0]["duration"] = total_dur
+        else:
+            total_dur = total_scene_dur
+
+        audio_track = Track(id="t_audio", name="配音轨", kind=ClipKind.AUDIO, index=0)
+        caption_track = Track(id="t_caption", name="字幕轨", kind=ClipKind.CAPTION, index=1)
+        timeline = Timeline(
+            id=_uid("tl_audio"),
+            width=width,
+            height=height,
+            fps=fps,
+            tracks=[audio_track, caption_track],
+            metadata={
+                "mode": "audio_first",
+                "audio_first": True,
+                "dubbing": has_dub,
+                "voice_id": voice_id,
+            },
+        )
+
+        cursor = 0.0
+        all_words: list[dict[str, Any]] = []
+        for idx, it in enumerate(items):
+            start = cursor
+            dur = float(it["duration"])
+            if idx == len(items) - 1 and total_dur > 0:
+                end = total_dur
+                dur = max(0.05, end - start)
+            else:
+                end = start + dur
+            text = str(it["text"] or "")
+            words = build_word_timestamps(text, start, end)
+            all_words.extend(words)
+            if not has_dub:
+                audio_track.clips.append(Clip(
+                    id=f"narr_audio_first_{idx}",
+                    kind=ClipKind.AUDIO,
+                    asset_id="",
+                    track_id=audio_track.id,
+                    start_sec=round(start, 3),
+                    duration_sec=round(max(0.05, dur), 3),
+                    volume=1.0,
+                    eq_preset="voice",
+                    text=text[:200],
+                    metadata={
+                        "narration": True,
+                        "dubbing": False,
+                        "source": "audio_first",
+                        "text": text,
+                        "voice_id": voice_id,
+                        "words": words,
+                        "denoise": bool(audio_config.get("denoise", True)),
+                    },
+                ))
+            caption_track.clips.append(Clip(
+                id=f"cc_audio_first_{idx}",
+                kind=ClipKind.CAPTION,
+                asset_id="",
+                track_id=caption_track.id,
+                start_sec=round(start, 3),
+                duration_sec=round(max(0.05, dur), 3),
+                text=text[:200],
+                font="sans-serif",
+                font_size=36,
+                font_color="#ffffff",
+                stroke_width=2.0,
+                stroke_color="#000000",
+                metadata={
+                    "category": "caption",
+                    "position": "bottom",
+                    "renderer": "ass",
+                    "source": "audio_first",
+                    "words": words,
+                    "dubbing": has_dub,
+                    "voice_id": voice_id,
+                },
+            ))
+            cursor = end
+        if has_dub:
+            # 上传配音文件单段铺满全时长，同时保留词级时间戳与 dubbing 信息。
+            audio_track.clips.insert(0, Clip(
+                id="dub_audio_first",
+                kind=ClipKind.AUDIO,
+                asset_id=audio_path,
+                track_id=audio_track.id,
+                start_sec=0.0,
+                duration_sec=round(max(0.05, total_dur), 3),
+                volume=1.0,
+                eq_preset="voice",
+                text=" ".join(str(it["text"]) for it in items)[:400],
+                metadata={
+                    "dubbing": True,
+                    "narration": True,
+                    "source": "upload",
+                    "voice_id": voice_id,
+                    "words": all_words,
+                    "denoise": bool(audio_config.get("denoise", True)),
+                },
+            ))
+        timeline.duration_sec = round(max(0.0, total_dur), 3)
+        notes.append(
+            f"audio-first：已产出音频时间线（{len(audio_track.clips)} 段配音 / "
+            f"{len(caption_track.clips)} 条词级字幕 / {timeline.duration_sec:.1f}s"
+            + ("，含上传配音 dubbing" if has_dub else "，离线结构无真实 TTS") + "）"
+        )
+        return timeline
+
+    @staticmethod
+    def _extract_captions(timeline: Timeline | None) -> list[dict[str, Any]]:
+        if timeline is None:
+            return []
+        dubbing_any = False
+        voice_id = ""
+        for track in timeline.tracks:
+            if AudioAgent._kind_value(track.kind) != "audio":
+                continue
+            for clip in track.clips:
+                meta = getattr(clip, "metadata", {}) or {}
+                if meta.get("dubbing"):
+                    dubbing_any = True
+                if not voice_id and meta.get("voice_id"):
+                    voice_id = str(meta.get("voice_id"))
+        out: list[dict[str, Any]] = []
+        for track in timeline.tracks:
+            if AudioAgent._kind_value(track.kind) not in ("caption", "text"):
+                continue
+            for clip in track.clips:
+                meta = getattr(clip, "metadata", {}) or {}
+                clip_kind = AudioAgent._kind_value(getattr(clip, "kind", ""))
+                if AudioAgent._kind_value(track.kind) == "text" and clip_kind != "caption" and meta.get("category") != "caption":
+                    continue
+                text = str(getattr(clip, "text", "") or meta.get("text") or "").strip()
+                if not text:
+                    continue
+                start = float(getattr(clip, "start_sec", 0.0) or 0.0)
+                dur = float(getattr(clip, "duration_sec", 0.0) or 0.0)
+                words = meta.get("words") or meta.get("word_timestamps") or []
+                if not isinstance(words, list) or not words:
+                    words = build_word_timestamps(text, start, start + dur)
+                out.append({
+                    "id": str(getattr(clip, "id", "") or ""),
+                    "text": text,
+                    "start_sec": round(start, 3),
+                    "end_sec": round(start + dur, 3),
+                    "duration_sec": round(dur, 3),
+                    "words": [dict(w) for w in words if isinstance(w, dict)],
+                    "dubbing": bool(meta.get("dubbing") or dubbing_any),
+                    "voice_id": str(meta.get("voice_id") or voice_id),
+                })
+        out.sort(key=lambda item: item["start_sec"])
+        return out
+
     async def execute(
         self, input_data: AudioInput, context: AgentContext
     ) -> AudioOutput:
         notes: list[str] = []
         try:
             timeline = input_data.timeline
+            if timeline is None:
+                _skeleton = getattr(input_data, "script_skeleton", {}) or {}
+                _extra = getattr(context, "extra_params", {}) or {}
+                if not _skeleton and not _extra.get("production_plan") and not _extra.get("script_text"):
+                    return AudioOutput(
+                        decision=AgentDecision.PASS,
+                        timeline=None,
+                        audio_timeline=None,
+                        captions=[],
+                    )
+                timeline = self._build_script_first_timeline(input_data, context, notes)
             audio_config = input_data.audio_config or {}
             # 轮 95：语音去噪开关（默认开；audio_config.denoise=false 关闭）
             _denoise_on = bool(audio_config.get("denoise", True))
@@ -863,6 +1163,8 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
             return AudioOutput(
                 decision=AgentDecision.PASS,
                 timeline=timeline,
+                audio_timeline=timeline,
+                captions=self._extract_captions(timeline),
                 audio_notes=notes,
             )
 
