@@ -554,3 +554,320 @@ async def test_quality_agent_flags_missing_mg_html_and_mg_def_defects() -> None:
 def test_dead_island_modules_are_removed() -> None:
     for rel in ("two_stage.py", "renderer.py", "style_frames.py"):
         assert not (REPO_ROOT / "clipwright" / "animation" / rel).exists()
+
+
+# ── M2-B5 软性编排 / F22 解耦 / B2.7 Golden 回归 ───────────────────────────────
+
+
+def test_stage_orchestration_hint_contract_and_bundle_normalization() -> None:
+    from pydantic import ValidationError
+
+    from clipwright.schema.creative_bundle import CreativeBundle, StageOrchestrationHint
+
+    hint = StageOrchestrationHint(
+        recommended_order=[" structure ", "audio", "audio", "edit", "animation", "quality"],
+        optional_stages=["material", "material"],
+        stage_notes={" audio ": "  先音后画  "},
+        rationale="  先音后画  ",
+    )
+    assert hint.normalized().model_dump() == {
+        "recommended_order": ["structure", "audio", "edit", "animation", "quality"],
+        "optional_stages": ["material"],
+        "stage_notes": {"audio": "先音后画"},
+        "rationale": "先音后画",
+    }
+    assert StageOrchestrationHint().is_empty() is True
+    for kwargs in (
+        {"recommended_order": ["edit", "unknown_stage"]},
+        {"optional_stages": ["unknown_stage"]},
+        {"stage_notes": {"unknown_stage": "x"}},
+        {"stage_notes": {"edit": 123}},
+        {"unexpected_field": "x"},
+    ):
+        with pytest.raises(ValidationError):
+            StageOrchestrationHint(**kwargs)
+    bundle = CreativeBundle(stage_orchestration=hint).normalized()
+    assert bundle.stage_orchestration.recommended_order == [
+        "structure", "audio", "edit", "animation", "quality",
+    ]
+
+
+def test_blueprint_resolver_merges_stage_orchestration_with_provenance() -> None:
+    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
+    from clipwright.schema.creative_bundle import CreativeBundle, StageOrchestrationHint
+    from clipwright.services.blueprint_resolver import BlueprintResolver
+
+    base = BUILTIN_TYPE_BUNDLES["explainer_animation"].stage_orchestration
+    resolver = BlueprintResolver()
+    eff = resolver.resolve(
+        type_id="explainer_animation",
+        persona_bundle_override=CreativeBundle(
+            stage_orchestration=StageOrchestrationHint(
+                stage_notes={"animation": "Persona 覆盖备注"}
+            )
+        ),
+    )
+    assert eff.stage_orchestration.recommended_order == base.recommended_order
+    assert eff.stage_orchestration.stage_notes["animation"] == "Persona 覆盖备注"
+    assert eff.stage_orchestration.stage_notes["audio"] == base.stage_notes["audio"]
+    assert eff.provenance.stage_orchestration == "merged"
+
+    custom = CreativeBundle(
+        stage_orchestration=StageOrchestrationHint(
+            recommended_order=["structure", "audio", "edit", "quality"],
+            optional_stages=["material"],
+            rationale="自定义类型软建议",
+        )
+    )
+    eff2 = resolver.resolve(
+        type_id="explainer_animation",
+        type_bundle_override=custom,
+        user_overrides={"stage_orchestration": {"stage_notes": {"edit": "用户局部覆盖"}}},
+    )
+    assert eff2.stage_orchestration.recommended_order == [
+        "structure", "audio", "edit", "quality",
+    ]
+    assert eff2.stage_orchestration.stage_notes["edit"] == "用户局部覆盖"
+    assert eff2.stage_orchestration.rationale == "自定义类型软建议"
+    assert eff2.provenance.stage_orchestration == "override"
+
+
+def test_all_12_official_types_bundles_have_differentiated_soft_orchestration(
+    tmp_path: Path,
+) -> None:
+    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
+    from clipwright.category.registry import CategoryRegistry
+    from clipwright.plugins.loader import PluginLoader
+
+    saved_plugins = dict(CategoryRegistry._plugins)
+    saved_owner = dict(CategoryRegistry._owner_plugin)
+    saved_builtin = set(CategoryRegistry._builtin_ids)
+    bundles: dict[str, Any] = dict(BUILTIN_TYPE_BUNDLES)
+    try:
+        loader = PluginLoader(plugin_dir=REPO_ROOT / "plugins", data_dir=tmp_path / "PluginData")
+        for pid in ("shortform_category", "gaming_category", "news_category", "tutorial_category"):
+            plugin = CategoryRegistry.get(pid) or loader.load(pid)
+            assert plugin is not None, pid
+            assert hasattr(plugin, "get_creative_bundle"), pid
+            bundles[pid] = plugin.get_creative_bundle()
+    finally:
+        CategoryRegistry._plugins.clear()
+        CategoryRegistry._plugins.update(saved_plugins)
+        CategoryRegistry._owner_plugin.clear()
+        CategoryRegistry._owner_plugin.update(saved_owner)
+        CategoryRegistry._builtin_ids.clear()
+        CategoryRegistry._builtin_ids.update(saved_builtin)
+
+    valid_stages = {"structure", "material", "edit", "animation", "audio", "quality"}
+    orders: set[tuple[str, ...]] = set()
+    for tid, bundle in bundles.items():
+        hint = bundle.stage_orchestration
+        assert hint.recommended_order, f"{tid} 缺非空 recommended_order"
+        assert set(hint.recommended_order) <= valid_stages, tid
+        assert hint.rationale.strip(), tid
+        orders.add(tuple(hint.recommended_order))
+    assert len(bundles) >= 12
+    assert len(orders) >= 6, "12 类型不应共用同一固定顺序"
+    explainer = bundles["explainer_animation"].stage_orchestration
+    assert "material" in explainer.optional_stages
+    assert explainer.recommended_order.index("audio") < explainer.recommended_order.index("edit")
+    assert explainer.recommended_order.index("audio") < explainer.recommended_order.index("animation")
+    talking = bundles["talking_head"].stage_orchestration
+    assert talking.recommended_order.index("audio") < talking.recommended_order.index("animation")
+    assert "material" in talking.optional_stages
+    for edit_first in ("kichiku_fastcut", "lyric_mv"):
+        order = bundles[edit_first].stage_orchestration.recommended_order
+        assert order.index("edit") < order.index("audio"), edit_first
+
+
+def test_soft_orchestration_decouples_hard_closure_inputs_and_track_merge() -> None:
+    from clipwright.schema.agent import AudioInput, EditInput
+    from clipwright.services import stage_closure, stage_inputs, stage_merge, task_blackboard
+
+    assert stage_closure.validate_plan(
+        ["structure", "audio", "edit", "animation", "quality"]
+    ) == []
+    assert stage_closure.validate_plan(
+        ["structure", "material", "edit", "animation", "audio", "quality"]
+    ) == []
+    assert stage_closure.replan_plan("animation") == ["animation"]
+    assert stage_closure.closure("edit") == []
+
+    task = SimpleNamespace(
+        id="t_visual_soft",
+        request=SimpleNamespace(persona_id="p", category_plugin_id="c", topic="x", extra={}),
+    )
+    assert stage_inputs.preflight(
+        "audio", task=task, board={"script_skeleton": {"scenes": []}}
+    ) == []
+    assert stage_inputs.preflight(
+        "edit", task=task, board={"script_skeleton": {"scenes": []}}
+    ) == []
+    edit_missing = stage_inputs.preflight("edit", task=task, board={})
+    assert edit_missing and edit_missing[0]["category"] == "input_insufficient"
+    assert any("script_skeleton" in str(e) for e in edit_missing)
+    quality_missing = stage_inputs.preflight("quality", task=task, board={})
+    assert quality_missing and quality_missing[0]["category"] == "input_insufficient"
+    assert any("timeline" in str(e) for e in quality_missing)
+
+    edit_inp = stage_inputs.assemble("edit", task=task, board={"script_skeleton": {"scenes": []}})
+    audio_inp = stage_inputs.assemble("audio", task=task, board={"script_skeleton": {"scenes": []}})
+    assert isinstance(edit_inp, EditInput) and list(edit_inp.candidate_clips) == []
+    assert isinstance(audio_inp, AudioInput) and audio_inp.timeline is None
+
+    tid = "t_visual_soft_merge"
+    task_blackboard.clear(tid)
+    try:
+        def _timeline(kind: str, clip_id: str) -> dict[str, Any]:
+            return {
+                "id": f"tl_{kind}", "width": 640, "height": 360, "fps": 25,
+                "duration_sec": 2.0,
+                "tracks": [{
+                    "id": f"tr_{kind}", "name": kind, "kind": kind, "index": 0,
+                    "clips": [{
+                        "id": clip_id, "kind": kind, "asset_id": f"{kind}.bin",
+                        "track_id": f"tr_{kind}", "start_sec": 0.0, "duration_sec": 2.0,
+                    }],
+                }],
+            }
+
+        written, errs = stage_merge.merge(
+            "audio",
+            {
+                "timeline": _timeline("audio", "a1"),
+                "captions": [{"text": "你好", "start_sec": 0.0, "duration_sec": 1.0}],
+            },
+            task_id=tid,
+        )
+        assert not errs and "final_timeline" in written
+        written, errs = stage_merge.merge(
+            "edit", {"timeline": _timeline("video", "v1")}, task_id=tid
+        )
+        assert not errs and "final_timeline" in written
+        written, errs = stage_merge.merge(
+            "animation", {"timeline": _timeline("animation", "an1")}, task_id=tid
+        )
+        assert not errs and "final_timeline" in written
+        board = task_blackboard.get(tid)
+        kinds = {t.get("kind") for t in (board.get("final_timeline") or {}).get("tracks", [])}
+        assert {"audio", "video", "animation"} <= kinds
+        assert board.get("captions")
+        conflict_w, conflict_e = stage_merge.merge(
+            "structure", {"script_skeleton": {"scenes": []}}, task_id=tid, expect_revision=999,
+        )
+        assert not conflict_w and any("board_conflict" in e for e in conflict_e)
+    finally:
+        task_blackboard.clear(tid)
+
+
+def test_context_loader_and_kernel_inject_soft_orchestration_hint_non_binding() -> None:
+    from clipwright.schema.task import Task, TaskRequest
+    from clipwright.services import agent_kernel, context_loader
+
+    hint = {
+        "recommended_order": ["structure", "audio", "edit", "animation", "quality"],
+        "optional_stages": ["material"],
+        "stage_notes": {"audio": "先锁定配音时长与节拍"},
+        "rationale": "先音后画",
+    }
+    task = Task(
+        id="t_visual_soft_ctx",
+        request=TaskRequest(
+            topic="软编排上下文",
+            category_plugin_id="explainer_animation",
+            extra={
+                "creative_blueprint": {
+                    "type_id": "explainer_animation",
+                    "type_name": "科普动画",
+                    "stage_orchestration": hint,
+                }
+            },
+        ),
+    )
+    txt = context_loader.load(task)["text"]
+    assert "audio" in txt and "先锁定配音时长与节拍" in txt and "先音后画" in txt
+    assert any(k in txt for k in ("软建议", "非强约束", "自主"))
+    soft = agent_kernel._stage_orchestration_soft_hint(task)
+    assert "audio" in soft and "先锁定配音时长与节拍" in soft
+    assert any(k in soft for k in ("软建议", "非强约束", "自主"))
+
+
+def test_audio_first_audio_agent_feeds_edit_agent_without_candidate_clips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.agents.audio_agent import AudioAgent
+    from clipwright.agents.edit_agent import EditAgent
+    from clipwright.schema.agent import AudioInput, EditInput
+
+    monkeypatch.setattr(settings, "llm_api_key", "", raising=False)
+    ctx = AgentContext(
+        pipeline_id="t_visual_audio_first",
+        persona_id="default",
+        category_plugin_id="explainer_animation",
+        topic="先音后画",
+        extra_params={},
+    )
+    skeleton = {
+        "scenes": [
+            {"title": "开场", "description": "第一句旁白。", "duration_sec": 1.5},
+            {"title": "要点", "description": "核心数据显著提升。", "duration_sec": 2.0},
+        ]
+    }
+    audio_out = asyncio.run(
+        AudioAgent().execute(AudioInput(context=ctx, script_skeleton=skeleton), ctx)
+    )
+    assert audio_out.audio_timeline is not None
+    assert audio_out.captions and all(c.get("words") for c in audio_out.captions)
+    assert audio_out.captions[0]["start_sec"] == pytest.approx(0.0)
+
+    edit_ctx = AgentContext(
+        pipeline_id="t_visual_audio_first_edit",
+        persona_id="default",
+        category_plugin_id="explainer_animation",
+        topic="先音后画",
+        extra_params={},
+    )
+    edit_inp = EditInput(
+        context=edit_ctx,
+        script_skeleton=skeleton,
+        candidate_clips=[],
+        audio_timeline=audio_out.audio_timeline,
+        captions=audio_out.captions,
+    )
+    edit_out = asyncio.run(EditAgent().execute(edit_inp, edit_ctx))
+    assert edit_out.timeline is not None
+    track_kinds = {str(t.kind) for t in edit_out.timeline.tracks}
+    assert {"video", "caption", "audio"} <= track_kinds
+    caption_track = next(t for t in edit_out.timeline.tracks if str(t.kind) == "caption")
+    assert caption_track.clips and caption_track.clips[0].metadata.get("words")
+    assert (
+        edit_out.timeline.metadata.get("audio_first") is True
+        or edit_out.timeline.metadata.get("narration_anchored") is True
+    )
+
+
+def test_golden_12_suite_contract_offline() -> None:
+    from clipwright.animation import mg_fastpath
+    from clipwright.animation.mg.type_generation import motion_report
+    from clipwright.animation.mg.validator import validate_mg_json
+    from clipwright.animation.mg_renderer import MGRenderer
+    from tests.clipwright.golden.test_animation_golden_suite import GOLDEN_CASES
+
+    assert len(GOLDEN_CASES) >= 12
+    fastpath_eligible = 0
+    for case in GOLDEN_CASES:
+        mg = case["mg_def"]
+        ok, errs = validate_mg_json(mg, strict_endpoints=True)
+        assert ok, (case["id"], errs)
+        verdict = evaluate_visual_rules(mg_def=mg)
+        assert verdict.get("passed") is True or verdict.get("verdict") == "pass", (
+            case["id"], verdict,
+        )
+        html = MGRenderer.render(mg, base_dir=case.get("base_dir"))
+        assert "<html" in html.lower()
+        rep = motion_report(mg, float(mg["duration_sec"]))
+        assert int(rep.get("moving_count", 0) or 0) >= 1, (case["id"], rep)
+        eligible, _ = mg_fastpath.fastpath_eligible(mg)
+        if eligible:
+            fastpath_eligible += 1
+    assert fastpath_eligible >= 4
