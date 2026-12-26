@@ -276,19 +276,20 @@ class AnimationAgentRuntime:
                 if name == "generate_mg" and data.get("mg_def") and (getattr(obs, "ok", False) or not state["sha"]):
                     new_sha = mg_fingerprint(data["mg_def"])
                     if new_sha != state["sha"]:
+                        # 仅当 generate_mg 真正产生新版本时重置修订计数；visual_judge 通过不清零，
+                        # 避免 visual pass + inspect 持续 blocking 绕过 MAX_REVISE_ROUNDS 上限。
                         state["sha"] = new_sha
-                    state["visual_revise_rounds"] = 0
-                    state["visual_failed_sha"] = ""
+                        state["visual_revise_rounds"] = 0
+                        state["visual_failed_sha"] = ""
                 elif name == "revise_mg" and getattr(obs, "ok", False) and data.get("mg_def"):
                     state["sha"] = mg_fingerprint(data["mg_def"])
                 # 证据钉在当前版本：版本一变，旧 preview/frames/inspect/visual 全部失效
                 data["evidence_sha"] = state["sha"]
             ledger.add(obs)
             if name == "visual_judge" and _visual_verdict_passed(obs):
-                # 视觉复检通过：清理已消解的历史失败记录（同 sha 的视觉失败由 ledger 同工具恢复消解）
+                # 视觉复检通过：清理已消解的历史失败记录（同 sha 的视觉失败由 ledger 同工具恢复消解）；
+                # 注意：不得清零 visual_revise_rounds（修订预算跨 visual/inspect 共享，直到新版本生成）。
                 ledger.clear_resolved()
-                state["visual_revise_rounds"] = 0
-                state["visual_failed_sha"] = ""
             return obs
 
         async def guarded(observations: list[Any]) -> AgentAction:
@@ -468,6 +469,17 @@ class AnimationAgentRuntime:
                 None,
             )
             visual_ok = visual_obs is not None and _visual_verdict_passed(visual_obs)
+            inspect_blocking_left = False
+            if inspect_obs is not None:
+                inspect_data = (
+                    inspect_obs.data if hasattr(inspect_obs, "data")
+                    else (inspect_obs if isinstance(inspect_obs, dict) else {})
+                ) or {}
+                inspect_findings = inspect_data.get("findings") or []
+                inspect_blocking_left = any(
+                    isinstance(f, dict) and str(f.get("severity") or "") == "blocking"
+                    for f in inspect_findings
+                )
             if inspect_obs is None and not visual_ok:
                 result.observations.append({
                     "kind": "unverified_visual",
@@ -476,12 +488,15 @@ class AnimationAgentRuntime:
                 })
                 if result.status == "ok":
                     result.status = "degraded"
-            # 持续缺陷 / 存在未消解失败：结果绝不伪装为 ok
+            # 持续缺陷 / 存在未消解失败（含 visual pass 但 inspect 持续 blocking 达修复上限）：结果绝不伪装为 ok
             unresolved = ledger.unresolved()
-            if unresolved or (visual_obs is not None and not visual_ok):
+            if unresolved or inspect_blocking_left or (visual_obs is not None and not visual_ok):
                 result.status = "failed"
                 if not result.error:
-                    result.error = "visual_unresolved" if (visual_obs is not None and not visual_ok) else "unresolved_failures"
+                    if visual_obs is not None and not visual_ok:
+                        result.error = "visual_unresolved"
+                    else:
+                        result.error = "unresolved_failures"
                 if unresolved:
                     result.observations.append({
                         "kind": "unresolved_failures",
