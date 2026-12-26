@@ -31,7 +31,7 @@ ROLES: tuple[str, ...] = (
 )
 
 #: 源的类型（对应前端顶部 tab）
-SOURCE_KINDS: tuple[str, ...] = ("llm", "embedding", "rerank", "tts", "image")
+SOURCE_KINDS: tuple[str, ...] = ("llm", "embedding", "rerank", "tts", "image", "subject_detector")
 
 #: 角色 → 允许的源类型（P2：绑定前校验，避免把 TTS 源绑到 LLM 角色之后
 #: 在运行期才报「未安装 LLM provider」这种难以定位的错误）
@@ -278,6 +278,26 @@ def get_source(source_id: str, public: bool = True) -> Optional[dict[str, Any]]:
     return None
 
 
+def subject_detector_sources() -> dict[str, dict[str, Any]]:
+    """Return the latest saved source per detector, ordered by preference."""
+    with _LOCK:
+        sources = [src for src in _read()["sources"] if src.get("kind") == "subject_detector"]
+    sources.sort(key=lambda src: (src.get("updated_at", 0), src["id"]), reverse=True)
+    selected = {}
+    for src in sources:
+        provider = str(src.get("provider") or "")
+        if not provider or provider in selected:
+            continue
+        secrets = _secret_config_fields("subject_detector", provider)
+        config = {
+            key: decrypt_secret(value) if key in secrets and isinstance(value, str) else value
+            for key, value in (src.get("config") or {}).items()
+            if key not in secrets or has_key()
+        }
+        selected[provider] = {"id": src["id"], "updated_at": src["updated_at"], "config": config}
+    return selected
+
+
 def create_source(payload: dict[str, Any]) -> dict[str, Any]:
     """新建源。必填：name；kind ∈ SOURCE_KINDS；provider = 门面实现名。"""
     name = str(payload.get("name") or "").strip()
@@ -333,6 +353,8 @@ def update_source(source_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                         f"源仍被角色绑定（{', '.join(sorted(bound))}），不能改类型；"
                         "请先解绑这些角色"
                     )
+            previous_kind = src.get("kind")
+            previous_provider = src.get("provider")
             for key in ("name", "kind", "provider", "base_url", "proxy"):
                 if key in payload and payload[key] is not None:
                     src[key] = str(payload[key])
@@ -340,6 +362,10 @@ def update_source(source_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 src["timeout_sec"] = float(payload["timeout_sec"])
             if "headers" in payload and isinstance(payload["headers"], dict):
                 src["headers"] = dict(payload["headers"])
+            if "subject_detector" in (previous_kind, src.get("kind")) and (
+                previous_kind != src.get("kind") or previous_provider != src.get("provider")
+            ):
+                src["config"] = {}
             if "config" in payload:
                 src["config"] = _encrypt_config(
                     str(src.get("kind") or ""), str(src.get("provider") or ""),
