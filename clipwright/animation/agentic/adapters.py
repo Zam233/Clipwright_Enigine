@@ -42,12 +42,43 @@ def failures_from_mg_def(mg_def: dict[str, Any]) -> list[Failure]:
 
 def failures_from_result(result: dict[str, Any]) -> list[Failure]:
     out: list[Failure] = []
+    raw_issues = result.get("issues")
+    if isinstance(raw_issues, list):
+        for it in raw_issues:
+            if not isinstance(it, dict):
+                continue
+            sev = str(it.get("severity") or "error").strip().lower()
+            if sev not in ("error", "blocking", "fatal", "critical"):
+                continue
+            # 仅消费结构化视觉体检 issue（visual_judge），避免误伤普通工具输出的字符串 issues
+            if not any(k in it for k in ("failure_id", "dimension", "code")):
+                continue
+            fid = str(it.get("failure_id") or it.get("code") or "MG_VISUAL_BLOCKING")
+            category = str(it.get("dimension") or it.get("category") or "visual")
+            observed = str(
+                it.get("message") or it.get("observation") or it.get("code") or fid
+            )
+            loc: dict[str, Any] = {"failure_id": fid}
+            if isinstance(it.get("element_index"), int):
+                loc["element_index"] = int(it["element_index"])
+            out.append(
+                Failure(
+                    "MG_VISUAL_BLOCKING",
+                    category,
+                    severity="blocking",
+                    scope="artifact",
+                    location=loc,
+                    observed=observed,
+                    fix_hint=str(it.get("suggested_fix") or observed),
+                    retryable=True,
+                )
+            )
     errors = list(result.get("qa_errors") or [])
     if result.get("error"):
         errors.append(str(result["error"]))
     for text in errors:
         code, category = _code_for(str(text))
-        loc: dict[str, Any] = {}
+        loc = {}
         m = re.search(r"elements\[(\d+)\]", str(text))
         if m:
             loc["element_index"] = int(m.group(1))
