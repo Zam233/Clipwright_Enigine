@@ -75,6 +75,9 @@ def composition(child):
     primitive('counter', from_val=0, to_val=float('nan')),
     primitive('counter', from_val=0, to_val=1, decimals=999),
     primitive('clip_wipe', direction='diagonal'),
+    primitive('svg_path', d='M0 0 C100 200'),
+    primitive('svg_path', d='M0 0 L1e999 20'),
+    primitive('image', src='%2e%2e%2fsecret.png'),
     primitive('image', src='https://invalid.invalid/example.png'),
     primitive('group', children=[primitive('mesh')]),
     {**primitive('group', children=[]), 'keyframes': [dict(time=0, opacity=1)]},
@@ -139,3 +142,31 @@ def test_paused_timeline_random_access_in_chromium():
         assert mid[4:] == pytest.approx([.125, 1.1])
         assert not failures
         browser.close()
+
+
+def test_named_beat_is_reserved_and_late_trigger_is_precise():
+    graph = scene(beats=[dict(id='late', trigger_sec=11.8), dict(trigger_sec=2)], nodes=[
+        dict(kind='kinetic_headline', title='first'),
+        dict(kind='kinetic_headline', title='second', beat_id='late')])
+    groups = LayoutSolver().solve(graph)['elements']
+    assert [g['keyframes'][1]['time'] for g in groups] == [2, 11.8]
+
+
+def test_scene_video_preview_waits_for_cold_probe(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from clipwright.animation.hyperframes_renderer import HyperframesRenderer
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(HyperframesRenderer, 'ais_available', AsyncMock(return_value=False))
+    probe = AsyncMock(return_value=True)
+    render = AsyncMock(return_value=None)
+    monkeypatch.setattr(HyperframesRenderer, 'await_available', probe)
+    monkeypatch.setattr(HyperframesRenderer, 'render_mg_html_to_mov', render)
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    response = client.post('/api/animation/preview', json={'scene_graph': scene().model_dump(mode='json')})
+    probe.assert_awaited_once()
+    render.assert_awaited_once()
+    assert 'data-counter=' in render.await_args.args[0]
+    assert response.status_code == 500  # Mock renderer deliberately returns no file.
