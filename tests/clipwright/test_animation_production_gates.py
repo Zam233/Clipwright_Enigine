@@ -289,6 +289,34 @@ def test_composition_context_is_localized_per_clip_and_prompt_exposes_beat_ids()
     assert "speech_001" not in prompt and "[2.5s]" not in prompt
 
 
+def test_marker_animation_layer_routes_to_semantic_tracks():
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.schema.timeline import ClipKind, Timeline, Track
+
+    agent = AnimationAgent()
+    assert agent._marker_animation_layer(
+        {"payload": {"style": {"layer": "bg_anim"}}}, "mg_dynamic",
+    ) == "bg_anim"
+    assert agent._marker_animation_layer({"anim_id": "bg_particles"}) == "bg_anim"
+    assert agent._marker_animation_layer({"anim_id": "accent_underline"}) == "accent_anim"
+    assert agent._marker_animation_layer({"anim_id": "mg_dynamic"}) == "main_anim"
+
+    timeline = Timeline(
+        id="tl_layers", duration_sec=2.0,
+        tracks=[Track(id="legacy_main", kind=ClipKind.ANIMATION, index=1, metadata={})],
+    )
+    main = agent._ensure_anim_track(timeline, "main_anim")
+    assert main.id == "legacy_main"
+    bg = agent._ensure_anim_track(timeline, "bg_anim")
+    accent = agent._ensure_anim_track(timeline, "accent_anim")
+    assert len({main.id, bg.id, accent.id}) == 3
+    assert bg.metadata["layer"] == "bg_anim" and accent.metadata["layer"] == "accent_anim"
+    assert agent._ensure_anim_track(timeline, "bg_anim").id == bg.id
+    assert agent._ensure_anim_track(timeline, "unknown_layer").id == main.id
+    assert len(timeline.tracks) == 3
+    assert all(t.kind == ClipKind.ANIMATION for t in timeline.tracks)
+
+
 @pytest.mark.asyncio
 async def test_subject_provider_api_config_apply_switch_and_cache_invalidation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
