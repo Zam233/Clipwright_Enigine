@@ -772,3 +772,25 @@ def test_b31_custom_background_refreshes_derived_gradient() -> None:
     assert bible.background.color == "#000000"
     assert bible.background.gradient[0] == "#000000"
     assert "#f5efe6" not in bible.background.gradient
+
+
+def test_b31_persona_background_override_keeps_surface_text_readable_and_consistent() -> None:
+    from clipwright.animation.style_bible import StyleBible, resolve_style_bible
+    from clipwright.utils.color_contrast import wcag_contrast_ratio
+
+    warm = StyleBible.from_blueprint({"visual_theme_id": "warm_paper_handdrawn"}).to_dict()
+    from_existing = resolve_style_bible(
+        existing=warm,
+        visual_config={"background_color": "#101010"},
+    )
+    fresh = StyleBible.from_blueprint({
+        "visual_theme_id": "warm_paper_handdrawn",
+        "visual_config": {"background_color": "#101010"},
+    })
+    for bible in (from_existing, fresh):
+        assert bible.palette["background"] == "#101010"
+        assert wcag_contrast_ratio(bible.palette["text"], bible.palette["surface"]) >= 4.5
+        assert wcag_contrast_ratio(bible.palette["text"], bible.palette["background"]) >= 4.5
+        assert bible.background.gradient[0] == "#101010"
+    assert from_existing.palette == fresh.palette
+    assert from_existing.background.gradient == fresh.background.gradient
