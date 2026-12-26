@@ -693,6 +693,9 @@ def _parse_text_stroke(value: Any) -> tuple[float, tuple[int, int, int, int] | N
 
 def _build_specs(mg_def: dict[str, Any], params: dict[str, Any]) -> list[ElementSpec]:
     """把 `mg_def` 解析成 `ElementSpec` 列表；任何不支持的东西抛 `FastPathIneligible`。"""
+    # 兼容 `coverage_report` 的 `(name, mg_def)` 基准条目形态。
+    if isinstance(mg_def, tuple) and len(mg_def) == 2 and isinstance(mg_def[1], dict):
+        mg_def = mg_def[1]
     if not isinstance(mg_def, dict):
         raise FastPathIneligible("mg_def 不是对象")
     elements = mg_def.get("elements")
