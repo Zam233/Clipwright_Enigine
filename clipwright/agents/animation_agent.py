@@ -938,14 +938,54 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 }
         return None
 
+    @staticmethod
+    def _find_subject_detect_targets(
+        timeline: Any, workspace_root: str = ""
+    ) -> list[dict[str, Any]]:
+        """Collect enabled media clips that need independent subject windows."""
+        targets: list[dict[str, Any]] = []
+        for track in (getattr(timeline, "tracks", None) or []):
+            tkind = str(getattr(track, "kind", "") or "").strip().lower()
+            if tkind not in ("video", "image"):
+                continue
+            for clip in (getattr(track, "clips", None) or []):
+                if getattr(clip, "enabled", True) is False:
+                    continue
+                meta = getattr(clip, "metadata", None) or {}
+                if meta.get("storyboard_anchor"):
+                    continue
+                raw_src = (
+                    getattr(clip, "source_path", None)
+                    or meta.get("local_path")
+                    or meta.get("source_path")
+                    or getattr(clip, "asset_id", "")
+                )
+                src = str(raw_src or "").strip()
+                if not src or src.startswith(("http://", "https://", "data:")):
+                    continue
+                try:
+                    offset = float(getattr(clip, "source_offset_sec", 0.0) or 0.0)
+                    dur = float(getattr(clip, "duration_sec", 0.0) or 0.0)
+                    timeline_start = float(getattr(clip, "start_sec", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    offset, dur, timeline_start = 0.0, 0.0, 0.0
+                targets.append({
+                    "clip_id": str(getattr(clip, "id", "") or ""),
+                    "video_path": src,
+                    "workspace_root": str(workspace_root or ""),
+                    "start_sec": round(max(0.0, offset), 3),
+                    "end_sec": round(max(0.05, offset + max(0.1, dur)), 3),
+                    "source_offset_sec": offset,
+                    "duration_sec": dur,
+                    "timeline_start_sec": timeline_start,
+                    "timeline_end_sec": timeline_start + max(0.1, dur),
+                })
+        return targets
+
     async def _assemble_composition_context(
         self, timeline: Any, context: Any = None, input_data: Any = None
     ) -> dict[str, Any]:
-        """装配口播节拍 + 动态字幕带 + frame_subject_detect 安全区上下文。
-
-        只通过语义能力 ``frame_subject_detect`` 调主体检测（不直接 import CV）；
-        能力不可用/无视频/检测失败均为可解释空态，不阻断动画阶段。
-        """
+        """Assemble speech timing, dynamic caption band and one subject window per clip."""
         from clipwright.animation.speech_beats import (
             caption_band_from_timeline,
             extract_speech_context,
@@ -953,7 +993,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         try:
             speech = extract_speech_context(timeline)
-        except Exception as exc:  # noqa: BLE001 — 上下文纯辅助，失败不阻断
+        except Exception as exc:  # noqa: BLE001 — speech extraction is auxiliary
             logger.info("AnimationAgent: speech context 提取失败（跳过）: %s", exc)
             speech = {
                 "beats": [], "triggers": [],
@@ -963,7 +1003,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 "beats_per_sec": 0.0, "duration_sec": 0.0,
                 "caption_track_kind": "",
             }
-        subject: dict[str, Any] = {
+        empty_subject: dict[str, Any] = {
             "available": False,
             "reason": "no_video_source",
             "provider": "",
@@ -977,11 +1017,19 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             or ((getattr(context, "extra_params", None) or {}).get("workspace_root") if context is not None else "")
             or ""
         )
-        target = self._find_subject_detect_target(timeline, ws_root)
-        if target is not None:
-            subject["reason"] = "capability_unavailable"
-            subject["video_path"] = target["video_path"]
-            subject["clip_id"] = target["clip_id"]
+        clip_contexts: dict[str, dict[str, Any]] = {}
+        top_subject = dict(empty_subject)
+        for target in self._find_subject_detect_targets(timeline, ws_root):
+            entry: dict[str, Any] = {
+                **empty_subject,
+                "reason": "capability_unavailable",
+                "clip_id": target["clip_id"],
+                "video_path": target["video_path"],
+                "start_sec": target["start_sec"],
+                "end_sec": target["end_sec"],
+                "timeline_start_sec": target["timeline_start_sec"],
+                "timeline_end_sec": target["timeline_end_sec"],
+            }
             try:
                 kwargs: dict[str, Any] = {
                     "video_path": target["video_path"],
@@ -994,37 +1042,34 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 status = str(getattr(res, "status", "") or "").rsplit(".", 1)[-1].lower()
                 out = getattr(res, "output", None) or {}
                 if status in ("success", "ok") and isinstance(out, dict):
-                    zones = out.get("safe_zones")
-                    avoid = out.get("recommended_avoid_boxes")
-                    segs = out.get("segments")
-                    subject = {
+                    entry.update({
                         "available": bool(out.get("available", True)),
                         "reason": str(out.get("reason") or ""),
                         "provider": str(out.get("provider") or ""),
                         "subject_anchor": str(out.get("subject_anchor") or "none"),
-                        "safe_zones": dict(zones) if isinstance(zones, dict) else {},
-                        "recommended_avoid_boxes": list(avoid) if isinstance(avoid, list) else [],
-                        "segments": list(segs) if isinstance(segs, list) else [],
-                        "video_path": target["video_path"],
-                        "clip_id": target["clip_id"],
-                        "start_sec": target["start_sec"],
-                        "end_sec": target["end_sec"],
-                    }
+                        "safe_zones": dict(out.get("safe_zones") or {}) if isinstance(out.get("safe_zones"), dict) else {},
+                        "recommended_avoid_boxes": list(out.get("recommended_avoid_boxes") or []) if isinstance(out.get("recommended_avoid_boxes"), list) else [],
+                        "segments": list(out.get("segments") or []) if isinstance(out.get("segments"), list) else [],
+                    })
+                    for _key in ("provider_id", "model", "detector_signature", "clips"):
+                        if _key in out:
+                            entry[_key] = out[_key]
                 elif status == "not_found":
-                    # 能力缺失由 BaseAgent.call_tool 返回结构化 NOT_FOUND，这里优雅降级
-                    subject["reason"] = "capability_unavailable"
+                    entry["reason"] = "capability_unavailable"
                 else:
-                    subject["reason"] = str(
-                        getattr(res, "error", "") or status or "subject_detect_failed"
-                    )[:200]
-            except Exception as exc:  # noqa: BLE001 — 能力调用失败不阻断动画
-                subject["reason"] = f"error: {exc}"[:200]
+                    entry["reason"] = str(getattr(res, "error", "") or status or "subject_detect_failed")[:200]
+            except Exception as exc:  # noqa: BLE001 — detector errors are first-class degraded state
+                entry["reason"] = f"error: {exc}"[:200]
+            clip_contexts[target["clip_id"]] = entry
+            if top_subject.get("reason") == "no_video_source":
+                top_subject = entry
         return {
             **speech,
-            "subject_detection": subject,
-            "subject_anchor": str(subject.get("subject_anchor") or "none"),
-            "safe_zones": subject.get("safe_zones") or {},
-            "recommended_avoid_boxes": subject.get("recommended_avoid_boxes") or [],
+            "subject_detection": top_subject,
+            "clips": clip_contexts,
+            "subject_anchor": str(top_subject.get("subject_anchor") or "none"),
+            "safe_zones": top_subject.get("safe_zones") or {},
+            "recommended_avoid_boxes": top_subject.get("recommended_avoid_boxes") or [],
             "available_composition_modes": [
                 "sidebar_companion",
                 "smooth_pan_split_screen",
@@ -1151,33 +1196,135 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             logger.debug("AnimationAgent: clip background sampling skipped: %s", exc)
         return out
 
-    def _composition_scene_context_fields(self) -> dict[str, Any]:
+    def _composition_scene_context_fields(
+        self, clip: Any = None, duration_s: float | None = None,
+    ) -> dict[str, Any]:
         comp = getattr(self, "_composition_context", None)
         if not self._has_meaningful_composition_context(comp):
             return {}
-        return {
-            "speech_beats": list(comp.get("beats") or []),
-            "caption_band": dict(comp.get("caption_band") or {}),
-            "subject_anchor": str(comp.get("subject_anchor") or "none"),
-            "safe_zones": dict(comp.get("safe_zones") or {}),
-            "recommended_avoid_boxes": list(comp.get("recommended_avoid_boxes") or []),
+        clips = comp.get("clips") if isinstance(comp.get("clips"), dict) else {}
+        clip_id = str(getattr(clip, "id", "") or "")
+        entry = clips.get(clip_id) if clip_id else None
+        subject = entry if isinstance(entry, dict) else (comp.get("subject_detection") or {})
+        clip_start = start = None
+        clip_end = None
+        if clip is not None:
+            try:
+                start = float(getattr(clip, "start_sec", 0.0) or 0.0)
+                dur = duration_s if duration_s is not None else getattr(clip, "duration_sec", 0.0)
+                clip_start = start
+                clip_end = start + float(dur or 0.0)
+            except (TypeError, ValueError):
+                start = clip_start = clip_end = None
+
+        beats = list(comp.get("beats") or [])
+        if clip is not None and start is not None and clip_end is not None:
+            local_beats: list[dict[str, Any]] = []
+            for beat in beats:
+                if not isinstance(beat, dict):
+                    continue
+                try:
+                    trig = float(beat.get("trigger_sec", beat.get("time_sec", beat.get("at_sec", 0.0))))
+                except (TypeError, ValueError):
+                    continue
+                if trig < start - 1e-6 or trig > clip_end + 1e-6:
+                    continue
+                local = trig - start
+                item = dict(beat)
+                item["trigger_sec"] = round(max(0.0, local), 6)
+                item["time_sec"] = item["trigger_sec"]
+                item["at_sec"] = item["trigger_sec"]
+                if item.get("exit_sec") is not None:
+                    try:
+                        item["exit_sec"] = round(
+                            min(float(dur or 0.0), max(0.05, float(item["exit_sec"]) - start)), 6
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                local_beats.append(item)
+            beats = local_beats
+
+        raw_band = dict(comp.get("caption_band") or {})
+        band = raw_band
+        if clip is not None and start is not None and clip_end is not None and raw_band.get("present"):
+            clip_bands = [
+                b for b in (raw_band.get("clips") or [])
+                if isinstance(b, dict)
+                and float(b.get("start_sec", 0.0) or 0.0) < clip_end - 1e-6
+                and float(b.get("end_sec", 0.0) or 0.0) > start + 1e-6
+            ]
+            if clip_bands:
+                dominant = max(clip_bands, key=lambda b: (float(b.get("height_px", 0.0)), -float(b.get("y", 0.0))))
+                top = min(float(b.get("y", 0.0)) for b in clip_bands)
+                bottom = max(float(b.get("bottom", 0.0)) for b in clip_bands)
+                band = {
+                    **raw_band,
+                    "present": True,
+                    "position": dominant.get("position", "bottom"),
+                    "y": dominant.get("y", 0.0),
+                    "height": dominant.get("height", 0.0),
+                    "height_px": dominant.get("height_px", 0.0),
+                    "top": top,
+                    "bottom": bottom,
+                    "windows": [
+                        {
+                            **w,
+                            "start_sec": round(max(0.0, float(w.get("start_sec", 0.0)) - start), 6),
+                            "end_sec": round(max(0.0, float(w.get("end_sec", 0.0)) - start), 6),
+                        }
+                        for w in (raw_band.get("windows") or [])
+                        if isinstance(w, dict)
+                        and float(w.get("end_sec", 0.0) or 0.0) > start + 1e-6
+                        and float(w.get("start_sec", 0.0) or 0.0) < clip_end - 1e-6
+                    ],
+                }
+            else:
+                band = {**raw_band, "present": False, "height": 0.0, "height_px": 0.0, "windows": []}
+
+        avoid = list(subject.get("recommended_avoid_boxes") or [])
+        if band.get("present") and band.get("bottom", 0.0) > band.get("top", 0.0):
+            cap_box = {
+                "x": 0.0, "y": round(float(band.get("top", 0.0)), 4), "w": 1.0,
+                "h": round(float(band["bottom"]) - float(band.get("top", 0.0)), 4),
+                "label": "caption_band",
+            }
+            if all(item.get("label") != "caption_band" for item in avoid if isinstance(item, dict)):
+                avoid.append(cap_box)
+        out = {
+            "speech_beats": list(beats),
+            "caption_band": band,
+            "subject_anchor": str(subject.get("subject_anchor") or "none"),
+            "safe_zones": dict(subject.get("safe_zones") or {}),
+            "recommended_avoid_boxes": avoid,
+            "layout_avoid_boxes": avoid,
+            "subject_detection": subject,
             "composition_context": comp,
         }
+        if clip_id:
+            out["clip_id"] = clip_id
+        return out
 
     @staticmethod
-    def _format_composition_context_prompt(comp: Any) -> str:
+    def _format_composition_context_prompt(comp: Any, clip_id: str = "") -> str:
         """压缩为可注入 LLM prompt 的自主构图上下文（无有效数据返回空串）。"""
         if not isinstance(comp, dict) or not AnimationAgent._has_meaningful_composition_context(comp):
             return ""
         lines: list[str] = ["## 自主构图与口播节拍上下文（M4）"]
-        subj = (
-            comp.get("subject_detection")
-            if isinstance(comp.get("subject_detection"), dict) else {}
-        )
-        avoid = comp.get("recommended_avoid_boxes") or []
+        clips = comp.get("clips") if isinstance(comp.get("clips"), dict) else {}
+        active = clips.get(str(clip_id or ""))
+        if isinstance(active, dict) and active:
+            subj = active
+            avoid = active.get("recommended_avoid_boxes") or []
+            zones = active.get("safe_zones") or {}
+            anchor = active.get("subject_anchor", "none")
+        else:
+            subj = comp.get("subject_detection") if isinstance(comp.get("subject_detection"), dict) else {}
+            avoid = comp.get("recommended_avoid_boxes") or []
+            zones = comp.get("safe_zones") or {}
+            anchor = comp.get("subject_anchor", "none")
         if subj.get("available") or avoid:
             lines.append(
-                f"- 人物位置/锚点 subject_anchor={comp.get('subject_anchor', 'none')}"
+                f"- 人物位置/锚点 subject_anchor={anchor}"
                 + (f"；provider={subj.get('provider')}" if subj.get("provider") else "")
             )
             if avoid:
@@ -1185,7 +1332,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     "- 推荐避让框 recommended_avoid_boxes: "
                     + json.dumps(avoid[:8], ensure_ascii=False)[:600]
                 )
-            zones = comp.get("safe_zones") or {}
             if zones:
                 lines.append(
                     "- 安全区 safe_zones: " + json.dumps(zones, ensure_ascii=False)[:400]
@@ -3537,11 +3683,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 scene_context["style_hint"] = payload_style.strip()
 
             # M4/B4.7：口播节拍 / 字幕带 / 人物安全区注入 scene_context 与生成描述
-            _comp_fields = self._composition_scene_context_fields()
+            _comp_fields = self._composition_scene_context_fields(vid_clip)
             if _comp_fields:
                 scene_context.update(_comp_fields)
             _comp_prompt = self._format_composition_context_prompt(
-                getattr(self, "_composition_context", {}) or {}
+                getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(vid_clip, "id", "") or "")
             )
             if _comp_prompt:
                 gen_content = f"{gen_content}\n\n{_comp_prompt}"
@@ -4325,11 +4471,16 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 )
             if isinstance(payload_style, str) and payload_style.strip():
                 scene_ctx["style_hint"] = payload_style.strip()
-            _comp_fields = self._composition_scene_context_fields()
+            _comp_fields = self._composition_scene_context_fields(c)
             if _comp_fields:
                 scene_ctx.update(_comp_fields)
+            scene_ctx["animation_mode"] = "overlay"
+            scene_ctx["animation_layer"] = "main_anim"
+            _bg_ctx = await self._clip_background_context(c, dur_s)
+            if _bg_ctx:
+                scene_ctx.update(_bg_ctx)
             _comp_prompt = self._format_composition_context_prompt(
-                getattr(self, "_composition_context", {}) or {}
+                getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(c, "id", "") or "")
             )
             if _comp_prompt:
                 gen_content = f"{gen_content}\n\n{_comp_prompt}"
@@ -4428,11 +4579,16 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 )
             if isinstance(payload_style, str) and payload_style.strip():
                 scene_ctx["style_hint"] = payload_style.strip()
-            _comp_fields = self._composition_scene_context_fields()
+            _comp_fields = self._composition_scene_context_fields(c)
             if _comp_fields:
                 scene_ctx.update(_comp_fields)
+            scene_ctx["animation_mode"] = "overlay"
+            scene_ctx["animation_layer"] = "main_anim"
+            _bg_ctx = await self._clip_background_context(c, dur_s)
+            if _bg_ctx:
+                scene_ctx.update(_bg_ctx)
             _comp_prompt = self._format_composition_context_prompt(
-                getattr(self, "_composition_context", {}) or {}
+                getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(c, "id", "") or "")
             )
             if _comp_prompt:
                 gen_desc = f"{gen_desc}\n\n{_comp_prompt}"
@@ -4553,7 +4709,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             scene_context["style_hint"] = payload_style.strip()
 
         # M4/B4.7：口播节拍 / 字幕带 / 人物安全区注入 scene_context 与生成描述
-        _comp_fields = self._composition_scene_context_fields()
+        _comp_fields = self._composition_scene_context_fields(vid_clip, duration)
         if _comp_fields:
             scene_context.update(_comp_fields)
 
@@ -4576,7 +4732,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             gen_description = gen_description + self._format_image_index_prompt(self._image_index)
 
         _comp_prompt = self._format_composition_context_prompt(
-            getattr(self, "_composition_context", {}) or {}
+            getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(vid_clip, "id", "") or "")
         )
         if _comp_prompt:
             gen_description = f"{gen_description}\n\n{_comp_prompt}"
