@@ -200,6 +200,11 @@ class AnimationAgentRuntime:
                              "mode": {"type": "string", "enum": ["fast_deterministic", "full_vlm"]}},
             "revise_mg": {"mg_def": {"type": "object"}, "findings": {"type": "array"},
                           "brief": {"type": "string"}},
+            "set_clip_framing": {
+                "clip_id": {"type": "string"},
+                "framing_keyframes": {"type": "array", "items": {"type": "object"}},
+                "dry_run": {"type": "boolean"},
+            },
         }
         schemas = [{
             "type": "function",
