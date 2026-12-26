@@ -46,92 +46,88 @@ def test_visual_judge_plugin_catches_newline_leak_and_external_url():
     assert res_good.output["score"] == 5.0
 
 
-def test_two_stage_animation_safety_and_stage_b_local_repair(tmp_path: Path):
-    from clipwright.animation.two_stage import run_two_stage_animation, validate_mg_def_safety
+def test_visual_loop_repairs_escaped_newline_and_safety(monkeypatch):
+    """两阶段孤岛归档后，视觉修复闭环迁移到主路径 visual_judge + revise_mg。"""
+    from types import SimpleNamespace
+
+    from clipwright.animation import agent_tool_impl
     from plugins.visual_judge.judge import VisualJudgeTool
 
-    # 1. 安全门禁拦截 mg_html / <script> / 外链
-    errs = validate_mg_def_safety({
-        "mg_html": "<script>alert(1)</script>",
-        "elements": [{"type": "image", "src": "https://cdn.example.com/a.png"}],
-    })
-    assert len(errs) >= 3
+    bad_mg = {
+        "animation_id": "mg_q1",
+        "width": 1920,
+        "height": 1080,
+        "duration_sec": 3.0,
+        "elements": [
+            {
+                "type": "text",
+                "content": "降格：第一行\\n第二行",
+                "x": 160,
+                "y": 360,
+                "width": 1600,
+                "font_size": 60,
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1.0},
+                    {"time": 3.0, "opacity": 1.0},
+                ],
+            },
+            {
+                "type": "image",
+                "src": "https://cdn.example.com/a.png",
+                "x": 100,
+                "y": 500,
+                "width": 120,
+                "height": 120,
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1.0},
+                    {"time": 3.0, "opacity": 1.0},
+                ],
+            },
+        ],
+    }
+    first = asyncio.run(VisualJudgeTool().execute(mg_def=bad_mg)).output
+    assert first["passed"] is False
+    codes = {it["code"] for it in first["issues"]}
+    assert "escaped_newline_leak" in codes
+    assert "external_image_url_blocked" in codes
 
-    # 2. 两阶段编排：首次 Stage B 输出带字面 \n，被 visual_judge 拦住后只重跑 Stage B，不重跑 Stage A
-    stage_a_calls = 0
-    stage_b_calls = 0
-
-    async def fake_stage_a(**kwargs: Any) -> dict[str, Any]:
-        nonlocal stage_a_calls
-        stage_a_calls += 1
-        return {
-            "clip_id": kwargs["clip_id"],
-            "scene_id": kwargs["scene_id"],
-            "shot_type": "quote",
-            "motion_intent": "居中引文卡淡入",
-            "duration_sec": 4.0,
-            "text_segments": ["巴赫金：降格"],
-        }
-
-    async def fake_stage_b(*, compiled: Any, repair_feedback: list[str]) -> dict[str, Any]:
-        nonlocal stage_b_calls
-        stage_b_calls += 1
-        if stage_b_calls == 1:
-            return {
-                "animation_id": "mg_q1",
-                "width": 1920,
-                "height": 1080,
-                "elements": [
-                    {"type": "text", "content": "降格：第一行\\n第二行", "x": 160, "y": 360, "width": 1600, "font_size": 60},
+    fixed_mg = {
+        "animation_id": "mg_q1",
+        "width": 1920,
+        "height": 1080,
+        "duration_sec": 3.0,
+        "elements": [
+            {
+                "type": "text",
+                "content": "降格：第一行\n第二行",
+                "x": 160,
+                "y": 360,
+                "width": 1600,
+                "font_size": 60,
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1.0},
+                    {"time": 3.0, "opacity": 1.0},
                 ],
             }
-        # 第二次收到反馈，修复为真实换行
-        assert len(repair_feedback) >= 1
-        return {
-            "animation_id": "mg_q1",
-            "width": 1920,
-            "height": 1080,
-            "elements": [
-                {"type": "text", "content": "降格：第一行\n第二行", "x": 160, "y": 360, "width": 1600, "font_size": 60},
-            ],
-        }
+        ],
+    }
 
-    judge_tool = VisualJudgeTool()
+    class FakeLLM:
+        async def generate(self, **kwargs):
+            return SimpleNamespace(
+                success=True, content=json.dumps(fixed_mg, ensure_ascii=False)
+            )
 
-    async def judge_fn(*, mg_def: dict[str, Any], blueprint: dict[str, Any]) -> dict[str, Any]:
-        r = await judge_tool.execute(mg_def=mg_def)
-        return r.output
-
-    result = asyncio.run(
-        run_two_stage_animation(
-            workspace_root=tmp_path,
-            clip_id="quote_01",
-            scene_id="A08",
-            text_segments=["巴赫金：降格"],
-            duration_sec=4.0,
-            shot_type="quote",
-            visual_direction={"animation_style": "editorial_clean", "color_palette": {"primary": "#4F6BED"}},
-            stage_a_planner=fake_stage_a,
-            stage_b_generator=fake_stage_b,
-            judge_callable=judge_fn,
-            max_stage_b_repairs=2,
+    monkeypatch.setattr("clipwright.services.llm.LLMService", lambda: FakeLLM())
+    rev = asyncio.run(
+        agent_tool_impl.revise_mg(
+            mg_def=bad_mg,
+            findings=[{"observation": "escaped_newline_leak"}, {"observation": "external_image_url_blocked"}],
         )
     )
-
-    assert stage_a_calls == 1
-    assert stage_b_calls == 2
-    assert result.repair_attempts == 1
-    assert result.safe_validated is True
-    assert result.judge_verdict is not None
-    assert result.judge_verdict["passed"] is True
-
-    plan_file = tmp_path / result.plan_artifact_path
-    prompt_file = tmp_path / result.prompt_artifact_path
-    assert plan_file.exists()
-    assert prompt_file.exists()
-    bp_json = json.loads(plan_file.read_text(encoding="utf-8"))
-    assert bp_json["clip_id"] == "quote_01"
-    assert "Stage B Localized Repair Feedback" in prompt_file.read_text(encoding="utf-8")
+    assert rev["success"] is True and rev["mg_def"] and rev["html"]
+    second = asyncio.run(VisualJudgeTool().execute(mg_def=rev["mg_def"])).output
+    assert second["passed"] is True
 
 
 def test_sfx_spotter_plugin_cooldown_and_priority():
