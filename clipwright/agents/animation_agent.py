@@ -3616,7 +3616,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         """Opt-in agentic loop; returns MGGenerator-shaped result or {} to fallback."""
         logger.warning("AnimationAgent: agentic loop 启动")
         try:
-            from clipwright.animation.agentic_runtime import AnimationAgentRuntime, mg_fingerprint
+            from clipwright.animation.agentic_runtime import (
+                AnimationAgentRuntime,
+                _visual_verdict_passed,
+                mg_fingerprint,
+            )
             from clipwright.services.llm import LLMService
             default_args: dict[str, Any] = {
                 "description": description, "text_content": text_content,
@@ -3633,15 +3637,27 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             if _bg_frames_ctx:
                 default_args["background_frames"] = list(_bg_frames_ctx)
 
+            def _obs_tool_name(_obs: Any) -> str:
+                if hasattr(_obs, "tool"):
+                    return str(getattr(_obs, "tool", "") or "")
+                return str(_obs.get("tool") or "") if isinstance(_obs, dict) else ""
+
+            def _obs_payload(_obs: Any) -> dict[str, Any]:
+                if hasattr(_obs, "data"):
+                    _d = getattr(_obs, "data", {})
+                elif isinstance(_obs, dict):
+                    _d = _obs
+                else:
+                    _d = {}
+                return _d if isinstance(_d, dict) else {}
+
             def _latest_mg_info(observations: list[Any]) -> tuple[int, str, Any]:
                 latest_idx = -1
                 latest_sha = ""
                 latest_raw: Any = None
                 for _idx, _obs in enumerate(observations):
-                    _d = _obs.data if hasattr(_obs, "data") else (
-                        _obs if isinstance(_obs, dict) else {}
-                    )
-                    if isinstance(_d, dict) and _d.get("mg_def"):
+                    _d = _obs_payload(_obs)
+                    if _d.get("mg_def"):
                         latest_idx = _idx
                         latest_raw = _d
                         latest_sha = str(_d.get("evidence_sha") or "") or mg_fingerprint(
@@ -3649,24 +3665,24 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         )
                 return latest_idx, latest_sha, latest_raw
 
-            def _has_bound_visual_evidence(observations: list[Any]) -> bool:
+            def _visual_evidence_state(observations: list[Any]) -> tuple[bool, bool]:
+                """返回 (是否存在绑定到最新 mg 版本的视觉证据, 是否存在已通过的对应证据)。"""
                 idx, sha, _raw = _latest_mg_info(observations)
                 if idx < 0:
-                    return False
+                    return False, False
+                has_evidence = False
+                has_passed = False
                 for _obs in observations[idx + 1 :]:
-                    _tool = getattr(_obs, "tool", "")
-                    if _tool not in ("visual_judge", "inspect_frames"):
+                    if _obs_tool_name(_obs) not in ("visual_judge", "inspect_frames"):
                         continue
-                    _d = _obs.data if hasattr(_obs, "data") else (
-                        _obs if isinstance(_obs, dict) else {}
-                    )
-                    if not isinstance(_d, dict):
-                        continue
+                    _d = _obs_payload(_obs)
                     _ev = str(_d.get("evidence_sha") or "")
                     if sha and _ev and _ev != sha:
                         continue
-                    return True
-                return False
+                    has_evidence = True
+                    if _visual_verdict_passed(_obs):
+                        has_passed = True
+                return has_evidence, has_passed
 
             # 预算按 MAX_REVISE_ROUNDS 动态计算：首轮生成/预览/抽帧/visual_judge(+inspect)
             # 约 5-6 call，每轮 revise 最坏约 5 call；保证首轮失败 + 2 轮完整修复不被预算截断。
@@ -3752,10 +3768,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     mg.setdefault("qa", qa_report(mg["mg_def"]))
                     logger.warning("AnimationAgent: agentic result success=%s error=%s elements=%d",
                                    mg.get("success"), mg.get("error"), len(mg["mg_def"].get("elements") or []))
-                    # 视觉证据复用：仅当第一轮没有任何绑定到当前 mg 版本的视觉证据
-                    # （visual_judge 通过 / inspect_frames）时才补跑第二轮；
-                    # vision 不可用但 visual_judge 已通过时不得重复 preview/capture/visual_judge。
-                    if _has_bound_visual_evidence(result.observations):
+                    # 视觉证据复用：绑定到当前 mg 版本且已通过的 visual_judge/inspect_frames 直接复用；
+                    # 若第一轮已因视觉/检查失败达修复上限，也不得重启新预算重复消耗；
+                    # 仅当真正缺少可用视觉证据时才补跑第二轮。
+                    _has_evidence, _has_passed_evidence = _visual_evidence_state(result.observations)
+                    if _has_passed_evidence or (_has_evidence and result.status == "failed"):
                         vis_observations = list(result.observations)
                     else:
                         # 视觉循环回到 Agent：把 mg 作为观察交给同一个 Agent，由它决定
@@ -3770,20 +3787,22 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         logger.warning("AnimationAgent: visual loop status=%s actions=%s",
                                        vis.status, [(a.kind, a.name) for a in vis.actions])
                         vis_observations = list(vis.observations)
-                    latest_mg = next((o for o in reversed(vis_observations)
-                                      if getattr(o, "data", {}).get("mg_def")), None)
+                    latest_mg = None
+                    for _obs in reversed(vis_observations):
+                        _d = _obs_payload(_obs)
+                        if _d.get("mg_def"):
+                            latest_mg = _obs
+                            break
                     if latest_mg is not None:
-                        mg = latest_mg.data
+                        mg = _obs_payload(latest_mg)
                     _vis_idx, _vis_sha, _vis_raw = _latest_mg_info(vis_observations)
 
                     def _bound_tool_obs(tool_name: str) -> Any:
                         for _obs in reversed(vis_observations):
-                            if getattr(_obs, "tool", "") != tool_name:
+                            if _obs_tool_name(_obs) != tool_name:
                                 continue
-                            _d = _obs.data if hasattr(_obs, "data") else (
-                                _obs if isinstance(_obs, dict) else {}
-                            )
-                            _ev = str(_d.get("evidence_sha") or "") if isinstance(_d, dict) else ""
+                            _d = _obs_payload(_obs)
+                            _ev = str(_d.get("evidence_sha") or "")
                             if _vis_sha and _ev and _ev != _vis_sha:
                                 continue
                             return _obs
@@ -3792,9 +3811,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     inspect_obs = _bound_tool_obs("inspect_frames")
                     visual_obs = _bound_tool_obs("visual_judge")
                     if inspect_obs is not None:
-                        findings = (getattr(inspect_obs, "data", {}) or {}).get("findings") or []
+                        findings = _obs_payload(inspect_obs).get("findings") or []
                     elif visual_obs is not None:
-                        _vd = getattr(visual_obs, "data", {}) or {}
+                        _vd = _obs_payload(visual_obs)
                         _raw_v = _vd.get("issues") or _vd.get("findings") or []
                         findings = []
                         for _item in (_raw_v if isinstance(_raw_v, list) else []):
