@@ -307,24 +307,18 @@ def _extract_mg_element_boxes(mg_def: dict[str, Any]) -> list[tuple[float, float
 
 
 def _record_render_ffmpeg_cmds(
-    svc: Any, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch
 ) -> list[list[str]]:
     """Spy on RenderService FFmpeg invocations while delegating to real execution."""
     from clipwright.services import render as render_mod
 
     cmds: list[list[str]] = []
-    orig_run_ff = svc._run_ff
     orig_tracked = render_mod.run_tracked_ff
-
-    def _spy_run_ff(cmd: list[str], **kw: Any) -> Any:
-        cmds.append(list(cmd))
-        return orig_run_ff(cmd, **kw)
 
     def _spy_tracked(cmd: list[str], **kw: Any) -> Any:
         cmds.append(list(cmd))
         return orig_tracked(cmd, **kw)
 
-    monkeypatch.setattr(svc, "_run_ff", _spy_run_ff)
     monkeypatch.setattr(render_mod, "run_tracked_ff", _spy_tracked)
     return cmds
 
@@ -3090,12 +3084,12 @@ async def test_F19_T1_03_render_service_merges_overlay_chains_within_2_reencodes
     tl.tracks.append(pure.tracks[2].model_copy(update={"index": len(tl.tracks)}))
 
     svc = RenderService(work_dir=str(tmp_path / "wd_f19_t1_03"))
-    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    cmds = _record_render_ffmpeg_cmds(monkeypatch)
     out_mp4 = tmp_path / "f19_merged.mp4"
     res = await svc.render(tl, out_mp4, width=320, height=180, fps=10.0)
     assert res.success, res.error
     assert probe_mp4(res.output_path or out_mp4)["video"] is not None
-    assert count_lossy_reencodes(cmds) <= 2
+    assert 1 <= count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier1
@@ -6282,12 +6276,12 @@ async def test_F19_T2_03_5_concurrent_clips_across_3_layers_stay_within_2_passes
     assert sum(len(t.clips) for t in tl.tracks) == 5
 
     svc = RenderService(work_dir=str(tmp_path / "wd_5clips"))
-    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    cmds = _record_render_ffmpeg_cmds(monkeypatch)
     res = await svc.render(
         tl, str(tmp_path / "5clips.mp4"), width=640, height=360, fps=10, force_render=True
     )
     assert res.success is True, res.error
-    assert count_lossy_reencodes(cmds) <= 2
+    assert 1 <= count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier2
@@ -6937,7 +6931,7 @@ async def test_F24_T2_05_style_bible_bg_hex_propagates_to_render_color_source(
     tl = make_pure_animation_timeline(bg_color="#f5efe6", duration_sec=1.5)
     assert tl.metadata["style_bible"]["palette"]["background"] == "#f5efe6"
     svc = RenderService(work_dir=str(tmp_path / "wd_paper"))
-    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    cmds = _record_render_ffmpeg_cmds(monkeypatch)
     out_mp4 = tmp_path / "paper_bg.mp4"
     res = await svc.render(tl, str(out_mp4), width=320, height=180, fps=10, force_render=True)
     assert res.success is True, res.error
@@ -7691,12 +7685,12 @@ async def test_T3_10_10_scene_full_animation_browser_pool_and_render_2_passes(
 
     tl = make_pure_animation_timeline(duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_t310"))
-    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    cmds = _record_render_ffmpeg_cmds(monkeypatch)
     out_mp4 = tmp_path / "t3_10.mp4"
     res = await svc.render(tl, str(out_mp4), width=640, height=360, fps=10, force_render=True)
     assert res.success is True, res.error
     assert probe_mp4(res.output_path or out_mp4)["video"] is not None
-    assert count_lossy_reencodes(cmds) <= 2
+    assert 1 <= count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier3
@@ -8395,7 +8389,7 @@ async def test_T4_01_knowledge_longform_explainer_full_pipeline(
         assert tracks["t_anim_main"].clips[0].metadata["mg_def"] == items[0]["mg_def"]
 
         svc = RenderService(work_dir=str(tmp_path / "wd_t401"))
-        cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+        cmds = _record_render_ffmpeg_cmds(monkeypatch)
         out_mp4 = tmp_path / "t4_01_out.mp4"
         res = await svc.render(
             tl, str(out_mp4), width=640, height=360, fps=15,
@@ -8406,7 +8400,7 @@ async def test_T4_01_knowledge_longform_explainer_full_pipeline(
         info = probe_mp4(target_mp4)
         assert info["video"] is not None and info["has_audio"]
         assert_av_sync(info, max_drift_sec=0.1)
-        assert cmds and count_lossy_reencodes(cmds) <= 2
+        assert 1 <= count_lossy_reencodes(cmds) <= 2
     finally:
         task_blackboard.clear(tid)
 
@@ -8512,7 +8506,7 @@ async def test_T4_04_pure_animation_explainer_zero_footage_full_render(
     wav = synthetic_media.make_audio_wav("t4_04.wav", duration=2.0)
     tl = make_pure_animation_timeline(audio_path=wav, duration_sec=2.0)
     svc = RenderService(work_dir=str(tmp_path / "wd_t404"))
-    cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
+    cmds = _record_render_ffmpeg_cmds(monkeypatch)
     out_mp4 = tmp_path / "t4_04_out.mp4"
     res = await svc.render(
         tl, str(out_mp4), width=640, height=360, fps=15, audio_file_path=str(wav), force_render=True
@@ -8522,7 +8516,7 @@ async def test_T4_04_pure_animation_explainer_zero_footage_full_render(
     info = probe_mp4(target_mp4)
     assert info["video"] is not None and info["has_audio"] and info["color_space"] == "bt709"
     assert_av_sync(info, max_drift_sec=0.1)
-    assert count_lossy_reencodes(cmds) <= 2
+    assert 1 <= count_lossy_reencodes(cmds) <= 2
 
 
 @pytest.mark.e2e_tier4
