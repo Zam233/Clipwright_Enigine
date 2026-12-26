@@ -487,10 +487,27 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
 
         issues.extend(self._check_text_animation_style(timeline))
         issues.extend(self._check_text_contrast_rules(timeline, constraints))
+        # 持久化视觉证据（由真实抽帧 visual_judge 落盘）必须优先于任何静态回退；
+        # 即使能力插件此刻未加载，failed/degraded 事实也必须被质检保留。
+        handled_visual_clip_ids: set[str] = set()
+        for track in timeline.tracks or []:
+            for clip in track.clips or []:
+                meta = getattr(clip, "metadata", None) or {}
+                mg_def = meta.get("mg_def") if isinstance(meta, dict) else None
+                if not isinstance(mg_def, dict) or not mg_def:
+                    continue
+                status, review_issues = self._persisted_visual_review_issues(clip, mg_def)
+                if status:
+                    handled_visual_clip_ids.add(str(getattr(clip, "id", "") or ""))
+                    issues.extend(review_issues)
         if self.resolve_tool("visual_judge") is not None:
-            issues.extend(await self._check_visual_judge_clips(timeline))
+            issues.extend(await self._check_visual_judge_clips(
+                timeline, skip_clip_ids=handled_visual_clip_ids,
+            ))
         else:
-            issues.extend(self._check_mg_clip_rules(timeline))
+            issues.extend(self._check_mg_clip_rules(
+                timeline, skip_clip_ids=handled_visual_clip_ids,
+            ))
 
 
         # ── 判定 ──
@@ -1200,11 +1217,16 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
         return issues
 
     @staticmethod
-    def _check_mg_clip_rules(timeline: Timeline) -> list[QualityIssue]:
+    def _check_mg_clip_rules(
+        timeline: Timeline, skip_clip_ids: set[str] | None = None,
+    ) -> list[QualityIssue]:
         """共享确定性视觉规则：对 clip.metadata.mg_def 做文本卫生/空关键帧/对比度硬检。"""
         issues: list[QualityIssue] = []
+        skip_ids = skip_clip_ids or set()
         for track in timeline.tracks or []:
             for clip in track.clips or []:
+                if str(getattr(clip, "id", "") or "") in skip_ids:
+                    continue
                 meta = getattr(clip, "metadata", None) or {}
                 if not isinstance(meta, dict):
                     continue
@@ -1264,20 +1286,75 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                             ))
         return issues
 
-    async def _check_visual_judge_clips(self, timeline: Timeline) -> list[QualityIssue]:
-        """能力可用时经语义能力 visual_judge 抽检带 mg_def 的动画片段。
+    @staticmethod
+    def _persisted_visual_review_issues(
+        clip: Any, mg_def: dict[str, Any],
+    ) -> tuple[str, list[QualityIssue]]:
+        """将生成链落盘的视觉复核结论转换为质检问题。
 
-        生产生成链已落盘的 `visual_review`（绑定当前 mg_def 指纹）优先：
-        - failed：直接作为 error，绝不让失败片段被静态回退误判为通过；
-        - degraded：保留降级事实并上报警告，不伪装成完整视觉验证；
-        - ok：已有真实像素证据，不再用静态 judge 覆盖。
-        仅当缺少可用持久化证据（或指纹已过期）时才回退静态规则检查。
+        返回 `(status, issues)`；`status` 为空表示缺少可用证据（或指纹已过期），
+        调用方应回退静态/工具检查。
         """
         from clipwright.animation.agentic_runtime import mg_fingerprint
 
+        meta = getattr(clip, "metadata", None) or {}
+        if not isinstance(meta, dict):
+            return "", []
+        review = meta.get("visual_review")
+        status = ""
+        findings: list[Any] = []
+        reasons: list[str] = []
+        if isinstance(review, dict):
+            review_fp = str(review.get("mg_fingerprint") or "").strip()
+            current_fp = mg_fingerprint(mg_def)
+            if review_fp and review_fp != current_fp:
+                return "", []
+            status = str(review.get("status") or "").strip().lower()
+            raw_findings = meta.get("visual_findings") or []
+            findings = raw_findings if isinstance(raw_findings, list) else []
+            raw_reasons = review.get("degraded_reasons") or []
+            if isinstance(raw_reasons, list):
+                reasons = [str(x) for x in raw_reasons if str(x).strip()]
+            if not reasons and review.get("evidence_status") == "incomplete_background":
+                reasons = ["incomplete_background"]
+        else:
+            status = str(meta.get("visual_status") or "").strip().lower()
+        clip_id = str(getattr(clip, "id", "") or "")
+        if status == "ok":
+            return "ok", []
+        if status == "degraded":
+            detail = ", ".join(reasons) or "visual_evidence_degraded"
+            return "degraded", [QualityIssue(
+                severity="warning", category="animation",
+                message=f"视觉质检降级（{clip_id}）: {detail}",
+                location=clip_id,
+            )]
+        if status == "failed":
+            observations = [
+                str(item.get("observation") or item.get("message") or "")
+                for item in findings
+                if isinstance(item, dict)
+                and str(item.get("severity") or "error").strip().lower()
+                in ("error", "blocking", "fatal", "critical", "high")
+            ]
+            detail = "；".join(x for x in observations if x) or "视觉质检未通过"
+            return "failed", [QualityIssue(
+                severity="error", category="animation",
+                message=f"持久视觉质检失败（{clip_id}）: {detail}",
+                location=clip_id,
+            )]
+        return "", []
+
+    async def _check_visual_judge_clips(
+        self, timeline: Timeline, skip_clip_ids: set[str] | None = None,
+    ) -> list[QualityIssue]:
+        """能力可用时经语义能力 visual_judge 抽检带 mg_def 的动画片段。"""
+        skip_ids = skip_clip_ids or set()
         mg_clips: list[tuple[Any, dict[str, Any]]] = []
         for track in timeline.tracks or []:
             for clip in track.clips or []:
+                if str(getattr(clip, "id", "") or "") in skip_ids:
+                    continue
                 meta = getattr(clip, "metadata", None) or {}
                 if isinstance(meta, dict) and isinstance(meta.get("mg_def"), dict) and meta["mg_def"]:
                     mg_clips.append((clip, meta["mg_def"]))
@@ -1285,52 +1362,6 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             return []
         issues: list[QualityIssue] = []
         for clip, mg_def in mg_clips:
-            meta = getattr(clip, "metadata", None) or {}
-            review = meta.get("visual_review") if isinstance(meta, dict) else None
-            persisted_status = ""
-            persisted_findings: list[Any] = []
-            persisted_reasons: list[str] = []
-            if isinstance(review, dict):
-                review_fp = str(review.get("mg_fingerprint") or "").strip()
-                current_fp = mg_fingerprint(mg_def)
-                if not review_fp or review_fp == current_fp:
-                    persisted_status = str(review.get("status") or "").strip().lower()
-                    raw_findings = meta.get("visual_findings") or []
-                    persisted_findings = raw_findings if isinstance(raw_findings, list) else []
-                    raw_reasons = review.get("degraded_reasons") or []
-                    if isinstance(raw_reasons, list):
-                        persisted_reasons = [str(x) for x in raw_reasons if str(x).strip()]
-                    if not persisted_reasons and review.get("evidence_status") == "incomplete_background":
-                        persisted_reasons = ["incomplete_background"]
-            elif isinstance(meta, dict):
-                persisted_status = str(meta.get("visual_status") or "").strip().lower()
-
-            if persisted_status == "failed":
-                observations = [
-                    str(item.get("observation") or item.get("message") or "")
-                    for item in persisted_findings
-                    if isinstance(item, dict)
-                    and str(item.get("severity") or "error").strip().lower()
-                    in ("error", "blocking", "fatal", "critical", "high")
-                ]
-                detail = "；".join(x for x in observations if x) or "视觉质检未通过"
-                issues.append(QualityIssue(
-                    severity="error", category="animation",
-                    message=f"持久视觉质检失败（{getattr(clip, 'id', '')}）: {detail}",
-                    location=getattr(clip, "id", None),
-                ))
-                continue
-            if persisted_status == "degraded":
-                detail = ", ".join(persisted_reasons) or "visual_evidence_degraded"
-                issues.append(QualityIssue(
-                    severity="warning", category="animation",
-                    message=f"视觉质检降级（{getattr(clip, 'id', '')}）: {detail}",
-                    location=getattr(clip, "id", None),
-                ))
-                continue
-            if persisted_status == "ok":
-                continue
-
             try:
                 res = await self.call_tool(
                     "visual_judge",
