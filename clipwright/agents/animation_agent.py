@@ -1033,44 +1033,40 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             subject["video_path"] = target["video_path"]
             subject["clip_id"] = target["clip_id"]
             try:
-                from clipwright.tool.capabilities import resolve as _resolve_cap
-
-                tool = _resolve_cap("frame_subject_detect")
-                overridden = ("call_tool" in getattr(self, "__dict__", {})) or (
-                    type(self).call_tool is not BaseAgent.call_tool
-                )
-                if tool is not None or overridden:
-                    kwargs: dict[str, Any] = {
+                kwargs: dict[str, Any] = {
+                    "video_path": target["video_path"],
+                    "start_sec": target["start_sec"],
+                    "end_sec": target["end_sec"],
+                }
+                if ws_root:
+                    kwargs["workspace_root"] = ws_root
+                res = await self.call_tool("frame_subject_detect", **kwargs)
+                status = str(getattr(res, "status", "") or "").rsplit(".", 1)[-1].lower()
+                out = getattr(res, "output", None) or {}
+                if status in ("success", "ok") and isinstance(out, dict):
+                    zones = out.get("safe_zones")
+                    avoid = out.get("recommended_avoid_boxes")
+                    segs = out.get("segments")
+                    subject = {
+                        "available": bool(out.get("available", True)),
+                        "reason": str(out.get("reason") or ""),
+                        "provider": str(out.get("provider") or ""),
+                        "subject_anchor": str(out.get("subject_anchor") or "none"),
+                        "safe_zones": dict(zones) if isinstance(zones, dict) else {},
+                        "recommended_avoid_boxes": list(avoid) if isinstance(avoid, list) else [],
+                        "segments": list(segs) if isinstance(segs, list) else [],
                         "video_path": target["video_path"],
+                        "clip_id": target["clip_id"],
                         "start_sec": target["start_sec"],
                         "end_sec": target["end_sec"],
                     }
-                    if ws_root:
-                        kwargs["workspace_root"] = ws_root
-                    res = await self.call_tool("frame_subject_detect", **kwargs)
-                    status = str(getattr(res, "status", "") or "").rsplit(".", 1)[-1].lower()
-                    out = getattr(res, "output", None) or {}
-                    if status in ("success", "ok") and isinstance(out, dict):
-                        zones = out.get("safe_zones")
-                        avoid = out.get("recommended_avoid_boxes")
-                        segs = out.get("segments")
-                        subject = {
-                            "available": bool(out.get("available", True)),
-                            "reason": str(out.get("reason") or ""),
-                            "provider": str(out.get("provider") or ""),
-                            "subject_anchor": str(out.get("subject_anchor") or "none"),
-                            "safe_zones": dict(zones) if isinstance(zones, dict) else {},
-                            "recommended_avoid_boxes": list(avoid) if isinstance(avoid, list) else [],
-                            "segments": list(segs) if isinstance(segs, list) else [],
-                            "video_path": target["video_path"],
-                            "clip_id": target["clip_id"],
-                            "start_sec": target["start_sec"],
-                            "end_sec": target["end_sec"],
-                        }
-                    else:
-                        subject["reason"] = str(
-                            getattr(res, "error", "") or status or "subject_detect_failed"
-                        )[:200]
+                elif status == "not_found":
+                    # 能力缺失由 BaseAgent.call_tool 返回结构化 NOT_FOUND，这里优雅降级
+                    subject["reason"] = "capability_unavailable"
+                else:
+                    subject["reason"] = str(
+                        getattr(res, "error", "") or status or "subject_detect_failed"
+                    )[:200]
             except Exception as exc:  # noqa: BLE001 — 能力调用失败不阻断动画
                 subject["reason"] = f"error: {exc}"[:200]
         return {
