@@ -4920,24 +4920,60 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         if getattr(self, "_ctx_store", None) is not None:
             try:
+                _visual_review = (
+                    dict(result.get("visual_review") or {})
+                    if isinstance(result.get("visual_review"), dict) else {}
+                )
+                _visual_status = str(
+                    result.get("visual_status") or _visual_review.get("status") or ""
+                ).strip().lower()
+                _degraded_reasons = [
+                    str(item) for item in (_visual_review.get("degraded_reasons") or [])
+                    if str(item).strip()
+                ]
+                _visual_findings = list(result.get("visual_findings") or [])
+                _call_status = (
+                    "failed" if not result.get("success")
+                    else ("degraded" if _visual_status == "degraded" else "success")
+                )
+                _call_error = str(result.get("error") or "")
+                if not _call_error and _visual_status == "degraded":
+                    _call_error = "visual_review_degraded" + (
+                        ": " + ", ".join(_degraded_reasons) if _degraded_reasons else ""
+                    )
                 self._ctx_store.record_call(
                     self._ctx_session_id, self._ctx_task_id, "tool", "generate_mg",
-                    "success" if result.get("success") else "failed",
+                    _call_status,
                     input_summary=str(anim_name)[:200],
-                    output_summary=f"method={result.get('method')} success={bool(result.get('success'))}"[:300],
-                    error=str(result.get("error") or "")[:300],
+                    output_summary=(
+                        f"method={result.get('method')} success={bool(result.get('success'))}"
+                        + (f" visual={_visual_status}" if _visual_status else "")
+                    )[:300],
+                    error=_call_error[:300],
                 )
                 self._ctx_store.record_qa(
                     self._ctx_session_id, self._ctx_task_id, 1,
-                    {"ok": bool(result.get("success")), "errors": result.get("qa_errors") or []},
+                    {
+                        "ok": bool(result.get("success")),
+                        "errors": result.get("qa_errors") or [],
+                        "visual_status": _visual_status,
+                        "evidence_status": str(_visual_review.get("evidence_status") or ""),
+                        "degraded_reasons": _degraded_reasons,
+                        "findings": _visual_findings,
+                        "checked_frames": int(_visual_review.get("checked_frames") or 0),
+                    },
                 )
                 try:
                     from clipwright.services.task_events import emit as _emit
                     _emit(self._ctx_task_id, "tool_result", "AnimationAgent · generate_mg",
                           {"agent": "animation", "tool": "generate_mg",
-                           "status": "success" if result.get("success") else "failed",
+                           "status": _call_status,
                            "method": result.get("method"),
-                           "qa_errors": result.get("qa_errors") or []}, span="subagent")
+                           "qa_errors": result.get("qa_errors") or [],
+                           "visual_status": _visual_status,
+                           "visual_review": _visual_review,
+                           "visual_findings": _visual_findings,
+                           "degraded_reasons": _degraded_reasons}, span="subagent")
                 except Exception:  # noqa: BLE001
                     pass
             except Exception as exc:  # noqa: BLE001
