@@ -67,7 +67,7 @@ _COMMON_KEYS = {
 _TEXT_KEYS = _COMMON_KEYS | {
     "content", "font_size", "font_color", "font_weight", "font_family",
     "letter_spacing", "line_height", "text_shadow", "text_align",
-    "text_stroke", "stroke_width", "stroke_color",
+    "text_stroke", "stroke_width", "stroke_color", "width", "height",
     # `color` 在 HTML 路径里被 STATIC_EXCLUDE_KEYS 排除 → 文本实际用 font_color 默认白；
     # 这里接受但**同样忽略**，保证两条路径输出一致（详见模块 docstring）。
     "color",
