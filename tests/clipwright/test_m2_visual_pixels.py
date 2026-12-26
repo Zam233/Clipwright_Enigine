@@ -1,4 +1,5 @@
 """Regression coverage for the rendered animation visual gate."""
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,7 @@ from clipwright.animation.agent_tool_impl import capture_preview_frames
 from clipwright.animation.agentic.frames import write_preview_html
 
 
-@pytest.mark.asyncio
-async def test_browser_capture_keeps_alpha_and_aligns_background_clock(tmp_path: Path):
+def test_browser_capture_keeps_alpha_and_aligns_background_clock(tmp_path: Path):
     sync = pytest.importorskip("playwright.sync_api")
     with sync.sync_playwright() as playwright:
         if not Path(playwright.chromium.executable_path).is_file():
@@ -30,7 +30,7 @@ async def test_browser_capture_keeps_alpha_and_aligns_background_clock(tmp_path:
         Image.new("RGB", (160, 90), color).save(path)
         backgrounds.append({"path": str(path), "time_sec": 0.5 * idx})
 
-    result = await capture_preview_frames(str(html), background_frames=backgrounds[::-1])
+    result = asyncio.run(capture_preview_frames(str(html), background_frames=backgrounds[::-1]))
 
     assert result["success"] and result["composited"]
     assert result["times"] == [0.0, 0.5, 1.0, 1.5, 2.0]
