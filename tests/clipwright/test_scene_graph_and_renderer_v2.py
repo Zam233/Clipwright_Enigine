@@ -772,3 +772,336 @@ def test_fastpath_group_rendering_and_style_background(tmp_path) -> None:
     bbox = g_im.getbbox()
     assert bbox is not None
     assert abs((bbox[0] + bbox[2]) / 2.0 - 200.0) <= 4.0
+
+
+# ── B1.6 多图层叠加 / 长时长 / 纯动画直出回归 ────────────────────────────────
+
+
+def test_b16_beats_long_short_and_scene_graph_contract() -> None:
+    from clipwright.animation.beats import beats_for_duration
+    from clipwright.schema.scene_graph import BeatTrigger
+
+    beats = beats_for_duration(30.0)
+    assert len(beats) >= 6
+    times = [float(b["time_sec"]) for b in beats]
+    assert times == [0.0, 6.0, 12.0, 18.0, 24.0, 30.0]
+    assert all(times[i] < times[i + 1] for i in range(len(times) - 1))
+    assert times[-1] <= 30.0
+    for beat in beats:
+        assert {"at_sec", "time_sec", "trigger_sec", "event"} <= set(beat)
+        assert float(beat["at_sec"]) == float(beat["time_sec"]) == float(beat["trigger_sec"])
+        BeatTrigger.model_validate(beat)
+
+    graph = AnimationSceneGraph.model_validate({
+        "mode": "overlay", "duration_sec": 30.0, "layer": "main_anim",
+        "beats": beats[:6],
+        "nodes": [{"kind": "kinetic_headline", "title": "三十秒六拍动画"}],
+    })
+    mg = LayoutSolver().solve(graph, width=1920, height=1080)
+    assert mg["duration_sec"] == pytest.approx(30.0)
+    assert validate_mg_json(mg, strict_endpoints=True)[0]
+
+    beats18 = beats_for_duration(18.0)
+    t18 = [float(b["time_sec"]) for b in beats18]
+    assert len(t18) >= 6
+    assert all(t18[i] < t18[i + 1] for i in range(len(t18) - 1))
+    assert t18[-1] <= 18.0
+
+    short = beats_for_duration(4.0)
+    assert 2 <= len(short) <= 4
+    assert [float(b["at_sec"]) for b in short] == [0.0, 1.5, 3.0, 4.0]
+    assert all(b.get("event") for b in short)
+    tiny = beats_for_duration(0.5)
+    assert 2 <= len(tiny) <= 4
+    assert len({float(b["time_sec"]) for b in tiny}) == len(tiny)
+    assert all(float(b["time_sec"]) <= 0.5 for b in tiny)
+
+
+def _b16_box_mg(aid: str, color: str, x: int, y: int = 40, w: int = 100,
+                h: int = 100, dur: float = 1.5) -> dict:
+    return {
+        "animation_id": aid, "width": 320, "height": 180, "duration_sec": dur,
+        "elements": [{
+            "type": "shape", "shape": "rect", "x": x, "y": y, "width": w, "height": h,
+            "background": color,
+            "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": dur, "opacity": 1.0}],
+        }],
+    }
+
+
+def _b16_pure_timeline(*, muted_upper: bool = False, sequential: bool = False):
+    from clipwright.schema.timeline import Clip, Timeline, Track
+
+    bg_mg = {
+        "animation_id": "b16_bg", "width": 320, "height": 180, "duration_sec": 1.5,
+        "elements": [{
+            "type": "bg", "background": "#102030",
+            "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 1.5, "opacity": 1.0}],
+        }],
+    }
+    if sequential:
+        main_clips = [
+            Clip(id="b16_red", kind="animation", asset_id="", track_id="tb16_m",
+                 start_sec=0.0, duration_sec=0.75,
+                 metadata={"layer": "main_anim",
+                           "mg_def": _b16_box_mg("b16_red", "#ff0000", 40, 30, 240, 120, 0.75)}),
+            Clip(id="b16_blue", kind="animation", asset_id="", track_id="tb16_m",
+                 start_sec=0.75, duration_sec=0.75,
+                 metadata={"layer": "main_anim",
+                           "mg_def": _b16_box_mg("b16_blue", "#0000ff", 40, 30, 240, 120, 0.75)}),
+        ]
+        accent_clips = []
+    else:
+        main_clips = [
+            Clip(id="b16_main", kind="animation", asset_id="", track_id="tb16_m",
+                 start_sec=0.0, duration_sec=1.5,
+                 metadata={"layer": "main_anim",
+                           "mg_def": _b16_box_mg("b16_main_red", "#ef4444", 60, 20, 200, 140)}),
+        ]
+        accent_clips = [
+            Clip(id="b16_acc", kind="animation", asset_id="", track_id="tb16_a",
+                 start_sec=0.0, duration_sec=1.5,
+                 metadata={"layer": "accent_anim",
+                           "mg_def": _b16_box_mg("b16_acc_green", "#22c55e", 110, 40, 100, 100)}),
+        ]
+    # Intentionally unsorted track list; z-order must come from layer metadata.
+    tracks = [
+        Track(id="tb16_a", name="accent_anim", kind="animation", index=2,
+              muted=muted_upper, metadata={"layer": "accent_anim"}, clips=accent_clips),
+        Track(id="tb16_bg", name="bg_anim", kind="animation", index=0,
+              metadata={"layer": "bg_anim"},
+              clips=[Clip(id="b16_bg_clip", kind="animation", asset_id="", track_id="tb16_bg",
+                          start_sec=0.0, duration_sec=1.5,
+                          metadata={"layer": "bg_anim", "mg_def": bg_mg})]),
+        Track(id="tb16_m", name="main_anim", kind="animation", index=1,
+              muted=muted_upper, metadata={"layer": "main_anim"}, clips=main_clips),
+        Track(id="tb16_c", name="字幕轨", kind="caption", index=3,
+              clips=[Clip(id="b16_cap", kind="caption", asset_id="", track_id="tb16_c",
+                          start_sec=0.0, duration_sec=1.5, text="测试字幕")]),
+    ]
+    return Timeline(
+        id="b16_pure", width=320, height=180, fps=10.0, duration_sec=1.5, tracks=tracks,
+        metadata={"mode": "full_animation",
+                  "style_bible": {"palette": {"background": "#102030"}}},
+    )
+
+
+def _b16_lossy_reencode_count(cmds: list[list[str]]) -> int:
+    from pathlib import Path
+
+    lossless = {"copy", "qtrle", "prores", "prores_ks", "ffv1", "png", "rawvideo"}
+    exts = {".mp4", ".mkv", ".mov", ".webm", ".ts"}
+    count = 0
+    for cmd in cmds:
+        if not cmd or "ffmpeg" not in Path(str(cmd[0])).stem.lower():
+            continue
+        out = str(cmd[-1])
+        if Path(out).suffix.lower() not in exts:
+            continue
+        name = Path(out).name.lower()
+        if "trim_cache" in out.lower() or name.startswith(("trim_", "fallback_", "gap")):
+            continue
+        vcodec = ""
+        for i, tok in enumerate(cmd[:-1]):
+            if tok in ("-c:v", "-vcodec", "-codec:v", "-c:v:0"):
+                vcodec = str(cmd[i + 1]).strip().lower()
+            elif tok == "-c" and i + 1 < len(cmd):
+                vcodec = str(cmd[i + 1]).strip().lower()
+        if vcodec in lossless or "-vn" in cmd:
+            continue
+        count += 1
+    return count
+
+
+def _b16_extract_pixel(video: Path, t_sec: float, png: Path) -> tuple[int, int, int]:
+    import subprocess
+
+    from PIL import Image
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t_sec:.3f}",
+         "-i", str(video), "-frames:v", "1", str(png)],
+        capture_output=True, check=True,
+    )
+    return Image.open(png).convert("RGB").getpixel((160, 90))
+
+
+def test_b16_extract_segments_z_order_muted_and_mg_def_only() -> None:
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services.render import RenderService
+
+    mg_a = _b16_box_mg("za", "#22c55e", 110)
+    mg_b = _b16_box_mg("zb", "#1d4ed8", 0, 0, 320, 180)
+    mg_m = _b16_box_mg("zm", "#ef4444", 60, 20, 200, 140)
+    t_acc = Track(id="ta", name="accent_anim", kind="animation", index=2,
+                  metadata={"layer": "accent_anim"},
+                  clips=[Clip(id="ca", kind="animation", asset_id="", track_id="ta",
+                              start_sec=0.0, duration_sec=1.0, metadata={"mg_def": mg_a})])
+    t_bg = Track(id="tb", name="bg_anim", kind="animation", index=0,
+                 metadata={"layer": "bg_anim"},
+                 clips=[Clip(id="cb", kind="animation", asset_id="", track_id="tb",
+                             start_sec=0.0, duration_sec=1.0, metadata={"mg_def": mg_b})])
+    t_main = Track(id="tm", name="main_anim", kind="animation", index=1,
+                   metadata={"layer": "main_anim"},
+                   clips=[
+                       Clip(id="cm", kind="animation", asset_id="", track_id="tm",
+                            start_sec=0.0, duration_sec=1.0, metadata={"mg_def": mg_m}),
+                       Clip(id="cm_off", kind="animation", asset_id="", track_id="tm",
+                            start_sec=0.0, duration_sec=1.0, enabled=False,
+                            metadata={"mg_def": mg_m}),
+                   ])
+    t_muted = Track(id="tmute", name="main_anim", kind="animation", index=4, muted=True,
+                    metadata={"layer": "main_anim"},
+                    clips=[Clip(id="cmute", kind="animation", asset_id="", track_id="tmute",
+                                start_sec=0.0, duration_sec=1.0, metadata={"mg_def": mg_m})])
+    t_cap = Track(id="tc", name="字幕轨", kind="caption", index=3,
+                  clips=[Clip(id="cc", kind="caption", asset_id="", track_id="tc",
+                              start_sec=0.0, duration_sec=1.0, text="字幕")])
+    tl = Timeline(id="b16_ord", width=320, height=180, fps=10.0, duration_sec=1.0,
+                  tracks=[t_acc, t_muted, t_main, t_cap, t_bg])
+    _v, _ov, text_ovs, _au, hf = RenderService()._extract_segments(tl)
+    assert [h["layer"] for h in hf] == ["bg_anim", "main_anim", "accent_anim"]
+    assert [h["_track_idx"] for h in hf] == [0, 1, 2]
+    assert all(h["mg_html"] == "" for h in hf)
+    assert all(h.get("mg_def") and h.get("mg_params") == {} for h in hf)
+    assert all("start_sec" in h and "duration_sec" in h for h in hf)
+    assert len(hf) == 3  # muted track + disabled clip excluded
+    assert any(o.get("text") == "字幕" for o in text_ovs)
+
+
+async def test_b16_pure_animation_render_z_order_and_reencode_budget(
+    tmp_path, monkeypatch,
+) -> None:
+    import subprocess
+
+    from clipwright.services import render as render_mod
+    from clipwright.services.render import RenderService
+
+    cmds: list[list[str]] = []
+    orig = render_mod.run_tracked_ff
+
+    def spying(cmd, **kw):
+        cmds.append(list(cmd))
+        return orig(cmd, **kw)
+
+    monkeypatch.setattr(render_mod, "run_tracked_ff", spying)
+    tl = _b16_pure_timeline()
+    svc = RenderService(work_dir=tmp_path / "wd_b16_pure")
+    out = tmp_path / "b16_pure.mp4"
+    res = await svc.render(tl, out, width=320, height=180, fps=10.0, force_render=True)
+    assert res.success is True, res.error
+    target = Path(res.output_path or out)
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=codec_type:format=duration", "-of", "json", str(target)],
+        capture_output=True, text=True, check=True,
+    )
+    import json
+    info = json.loads(probe.stdout)
+    assert info["streams"] and info["streams"][0]["codec_type"] == "video"
+    assert float(info["format"]["duration"]) >= 1.0
+
+    r, g, b = _b16_extract_pixel(target, 0.75, tmp_path / "b16_center.png")
+    assert g > r and g > b, f"accent_anim 应在最上层显示绿色，实际={(r, g, b)}"
+    assert 1 <= _b16_lossy_reencode_count(cmds) <= 2
+
+
+async def test_b16_pure_animation_muted_tracks_show_background(tmp_path) -> None:
+    from clipwright.services.render import RenderService
+
+    tl = _b16_pure_timeline(muted_upper=True)
+    svc = RenderService(work_dir=tmp_path / "wd_b16_muted")
+    out = tmp_path / "b16_muted.mp4"
+    res = await svc.render(tl, out, width=320, height=180, fps=10.0, force_render=True)
+    assert res.success is True, res.error
+    r, g, b = _b16_extract_pixel(Path(res.output_path or out), 0.75, tmp_path / "b16_muted.png")
+    assert r < 60 and b > r, f"仅 bg_anim (#102030) 应可见，实际={(r, g, b)}"
+
+
+async def test_b16_same_layer_sequential_clips_zero_bleed(tmp_path) -> None:
+    from clipwright.services.render import RenderService
+
+    tl = _b16_pure_timeline(sequential=True)
+    svc = RenderService(work_dir=tmp_path / "wd_b16_seq")
+    out = tmp_path / "b16_seq.mp4"
+    res = await svc.render(tl, out, width=320, height=180, fps=10.0, force_render=True)
+    assert res.success is True, res.error
+    target = Path(res.output_path or out)
+    r1, _g1, b1 = _b16_extract_pixel(target, 0.375, tmp_path / "b16_seq_r.png")
+    r2, _g2, b2 = _b16_extract_pixel(target, 1.125, tmp_path / "b16_seq_b.png")
+    assert r1 > 180 and b1 < 60, f"首段应为红色，实际={(r1, _g1, b1)}"
+    assert b2 > 180 and r2 < 60, f"第二段应为蓝色，实际={(r2, _g2, b2)}"
+
+
+async def test_b16_animation_agent_keeps_long_window_duration(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.schema.timeline import Clip, Track
+
+    track = Track(id="anim_b16", name="主动画轨", kind="animation", index=1)
+    vid = Clip(id="vc_long", kind="video", asset_id="a.mp4", track_id="v0",
+               start_sec=0.0, duration_sec=18.0,
+               metadata={"description": "【逻辑动画】mg_dynamic：长片段动画"})
+
+    # 1) 直跑路径（_handle_logic_animation）
+    agent1 = AnimationAgent()
+    agent1._retry_clip_ids = set()
+    agent1._tl_width, agent1._tl_height, agent1._tl_fps = 1920, 1080, 30.0
+    seen: dict[str, float] = {}
+
+    async def fake_llm_mg(_track, _clip, _aid, _name, _text, duration, _marker, _style=None):
+        seen["duration"] = float(duration)
+
+    agent1._handle_llm_mg = fake_llm_mg
+    await agent1._handle_logic_animation(track, vid, "mg_dynamic", "动态动画", {}, {})
+    assert seen["duration"] == pytest.approx(18.0)
+
+    # 2) typed 批量预生成路径（_prefetch_typed_mg）
+    agent2 = AnimationAgent()
+    agent2._mg_typed_cache = {}
+    agent2._fact_clip_ids = set()
+    agent2._anim_fingerprints = {}
+    agent2._tl_width, agent2._tl_height, agent2._tl_fps = 1920, 1080, 30.0
+    agent2._vision_prompt = ""
+    agent2._mg_category_context = {}
+    typed_items: list[dict] = []
+
+    async def fake_chunks(items, _clip_ids):
+        typed_items.extend(items)
+        return {}
+
+    agent2._run_mg_batch_chunks = fake_chunks
+    vid2 = Clip(id="vc_t", kind="video", asset_id="a.mp4", track_id="v0",
+                start_sec=0.0, duration_sec=18.0, metadata={"description": "长片柱状图"})
+    await agent2._prefetch_typed_mg(
+        [(track, vid2, "bar_chart", "柱状图", {}, {})],
+        SimpleNamespace(pipeline_id="b16_p"),
+    )
+    assert typed_items and typed_items[0]["duration_s"] == pytest.approx(18.0)
+
+    # 3) mg_dynamic 批量预生成路径（_prefetch_mg_dynamic）
+    monkeypatch.delenv("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", raising=False)
+    agent3 = AnimationAgent()
+    agent3._mg_batch_cache = {}
+    agent3._image_index = None
+    agent3._persona_prompt = ""
+    agent3._tl_width, agent3._tl_height, agent3._tl_fps = 1920, 1080, 30.0
+    agent3._mg_category_context = {}
+    dyn_items: list[dict] = []
+
+    async def fake_dyn_chunks(items, _clip_ids):
+        dyn_items.extend(items)
+        return {}
+
+    agent3._run_mg_batch_chunks = fake_dyn_chunks
+    vid3 = Clip(id="vc_d", kind="video", asset_id="a.mp4", track_id="v0",
+                start_sec=0.0, duration_sec=18.0, metadata={"description": "长片动态指标"})
+    await agent3._prefetch_mg_dynamic(
+        [(track, vid3, "mg_dynamic", "动态动画", {}, {})],
+        SimpleNamespace(pipeline_id="b16_p2"),
+    )
+    assert dyn_items and dyn_items[0]["duration_s"] == pytest.approx(18.0)
