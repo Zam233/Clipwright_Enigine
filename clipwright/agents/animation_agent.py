@@ -947,6 +947,234 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         self._failed_animations: list[dict[str, Any]] = []
         #: 主 Agent 按失败片段重派时只重跑这些 clip（其余沿用已有动画轨）
         self._retry_clip_ids: set[str] = set()
+        #: M4/B4.7：口播节拍 + 字幕带 + 人物安全区上下文（每次 execute 重新装配）
+        self._composition_context: dict[str, Any] = {}
+
+    # ── M4/B4.7：口播节拍 / 字幕带 / 主体安全区上下文装配 ─────────────
+
+    @staticmethod
+    def _find_subject_detect_target(
+        timeline: Any, workspace_root: str = ""
+    ) -> dict[str, Any] | None:
+        """从时间线找第一个可做主体检测的视频片段（不直接 import CV）。"""
+        for track in (getattr(timeline, "tracks", None) or []):
+            tkind = str(getattr(track, "kind", "") or "").strip().lower()
+            if tkind not in ("video", "image"):
+                continue
+            for clip in (getattr(track, "clips", None) or []):
+                if getattr(clip, "enabled", True) is False:
+                    continue
+                meta = getattr(clip, "metadata", None) or {}
+                raw_src = (
+                    getattr(clip, "source_path", None)
+                    or meta.get("local_path")
+                    or meta.get("source_path")
+                    or getattr(clip, "asset_id", "")
+                )
+                src = str(raw_src or "").strip()
+                if not src or src.startswith(("http://", "https://")):
+                    continue
+                try:
+                    offset = float(getattr(clip, "source_offset_sec", 0.0) or 0.0)
+                    dur = float(getattr(clip, "duration_sec", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    offset, dur = 0.0, 0.0
+                return {
+                    "clip_id": str(getattr(clip, "id", "") or ""),
+                    "video_path": src,
+                    "workspace_root": str(workspace_root or ""),
+                    "start_sec": round(max(0.0, offset), 3),
+                    "end_sec": round(max(0.05, offset + max(0.1, dur)), 3),
+                }
+        return None
+
+    async def _assemble_composition_context(
+        self, timeline: Any, context: Any = None, input_data: Any = None
+    ) -> dict[str, Any]:
+        """装配口播节拍 + 动态字幕带 + frame_subject_detect 安全区上下文。
+
+        只通过语义能力 ``frame_subject_detect`` 调主体检测（不直接 import CV）；
+        能力不可用/无视频/检测失败均为可解释空态，不阻断动画阶段。
+        """
+        from clipwright.animation.speech_beats import (
+            caption_band_from_timeline,
+            extract_speech_context,
+        )
+
+        try:
+            speech = extract_speech_context(timeline)
+        except Exception as exc:  # noqa: BLE001 — 上下文纯辅助，失败不阻断
+            logger.info("AnimationAgent: speech context 提取失败（跳过）: %s", exc)
+            speech = {
+                "beats": [], "triggers": [],
+                "caption_band": caption_band_from_timeline(None),
+                "caption_height_px": 0.0, "caption_y": 0.0,
+                "speech_beat_count": 0, "emphasis_beat_count": 0,
+                "beats_per_sec": 0.0, "duration_sec": 0.0,
+                "caption_track_kind": "",
+            }
+        subject: dict[str, Any] = {
+            "available": False,
+            "reason": "no_video_source",
+            "provider": "",
+            "subject_anchor": "none",
+            "safe_zones": {},
+            "recommended_avoid_boxes": [],
+            "segments": [],
+        }
+        ws_root = str(
+            getattr(self, "_workspace_root", "")
+            or ((getattr(context, "extra_params", None) or {}).get("workspace_root") if context is not None else "")
+            or ""
+        )
+        target = self._find_subject_detect_target(timeline, ws_root)
+        if target is not None:
+            subject["reason"] = "capability_unavailable"
+            subject["video_path"] = target["video_path"]
+            subject["clip_id"] = target["clip_id"]
+            try:
+                from clipwright.tool.capabilities import resolve as _resolve_cap
+
+                tool = _resolve_cap("frame_subject_detect")
+                overridden = ("call_tool" in getattr(self, "__dict__", {})) or (
+                    type(self).call_tool is not BaseAgent.call_tool
+                )
+                if tool is not None or overridden:
+                    kwargs: dict[str, Any] = {
+                        "video_path": target["video_path"],
+                        "start_sec": target["start_sec"],
+                        "end_sec": target["end_sec"],
+                    }
+                    if ws_root:
+                        kwargs["workspace_root"] = ws_root
+                    res = await self.call_tool("frame_subject_detect", **kwargs)
+                    status = str(getattr(res, "status", "") or "").rsplit(".", 1)[-1].lower()
+                    out = getattr(res, "output", None) or {}
+                    if status in ("success", "ok") and isinstance(out, dict):
+                        zones = out.get("safe_zones")
+                        avoid = out.get("recommended_avoid_boxes")
+                        segs = out.get("segments")
+                        subject = {
+                            "available": bool(out.get("available", True)),
+                            "reason": str(out.get("reason") or ""),
+                            "provider": str(out.get("provider") or ""),
+                            "subject_anchor": str(out.get("subject_anchor") or "none"),
+                            "safe_zones": dict(zones) if isinstance(zones, dict) else {},
+                            "recommended_avoid_boxes": list(avoid) if isinstance(avoid, list) else [],
+                            "segments": list(segs) if isinstance(segs, list) else [],
+                            "video_path": target["video_path"],
+                            "clip_id": target["clip_id"],
+                            "start_sec": target["start_sec"],
+                            "end_sec": target["end_sec"],
+                        }
+                    else:
+                        subject["reason"] = str(
+                            getattr(res, "error", "") or status or "subject_detect_failed"
+                        )[:200]
+            except Exception as exc:  # noqa: BLE001 — 能力调用失败不阻断动画
+                subject["reason"] = f"error: {exc}"[:200]
+        return {
+            **speech,
+            "subject_detection": subject,
+            "subject_anchor": str(subject.get("subject_anchor") or "none"),
+            "safe_zones": subject.get("safe_zones") or {},
+            "recommended_avoid_boxes": subject.get("recommended_avoid_boxes") or [],
+            "available_composition_modes": [
+                "sidebar_companion",
+                "smooth_pan_split_screen",
+                "shoulder_floating_card",
+                "brief_fullscreen_cutout",
+            ],
+            "autonomous": True,
+        }
+
+    @staticmethod
+    def _has_meaningful_composition_context(comp: Any) -> bool:
+        if not isinstance(comp, dict) or not comp:
+            return False
+        band = comp.get("caption_band") if isinstance(comp.get("caption_band"), dict) else {}
+        subj = (
+            comp.get("subject_detection")
+            if isinstance(comp.get("subject_detection"), dict) else {}
+        )
+        return bool(
+            comp.get("speech_beat_count")
+            or comp.get("beats")
+            or band.get("present")
+            or subj.get("available")
+            or comp.get("recommended_avoid_boxes")
+        )
+
+    def _composition_scene_context_fields(self) -> dict[str, Any]:
+        comp = getattr(self, "_composition_context", None)
+        if not self._has_meaningful_composition_context(comp):
+            return {}
+        return {
+            "speech_beats": list(comp.get("beats") or []),
+            "caption_band": dict(comp.get("caption_band") or {}),
+            "subject_anchor": str(comp.get("subject_anchor") or "none"),
+            "safe_zones": dict(comp.get("safe_zones") or {}),
+            "recommended_avoid_boxes": list(comp.get("recommended_avoid_boxes") or []),
+            "composition_context": comp,
+        }
+
+    @staticmethod
+    def _format_composition_context_prompt(comp: Any) -> str:
+        """压缩为可注入 LLM prompt 的自主构图上下文（无有效数据返回空串）。"""
+        if not isinstance(comp, dict) or not AnimationAgent._has_meaningful_composition_context(comp):
+            return ""
+        lines: list[str] = ["## 自主构图与口播节拍上下文（M4）"]
+        subj = (
+            comp.get("subject_detection")
+            if isinstance(comp.get("subject_detection"), dict) else {}
+        )
+        avoid = comp.get("recommended_avoid_boxes") or []
+        if subj.get("available") or avoid:
+            lines.append(
+                f"- 人物位置/锚点 subject_anchor={comp.get('subject_anchor', 'none')}"
+                + (f"；provider={subj.get('provider')}" if subj.get("provider") else "")
+            )
+            if avoid:
+                lines.append(
+                    "- 推荐避让框 recommended_avoid_boxes: "
+                    + json.dumps(avoid[:8], ensure_ascii=False)[:600]
+                )
+            zones = comp.get("safe_zones") or {}
+            if zones:
+                lines.append(
+                    "- 安全区 safe_zones: " + json.dumps(zones, ensure_ascii=False)[:400]
+                )
+        band = comp.get("caption_band") if isinstance(comp.get("caption_band"), dict) else {}
+        if band.get("present") or band.get("height_px"):
+            lines.append(
+                "- 动态字幕带 caption_band: "
+                f"y={band.get('y')}, height={band.get('height')}, "
+                f"height_px={band.get('height_px')}（动效与人物构图不得遮挡）"
+            )
+        beats = comp.get("beats") or []
+        if beats:
+            emphasis_n = int(
+                comp.get("emphasis_beat_count")
+                if comp.get("emphasis_beat_count") is not None
+                else sum(1 for b in beats if b.get("emphasis"))
+            )
+            lines.append(
+                f"- 口播词级节拍 speech_beats: 共 {len(beats)} 个，强调 {emphasis_n} 个，"
+                f"密度 {comp.get('beats_per_sec', 0.0)}/s"
+            )
+            for beat in beats[:12]:
+                mark = "强调" if beat.get("emphasis") else "常规"
+                lines.append(
+                    f"  - [{beat.get('trigger_sec', beat.get('time_sec', 0.0))}s] "
+                    f"({mark}) {str(beat.get('text') or '')[:40]}"
+                )
+        lines.append(
+            "- 自主构图决策（禁止写死分屏条件）：综合人物位置 + 口播要点密度 + 视觉风格，"
+            "自主决定侧栏伴随、人物平滑侧移分屏、肩部轻量浮窗或短时全屏动画切出；"
+            "需要侧移时用 set_clip_framing 设置 framing_keyframes（平滑缓动），"
+            "必须避开人物安全区与底部字幕带。"
+        )
+        return "\n".join(lines)[:2400]
 
     # ── 纯动画全片模式（M3 B3.2）───────────────────────────────
 
@@ -1685,6 +1913,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
     ) -> AnimationOutput:
         logger.info("AnimationAgent 开始 pipeline=%s", context.pipeline_id[:12])
         self._pid = context.pipeline_id
+        self._composition_context = {}
         self._background_context = dict(getattr(input_data, "background_context", {}) or {})
         self._retry_clip_ids = {str(x) for x in (getattr(input_data, "retry_clip_ids", None) or [])}
         _extra_ctx = dict(getattr(context, "extra_params", None) or {})
@@ -1759,6 +1988,36 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             self._tl_fps = getattr(timeline, "fps", 0) or 30.0
             self._timeline_meta = dict(getattr(timeline, "metadata", None) or {})
             self._no_xfade = self._compute_no_xfade(timeline, context)
+            # M4/B4.7：口播节拍 + 字幕带 + 人物安全区上下文（纯动画/口播共用）
+            self._workspace_root = str(
+                _extra_ctx.get("workspace_root") or _extra_ctx.get("workspace_project_root") or ""
+            )
+            try:
+                _comp = await self._assemble_composition_context(timeline, context, input_data)
+                if self._has_meaningful_composition_context(_comp):
+                    self._composition_context = _comp
+                    _subj = _comp.get("subject_detection") or {}
+                    add_event(
+                        context.pipeline_id, "animation", "composition_context",
+                        f"自主构图上下文：锚点={_comp.get('subject_anchor', 'none')} "
+                        f"节拍={_comp.get('speech_beat_count', 0)} "
+                        f"字幕带={_comp.get('caption_band', {}).get('height_px', 0)}px "
+                        f"避让框={len(_comp.get('recommended_avoid_boxes') or [])}",
+                        {
+                            "subject_anchor": _comp.get("subject_anchor", "none"),
+                            "subject_available": bool(_subj.get("available")),
+                            "speech_beat_count": _comp.get("speech_beat_count", 0),
+                            "caption_band": {
+                                "present": (_comp.get("caption_band") or {}).get("present", False),
+                                "y": (_comp.get("caption_band") or {}).get("y"),
+                                "height": (_comp.get("caption_band") or {}).get("height"),
+                                "height_px": (_comp.get("caption_band") or {}).get("height_px"),
+                            },
+                        },
+                    )
+            except Exception as exc:  # noqa: BLE001 — 构图上下文失败不阻断动画
+                logger.info("AnimationAgent: 构图上下文装配失败（跳过）: %s", exc)
+                self._composition_context = {}
 
             # 解析视觉风格（LLM 驱动，支持插件覆盖）
             persona_style = await self._resolve_style(
@@ -1932,6 +2191,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         timeline, context, input_data, persona_style,
                     )
                     self._timeline_meta = dict(getattr(timeline, "metadata", None) or {})
+                    if _pure_animation_info and getattr(self, "_composition_context", None):
+                        _pure_animation_info["composition_context"] = self._composition_context
                     add_event(
                         context.pipeline_id, "animation", "pure_layers",
                         f"纯动画三层就绪：{_pure_animation_info.get('scene_count', 0)} 幕 · "
@@ -2222,6 +2483,10 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     "logic_animations": logic_anim_count,
                     "persona_style": persona_style,
                     **({"pure_animation": _pure_animation_info} if _pure_animation_info else {}),
+                    **(
+                        {"composition_context": self._composition_context}
+                        if getattr(self, "_composition_context", None) else {}
+                    ),
                 },
                 generated_mg_count=self._llm_mg_generated,
             )
@@ -3271,6 +3536,16 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             if isinstance(payload_style, str) and payload_style.strip():
                 scene_context["style_hint"] = payload_style.strip()
 
+            # M4/B4.7：口播节拍 / 字幕带 / 人物安全区注入 scene_context 与生成描述
+            _comp_fields = self._composition_scene_context_fields()
+            if _comp_fields:
+                scene_context.update(_comp_fields)
+            _comp_prompt = self._format_composition_context_prompt(
+                getattr(self, "_composition_context", {}) or {}
+            )
+            if _comp_prompt:
+                gen_content = f"{gen_content}\n\n{_comp_prompt}"
+
             async with lock:
                 seen_snapshot = list(seen.values())
             prior = [
@@ -3969,6 +4244,14 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 )
             if isinstance(payload_style, str) and payload_style.strip():
                 scene_ctx["style_hint"] = payload_style.strip()
+            _comp_fields = self._composition_scene_context_fields()
+            if _comp_fields:
+                scene_ctx.update(_comp_fields)
+            _comp_prompt = self._format_composition_context_prompt(
+                getattr(self, "_composition_context", {}) or {}
+            )
+            if _comp_prompt:
+                gen_content = f"{gen_content}\n\n{_comp_prompt}"
             try:
                 persona_dict = self._persona_anim_context_dict(effective_style)
             except Exception:
@@ -4064,6 +4347,14 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 )
             if isinstance(payload_style, str) and payload_style.strip():
                 scene_ctx["style_hint"] = payload_style.strip()
+            _comp_fields = self._composition_scene_context_fields()
+            if _comp_fields:
+                scene_ctx.update(_comp_fields)
+            _comp_prompt = self._format_composition_context_prompt(
+                getattr(self, "_composition_context", {}) or {}
+            )
+            if _comp_prompt:
+                gen_desc = f"{gen_desc}\n\n{_comp_prompt}"
             if img_index:
                 gen_desc = gen_desc + self._format_image_index_prompt(img_index)
             if persona_guide:
@@ -4180,6 +4471,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         if isinstance(payload_style, str) and payload_style.strip():
             scene_context["style_hint"] = payload_style.strip()
 
+        # M4/B4.7：口播节拍 / 字幕带 / 人物安全区注入 scene_context 与生成描述
+        _comp_fields = self._composition_scene_context_fields()
+        if _comp_fields:
+            scene_context.update(_comp_fields)
+
         # 图片语义索引注入 mg_dynamic 生成 prompt — 让 LLM 理解图片内容后
         # 主动选择语义匹配的图片放入动画 image 元素（防图标语义错配）
         gen_description = description
@@ -4190,6 +4486,12 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             )
         if getattr(self, "_image_index", None):
             gen_description = gen_description + self._format_image_index_prompt(self._image_index)
+
+        _comp_prompt = self._format_composition_context_prompt(
+            getattr(self, "_composition_context", {}) or {}
+        )
+        if _comp_prompt:
+            gen_description = f"{gen_description}\n\n{_comp_prompt}"
 
         # 数据/事实型 mg_dynamic → 联网搜索 + **抓正文**，注入事实上下文
         # （门控：描述命中数据/事实关键词 AND 搜索可用才执行；任何异常回退空串）
