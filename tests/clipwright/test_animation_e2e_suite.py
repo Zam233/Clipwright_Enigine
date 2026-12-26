@@ -594,7 +594,7 @@ def test_F03_T1_05_all_type_templates_have_zero_canvas2d_js() -> None:
 def test_F04_T1_01_validator_accepts_all_8_v1_element_types(
     synthetic_media: SyntheticMediaFactory,
 ) -> None:
-    from clipwright.animation.mg.validator import VALID_ELEMENT_TYPES, validate_mg_json
+    from clipwright.animation.mg.validator import VALID_ELEMENT_TYPES, V2_TYPES, validate_mg_json
 
     png = synthetic_media.make_png("badge.png")
     mg_def = {
@@ -627,7 +627,10 @@ def test_F04_T1_01_validator_accepts_all_8_v1_element_types(
              "keyframes": [{"time": 0.0, "opacity": 0}, {"time": 3.0, "opacity": 1}]},
         ],
     }
-    assert {e["type"] for e in mg_def["elements"]} == VALID_ELEMENT_TYPES
+    v1_types = {"text", "shape", "line", "circle", "ring", "arc", "bg", "image"}
+    assert V2_TYPES <= VALID_ELEMENT_TYPES
+    # M1 expanded the registry with v2 primitives; this case still verifies all 8 v1 types.
+    assert {e["type"] for e in mg_def["elements"]} == v1_types == VALID_ELEMENT_TYPES - V2_TYPES
     ok, errs = validate_mg_json(mg_def, strict_endpoints=True)
     assert ok, errs
 
