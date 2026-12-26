@@ -243,6 +243,7 @@ class BrowserRenderPool:
 
         pw: Any = self._playwright
         pw_owned = False
+        pw_cleaned = False
         browser: Any = None
         try:
             if pw is None:
@@ -251,6 +252,7 @@ class BrowserRenderPool:
             if self._epoch != epoch:
                 if pw_owned:
                     await self._stop_playwright_quietly(pw)
+                    pw_cleaned = True
                 raise asyncio.CancelledError("BrowserRenderPool launch superseded")
             if pw_owned:
                 self._playwright = pw
@@ -274,6 +276,7 @@ class BrowserRenderPool:
                     if self._playwright is pw:
                         self._playwright = None
                     await self._stop_playwright_quietly(pw)
+                    pw_cleaned = True
                 raise asyncio.CancelledError("BrowserRenderPool launch superseded")
             pid = await self._query_browser_pid(browser)
             if self._epoch != epoch:
@@ -283,6 +286,7 @@ class BrowserRenderPool:
                     if self._playwright is pw:
                         self._playwright = None
                     await self._stop_playwright_quietly(pw)
+                    pw_cleaned = True
                 raise asyncio.CancelledError("BrowserRenderPool launch superseded")
             self._browser = browser
             self._browser_pid = pid
@@ -297,7 +301,7 @@ class BrowserRenderPool:
                 if self._browser is browser:
                     self._browser = None
                     self._browser_pid = None
-            if pw_owned and pw is not None:
+            if pw_owned and pw is not None and not pw_cleaned:
                 if self._playwright is pw:
                     self._playwright = None
                 await self._stop_playwright_quietly(pw)
@@ -402,6 +406,12 @@ class BrowserRenderPool:
                     asyncio.shield(task),
                     timeout=max(0.25, self.launch_timeout + 1.0),
                 )
+            except asyncio.CancelledError:
+                # 被等待的旧启动任务因代际失效自行取消属于预期；仅当调用方
+                # 本身被取消时才继续向上传播。
+                cur = asyncio.current_task()
+                if cur is not None and cur.cancelling():
+                    raise
             except Exception:
                 pass
 
