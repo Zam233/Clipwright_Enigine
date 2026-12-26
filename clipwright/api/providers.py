@@ -70,8 +70,20 @@ async def available_providers(request: Request = None) -> dict[str, Any]:
         (ContributionKind.RERANK_PROVIDER, rerank_provider_names),
         # 第 20 类：图像生成（image-provider-plugin PRD M2）
         (ContributionKind.IMAGE_PROVIDER, None),
+        # M4：主体检测（B4.1/B4.2）
+        (ContributionKind.SUBJECT_DETECTOR_PROVIDER, None),
     ):
         listed = names() if names else [c.id for _, c in ContributionRegistry.list(kind)]
+        if kind is ContributionKind.SUBJECT_DETECTOR_PROVIDER:
+            try:
+                from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+                for info in SubjectDetectorRegistry.list_providers():
+                    pid = str(info.get("provider_id") or "")
+                    if pid and pid not in listed:
+                        listed.append(pid)
+            except Exception:
+                pass
         out[kind.value] = sorted(set(listed))
         kind_meta: dict[str, dict[str, object]] = {}
         for _, item in ContributionRegistry.list(kind):
@@ -81,8 +93,34 @@ async def available_providers(request: Request = None) -> dict[str, Any]:
                 for k in ("name", "needs_uploader", "clone_supported", "local", "env_key")
                 if k in raw
             }
+            if kind is ContributionKind.SUBJECT_DETECTOR_PROVIDER:
+                for k in ("priority", "is_local", "available"):
+                    if k in raw:
+                        picked[k] = raw[k]
+                cfg_schema = raw.get("config_schema")
+                if isinstance(cfg_schema, dict) and cfg_schema:
+                    picked["config_schema"] = cfg_schema
             if picked:
                 kind_meta[item.id] = picked
+        if kind is ContributionKind.SUBJECT_DETECTOR_PROVIDER:
+            try:
+                from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+                for info in SubjectDetectorRegistry.list_providers():
+                    pid = str(info.get("provider_id") or "")
+                    if not pid:
+                        continue
+                    entry = kind_meta.setdefault(pid, {})
+                    entry.setdefault("name", info.get("display_name") or pid)
+                    entry.setdefault("local", bool(info.get("is_local", True)))
+                    entry["is_local"] = bool(info.get("is_local", True))
+                    entry["priority"] = int(info.get("priority", 0) or 0)
+                    entry["available"] = bool(info.get("available", False))
+                    cfg_schema = info.get("config_schema")
+                    if isinstance(cfg_schema, dict) and cfg_schema:
+                        entry.setdefault("config_schema", cfg_schema)
+            except Exception:
+                pass
         if kind_meta:
             meta_out[kind.value] = kind_meta
     if meta_out:
