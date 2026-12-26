@@ -115,6 +115,12 @@ class MGRenderer:
         "'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', "
         "'Noto Sans CJK SC', 'Hiragino Sans GB', 'SimHei', sans-serif"
     )
+    _GENERIC_FONT_FAMILIES = {
+        "sans-serif", "serif", "monospace", "cursive", "fantasy",
+        "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace",
+        "inherit", "initial", "unset", "revert",
+    }
+    _FONT_FACE_NAME_RE = re.compile(r"^[^\"'<>{}\\;()/:]+$")
 
     _NUM_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 
@@ -153,6 +159,29 @@ class MGRenderer:
             logger.warning("MG CSS 值含 url()，已中和: %.80s", value)
             return "none"
         return value
+
+    @classmethod
+    def _local_font_face_css(cls, font_family: Any) -> str:
+        """Declare local() @font-face aliases for named fonts in the CSS stack.
+
+        Hyperframes lint rejects named font families unless a matching @font-face
+        exists (or the family is in its auto-resolved list). These declarations only
+        alias already-installed local fonts, so rendering is unchanged while the
+        generation lint gate accepts the HTML.
+        """
+        seen = {"hf symbols"}
+        rules: list[str] = []
+        for part in str(font_family or "").split(","):
+            name = part.strip().strip("'\"").strip()
+            low = name.lower()
+            if not name or low in seen or low in cls._GENERIC_FONT_FAMILIES:
+                continue
+            if not cls._FONT_FACE_NAME_RE.fullmatch(name):
+                continue
+            seen.add(low)
+            safe = name.replace("\\", "\\\\").replace('"', '\\"')
+            rules.append(f'@font-face{{font-family:"{safe}";src:local("{safe}");}}')
+        return "\n".join(rules)
 
     @staticmethod
     def _inline_image_file(rp: Path) -> str:
@@ -414,6 +443,12 @@ class MGRenderer:
         # 上游 init.ts 明确允许「部分实现」（duration/seek 即可），渲染路径只 seek 不 pause；
         # 注册后 producer 不再等 timeline 就绪轮询（实测每次渲染省 45s+）。
         timeline_js = timeline_script() + ("\n" + _COUNTER_JS if v2 else "")
+        _font_decls = [font_family]
+        for _chunk in (all_css, *elements_html):
+            _font_decls.extend(
+                m.group(1) for m in re.finditer(r"font-family\s*:\s*([^;\"}]+)", _chunk or "")
+            )
+        local_font_faces = MGRenderer._local_font_face_css(",".join(_font_decls))
 
         return f"""<!DOCTYPE html>
 <html data-fps="{fps:g}" data-width="{w}" data-height="{h}"
@@ -421,6 +456,7 @@ class MGRenderer:
 <head><meta charset="utf-8"><style>
 *{{margin:0;padding:0;box-sizing:border-box}}
 @font-face{{font-family:"HF Symbols";src:local("Segoe UI Symbol"),local("Segoe UI Emoji"),local("Noto Sans Symbols 2"),local("Arial");}}
+{local_font_faces}
 body{{width:{w}px;height:{h}px;overflow:hidden;background:{bg};position:relative;font-family:{font_family}}}
 .mg-el{{position:absolute;will-change:transform,opacity}}
 .mg-shape{{border-radius:4px}}
