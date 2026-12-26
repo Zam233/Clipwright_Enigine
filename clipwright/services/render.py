@@ -1326,14 +1326,85 @@ def _framing_num(value: float) -> str:
     return s if s not in ("", "-0") else "0"
 
 
+def _parse_cubic_bezier(raw: Any) -> tuple[float, float, float, float] | None:
+    """Parse a valid CSS cubic-bezier(x1,y1,x2,y2) timing function."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().lower().replace(" ", "")
+    if not (text.startswith("cubic-bezier(") and text.endswith(")")):
+        return None
+    try:
+        parts = [float(part) for part in text[len("cubic-bezier("):-1].split(",")]
+    except (TypeError, ValueError):
+        return None
+    if len(parts) != 4 or not all(math.isfinite(v) for v in parts):
+        return None
+    x1, y1, x2, y2 = parts
+    if not (0.0 <= x1 <= 1.0 and 0.0 <= x2 <= 1.0):
+        return None
+    return x1, y1, x2, y2
+
+
+def _cubic_bezier_value(progress: float, params: tuple[float, float, float, float]) -> float:
+    x1, y1, x2, y2 = params
+    p = max(0.0, min(1.0, float(progress)))
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        t = (lo + hi) / 2.0
+        x = 3.0 * (1.0 - t) ** 2 * t * x1 + 3.0 * (1.0 - t) * t ** 2 * x2 + t ** 3
+        if x < p:
+            lo = t
+        else:
+            hi = t
+    t = (lo + hi) / 2.0
+    return 3.0 * (1.0 - t) ** 2 * t * y1 + 3.0 * (1.0 - t) * t ** 2 * y2 + t ** 3
+
+
+def _cubic_bezier_u_expr(params: tuple[float, float, float, float], u: str, segments: int = 24) -> str:
+    """Evaluate CSS cubic-bezier(x1,y1,x2,y2) in FFmpeg's expression language."""
+    points = [(0.0, 0.0)]
+    for i in range(1, segments):
+        x = i / segments
+        points.append((x, _cubic_bezier_value(x, params)))
+    points.append((1.0, 1.0))
+    expr = "1"
+    for (x0, y0), (x1, y1) in zip(reversed(points[:-1]), reversed(points[1:])):
+        seg = f"{_framing_num(y0)}+({_framing_num(y1 - y0)})*(({u})-{_framing_num(x0)})/{_framing_num(x1 - x0)}"
+        expr = f"if(lt({u},{_framing_num(x1)}),{seg},{expr})"
+    return f"({expr})"
+
+
+def _framing_easing_expr(name: Any, u: str) -> str:
+    params = _parse_cubic_bezier(name)
+    if params is not None:
+        return _cubic_bezier_u_expr(params, u)
+    return easing_u(name, u)
+
+
 def _framing_easing_key(raw: Any) -> str:
-    """把 framing easing 归一为 `keyframes_expr.EASING_EXPR` 可用的名字。"""
+    """把 framing easing 归一为标准名或 canonical cubic-bezier 字符串。"""
     if not isinstance(raw, str) or not raw.strip():
         return "linear"
     low = raw.strip().lower().replace("_", "-").replace(" ", "")
     direct = _FRAMING_EASING_DIRECT.get(low)
     if direct and direct in EASING_EXPR:
         return direct
+    if low.startswith("cubic-bezier("):
+        parsed = _parse_cubic_bezier(low)
+        if parsed is not None:
+            compact = tuple(round(v, 6) for v in parsed)
+            if compact == (0.42, 0.0, 0.58, 1.0):
+                return "ease-in-out"
+            if compact == (0.25, 0.1, 0.25, 1.0):
+                return "ease-in-out"
+            if compact == (0.0, 0.0, 0.58, 1.0):
+                return "ease-out"
+            return "cubic-bezier(" + ",".join(_framing_num(v) for v in parsed) + ")"
+        return "linear"
     try:
         from clipwright.animation.mg.validator import normalize_easing
 
@@ -1342,16 +1413,6 @@ def _framing_easing_key(raw: Any) -> str:
         normalized = raw.strip()
     key = str(normalized or "linear").strip().lower().replace("_", "-")
     key = _FRAMING_EASING_DIRECT.get(key, key)
-    if key.startswith("cubic-bezier("):
-        # 常见 CSS 预设 + 平滑兜底（前端可精确解贝塞尔，后端只负责平滑运镜）
-        compact = key.replace(" ", "")
-        if compact in ("cubic-bezier(0.42,0,0.58,1)", "cubic-bezier(0.42,0,0.58,1.0)"):
-            return "ease-in-out"
-        if compact in ("cubic-bezier(0.25,0.1,0.25,1)",):
-            return "ease-in-out"
-        if compact in ("cubic-bezier(0,0,0.58,1)", "cubic-bezier(0,0,0.58,1.0)"):
-            return "ease-out"
-        return "ease-in-out"
     return key if key in EASING_EXPR else "linear"
 
 
@@ -1449,7 +1510,7 @@ def _framing_prop_expr(
                 seg = _framing_num(v1)
             else:
                 u = f"(({var}-{_framing_num(t0)})/{_framing_num(span)})"
-                e = easing_u(e0, u)
+                e = _framing_easing_expr(e0, u)
                 seg = (
                     f"{_framing_num(v0)}+({_framing_num(v1)}-"
                     f"{_framing_num(v0)})*({e})"
@@ -1467,6 +1528,9 @@ def _framing_ease_py(name: Any, u: float) -> float:
     """与 keyframes_expr.EASING_EXPR 同公式的 Python 缓动求值（用于 padding 极值采样）。"""
     x = max(0.0, min(1.0, float(u)))
     key = str(name or "linear").strip().lower()
+    params = _parse_cubic_bezier(key)
+    if params is not None:
+        return _cubic_bezier_value(x, params)
     if key in ("linear", ""):
         return x
     if key in ("ease-in", "ease-in-quad"):
@@ -1707,6 +1771,69 @@ def _probe_video_size(src: str) -> tuple[int, int]:
         return (0, 0)
 
 
+def _framing_contain_geometry(
+    cx: float,
+    cy: float,
+    cw: float,
+    ch: float,
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Contain-fit a source sub-rectangle and return window geometry + dest size."""
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw, bh = sw * base_scale, sh * base_scale
+    bx0, by0 = (w - bw) / 2.0, (h - bh) / 2.0
+    swb = max(1e-6, bw * max(0.001, min(1.0, float(cw))))
+    shb = max(1e-6, bh * max(0.001, min(1.0, float(ch))))
+    k = min(w / swb, h / shb)
+    ew, eh = w / k, h / k
+    dw, dh = swb * k, shb * k
+    ex = bx0 + bw * (float(cx) + float(cw) / 2.0) - ew / 2.0
+    ey = by0 + bh * (float(cy) + float(ch) / 2.0) - eh / 2.0
+    return ex, ey, ew, eh, dw, dh
+
+
+def _framing_contain_geometry_exprs(
+    kfs: list[dict[str, Any]],
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+    var: str,
+) -> tuple[str, str, str, str, str, str]:
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw, bh = sw * base_scale, sh * base_scale
+    bx0, by0 = (w - bw) / 2.0, (h - bh) / 2.0
+    cx_e = _framing_prop_expr(kfs, "cx", 0.0, var)
+    cy_e = _framing_prop_expr(kfs, "cy", 0.0, var)
+    cw_e = _framing_prop_expr(kfs, "cw", 1.0, var)
+    ch_e = _framing_prop_expr(kfs, "ch", 1.0, var)
+    swb_e = f"max(0.001,{_framing_num(bw)}*({cw_e}))"
+    shb_e = f"max(0.001,{_framing_num(bh)}*({ch_e}))"
+    k_e = f"min({_framing_num(w)}/({swb_e}),{_framing_num(h)}/({shb_e}))"
+    ew_e = f"({_framing_num(w)}/({k_e}))"
+    eh_e = f"({_framing_num(h)}/({k_e}))"
+    ex_e = f"({_framing_num(bx0)}+{_framing_num(bw)}*(({cx_e})+0.5*({cw_e}))-0.5*({ew_e}))"
+    ey_e = f"({_framing_num(by0)}+{_framing_num(bh)}*(({cy_e})+0.5*({ch_e}))-0.5*({eh_e}))"
+    dw_e = f"(({swb_e})*({k_e}))"
+    dh_e = f"(({shb_e})*({k_e}))"
+    return ex_e, ey_e, ew_e, eh_e, dw_e, dh_e
+
+
 def _framing_crop_constant(kfs: list[dict[str, Any]]) -> tuple[float, float, float, float]:
     first = kfs[0]
     vals = (
@@ -1787,6 +1914,8 @@ def _framing_padding(
     sh: int,
     crop_baked: bool,
     const_geom: tuple[float, float, float, float] | None,
+    *,
+    fit_mode: str = "cover",
 ) -> tuple[int, int, int, int, int, int]:
     """采样整个 clip 时段计算左右/上下所需黑边 padding，并取同比例 IW/IH。"""
     times: set[float] = {0.0, max(0.0, float(dur))}
@@ -1809,6 +1938,10 @@ def _framing_padding(
         ty = float(v["translate_y"])
         if crop_baked:
             ex, ey, ew, eh = 0.0, 0.0, float(w), float(h)
+        elif fit_mode == "contain":
+            ex, ey, ew, eh, _dw, _dh = _framing_contain_geometry(
+                v["cx"], v["cy"], v["cw"], v["ch"], w, h, sw, sh
+            )
         elif const_geom is not None:
             ex, ey, ew, eh = const_geom
         else:
@@ -1858,6 +1991,7 @@ def _build_framing_filter_chains(
     source_width: int = 0,
     source_height: int = 0,
     crop_baked: bool = False,
+    fit_mode: str = "cover",
     input_label: str = "segv",
     tag: str = "frm",
 ) -> tuple[list[str], str]:
@@ -1882,11 +2016,28 @@ def _build_framing_filter_chains(
     s_expr = _framing_prop_expr(kfs, "scale", 1.0, t_var)
     tx_expr = _framing_prop_expr(kfs, "translate_x", 0.0, t_var)
     ty_expr = _framing_prop_expr(kfs, "translate_y", 0.0, t_var)
+    fit = str(fit_mode or "cover").strip().lower()
     crop_const = _framing_crop_is_constant(kfs)
     const_geom: tuple[float, float, float, float] | None = None
+    const_contain_dims: tuple[float, float] | None = None
     dynamic_geom_exprs: tuple[str, str, str, str] | None = None
+    dynamic_contain_dims: tuple[str, str] | None = None
+    contain_unbaked = fit == "contain" and not crop_baked
     if crop_baked:
         const_geom = (0.0, 0.0, float(w), float(h))
+    elif fit == "contain" and crop_const:
+        cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
+        ex0, ey0, ew0, eh0, dw0, dh0 = _framing_contain_geometry(
+            cx0, cy0, cw0, ch0, float(w), float(h), float(sw), float(sh)
+        )
+        const_geom = (ex0, ey0, ew0, eh0)
+        const_contain_dims = (dw0, dh0)
+    elif fit == "contain":
+        contain_exprs = _framing_contain_geometry_exprs(
+            kfs, float(w), float(h), float(sw), float(sh), t_var
+        )
+        dynamic_geom_exprs = contain_exprs[:4]
+        dynamic_contain_dims = (contain_exprs[4], contain_exprs[5])
     elif crop_const:
         cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
         const_geom = _framing_crop_geometry(
@@ -1898,14 +2049,12 @@ def _build_framing_filter_chains(
         )
 
     iw, ih, pad_x, pad_y, _right_pad, _bottom_pad = _framing_padding(
-        kfs, w, h, dur, sw, sh, crop_baked, const_geom
+        kfs, w, h, dur, sw, sh, crop_baked, const_geom, fit_mode=fit
     )
     if const_geom is not None:
         ex0, ey0, ew0, eh0 = const_geom
         ew0 = max(ew0, 1e-3)
         eh0 = max(eh0, 1e-3)
-        # x/y 在 padded 底图坐标中求值：zoompan 窗口宽 ew/S，左缘使有效框中心落在
-        # 输出 (W/2 + tx*W, H/2 + ty*H)。
         x_raw = (
             f"{_framing_num(pad_x + ex0 + ew0 / 2.0)}-"
             f"{_framing_num(ew0)}*(0.5+({tx_expr}))/({s_expr})"
@@ -1932,8 +2081,6 @@ def _build_framing_filter_chains(
     y_expr = f"max(0,min(ih-ih/zoom,({y_raw})))"
 
     chains: list[str] = []
-    # 关键：在 zoompan 之前按时间线目标 fps 重采样输入，保持源时间映射 1:1；
-    # 否则源 25fps→时间线 12fps 时 zoompan d=1 每输入帧只出一帧会变成 0.48x 慢放。
     pre = (
         f"fps={fps_arg},setsar=1,"
         f"pad={iw}:{ih}:{pad_x}:{pad_y}:black,"
@@ -1941,18 +2088,32 @@ def _build_framing_filter_chains(
     )
     max_br = max((float(kf["border_radius"]) for kf in kfs), default=0.0)
     final_label = f"{tag}_out"
-    if max_br > 0.01:
+    need_mask = max_br > 0.01 or contain_unbaked
+    if need_mask:
         zp_label = f"{tag}_zp"
         chains.append(f"[{input_label}]{pre}[{zp_label}]")
-        # geq 的时间变量是 T（秒）；zoompan 输出按目标 fps 从 0 起算
         s_t = _framing_prop_expr(kfs, "scale", 1.0, "T")
         tx_t = _framing_prop_expr(kfs, "translate_x", 0.0, "T")
         ty_t = _framing_prop_expr(kfs, "translate_y", 0.0, "T")
         br_t = _framing_prop_expr(kfs, "border_radius", 0.0, "T")
         cx_c = f"({_framing_num(w / 2.0)}+({tx_t})*{_framing_num(w)})"
         cy_c = f"({_framing_num(h / 2.0)}+({ty_t})*{_framing_num(h)})"
-        hx = f"({_framing_num(w / 2.0)}*({s_t}))"
-        hy = f"({_framing_num(h / 2.0)}*({s_t}))"
+        if contain_unbaked:
+            if dynamic_contain_dims is not None:
+                container_t = _framing_contain_geometry_exprs(
+                    kfs, float(w), float(h), float(sw), float(sh), "T"
+                )
+                rect_w = container_t[4]
+                rect_h = container_t[5]
+            else:
+                assert const_contain_dims is not None
+                rect_w = _framing_num(const_contain_dims[0])
+                rect_h = _framing_num(const_contain_dims[1])
+            hx = f"(0.5*({rect_w})*({s_t}))"
+            hy = f"(0.5*({rect_h})*({s_t}))"
+        else:
+            hx = f"({_framing_num(w / 2.0)}*({s_t}))"
+            hy = f"({_framing_num(h / 2.0)}*({s_t}))"
         radius = f"min({br_t},min({hx},{hy}))"
         qx = (
             f"max(({cx_c})-({hx})+({radius}),"
@@ -3303,6 +3464,7 @@ class RenderService:
                             source_width=_framing_src_w,
                             source_height=_framing_src_h,
                             crop_baked=_framing_crop_baked,
+                            fit_mode="contain" if image_fit == "contain" else "cover",
                             input_label=final_label, tag="frm",
                         )
                         chains.extend(_f_chains)
