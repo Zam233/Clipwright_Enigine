@@ -5369,5 +5369,3 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             base["items"] = [text[:20]]
 
         return base
-
-
