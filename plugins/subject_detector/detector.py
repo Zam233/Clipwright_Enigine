@@ -765,16 +765,6 @@ class FrameSubjectDetectTool(BaseTool):
         vp = Path(raw_video)
         if vp.is_absolute():
             vp = vp.resolve()
-            if workspace_root:
-                root = Path(workspace_root).resolve()
-                if not vp.is_relative_to(root):
-                    return ToolExecResult(
-                        status=ToolStatus.ERROR,
-                        tool_name=self.name,
-                        error="video_path 超出当前任务工作区范围",
-                        output={"success": False, "available": False,
-                                "diagnostics": ["video_path 超出当前任务工作区范围"]},
-                    )
         elif workspace_root:
             vp = safe_join(Path(workspace_root), raw_video)
         else:
