@@ -16,14 +16,22 @@ from clipwright.config import logger
 from clipwright.schema.agent import AgentContext
 
 #: 各阶段的**必需**黑板键（缺则 input_insufficient）
+#: M2-B5 软编排：edit 不再强制 candidate_clips（允许纯动画/口播原片时间线），
+#: audio 可仅凭 script_skeleton 先行（见 REQUIRED_ANY_OF），quality 仍要求 timeline。
 REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "requirements": (),
     "structure": (),
     "material": ("script_skeleton",),
-    "edit": ("script_skeleton", "candidate_clips"),
+    "edit": ("script_skeleton",),
     "animation": ("timeline",),
-    "audio": ("timeline",),
+    "audio": (),
     "quality": ("timeline",),
+}
+
+#: 允许"任一组合满足即可"的必需输入组（外层是候选组合，内层是组合内必须同时具备的键）。
+#: 例如 audio 只需 script_skeleton 或 timeline 二者之一。
+REQUIRED_ANY_OF: dict[str, tuple[tuple[str, ...], ...]] = {
+    "audio": (("script_skeleton",), ("timeline",)),
 }
 
 #: 缺某个键时该先派哪个阶段（给主 Agent 的"下一步建议"，不是一句报错）
@@ -32,7 +40,20 @@ KEY_PRODUCER: dict[str, str] = {
     "scenes": "structure",
     "candidate_clips": "material",
     "timeline": "edit",
+    "audio_timeline": "audio",
+    "captions": "audio",
 }
+
+
+def _missing_required(stage: str, available: set[str]) -> list[str]:
+    missing = [k for k in REQUIRED_KEYS.get(stage, ()) if k not in available]
+    choices = REQUIRED_ANY_OF.get(stage, ())
+    if choices and not any(all(k in available for k in choice) for choice in choices):
+        for choice in choices:
+            for key in choice:
+                if key not in missing:
+                    missing.append(key)
+    return missing
 
 
 class StageInputMissing(RuntimeError):
@@ -64,7 +85,7 @@ def build_context(task: Any, *, extra: dict[str, Any] | None = None) -> AgentCon
 
 def missing_keys(stage: str, board: dict[str, Any], override: dict[str, Any] | None = None) -> list[str]:
     available = set(board or {}) | set(override or {})
-    return [k for k in REQUIRED_KEYS.get(stage, ()) if k not in available]
+    return _missing_required(stage, available)
 
 
 def preflight(stage: str, *, task: Any, board: dict[str, Any] | None = None,
@@ -136,7 +157,7 @@ def validate(stage: str, inputs: dict[str, Any],
     """
     given = dict(inputs or {})
     have = set(given) | {k for k, v in (board or {}).items() if v not in (None, "", [], {})}
-    missing = [k for k in REQUIRED_KEYS.get(stage, ()) if k not in have]
+    missing = _missing_required(stage, have)
     needs: list[dict[str, Any]] = []
     for key in missing:
         needs.append({
@@ -240,7 +261,14 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             data = resolve_refs(data, _ws_root)
         except Exception as exc:  # noqa: BLE001 — 解析失败不阻断，交给校验
             logger.warning("阶段输入：引用解析失败 %s: %s", stage, exc)
-    _flow_keys = ("script_skeleton", "candidate_clips", "scenes", "timeline")
+    _flow_keys = (
+        "script_skeleton",
+        "candidate_clips",
+        "scenes",
+        "timeline",
+        "audio_timeline",
+        "captions",
+    )
     for key in _flow_keys:
         board_value = (board or {}).get(key)
         if key == "timeline":
@@ -340,7 +368,8 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
         except Exception:  # noqa: BLE001
             pass
 
-    miss = [k for k in REQUIRED_KEYS.get(stage, ()) if k not in data]
+    _available = {k for k, v in data.items() if v is not None}
+    miss = _missing_required(stage, _available)
     if miss:
         raise StageInputMissing(stage, miss, suggestions_for(miss))
 
@@ -396,10 +425,16 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     if stage == "edit":
         from clipwright.schema.agent import EditInput
 
+        _audio_tl_raw = data.get("audio_timeline")
+        _captions_raw = data.get("captions")
         return EditInput(
             context=ctx,
             script_skeleton=data.get("script_skeleton", {}) or {},
             candidate_clips=data.get("candidate_clips", []) or [],
+            audio_timeline=_as_timeline(_audio_tl_raw) if _audio_tl_raw else None,
+            captions=[c for c in _captions_raw if isinstance(c, dict)]
+            if isinstance(_captions_raw, list)
+            else [],
             creative_brief=brief,
             creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
@@ -427,9 +462,12 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     if stage == "audio":
         from clipwright.schema.agent import AudioInput
 
+        _timeline_raw = data.get("timeline")
         return AudioInput(
             context=ctx,
-            timeline=_as_timeline(data.get("timeline")),
+            timeline=_as_timeline(_timeline_raw) if _timeline_raw else None,
+            script_skeleton=data.get("script_skeleton", {}) or {},
+            creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             audio_config=_cfg("audio_config"),
             creative_brief=brief,
             production_plan=plan,
@@ -488,6 +526,7 @@ def _as_timeline(value: Any):
 
 __all__ = [
     "KEY_PRODUCER",
+    "REQUIRED_ANY_OF",
     "REQUIRED_KEYS",
     "StageInputMissing",
     "assemble",
