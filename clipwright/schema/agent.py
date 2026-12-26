@@ -144,7 +144,7 @@ class AgentContext(BaseModel):
     pipeline_id: str
     persona_id: str
     category_plugin_id: str
-    topic: str
+    topic: str = ""
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
 
