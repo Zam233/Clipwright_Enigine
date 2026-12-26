@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from clipwright.config import logger
 
-_EXTERNAL_SCHEMES = frozenset({"http", "https"})
+_EXTERNAL_SCHEMES = frozenset({"http", "https", "ws", "wss", "ftp"})
 _BROWSER_CACHE_PATTERNS = (
     "chromium-*/chrome-win*/chrome.exe",
     "chromium-*/chrome-linux*/chrome",
@@ -130,6 +130,7 @@ class BrowserRenderPool:
         self._browser_pid: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._launch_task: asyncio.Task | None = None
+        self._epoch = 0
         self._sem: asyncio.Semaphore | None = None
         self._sem_loop: asyncio.AbstractEventLoop | None = None
         self._active_slots = 0
@@ -149,9 +150,21 @@ class BrowserRenderPool:
         """当前占用的抓帧槽位数（超时/取消后应归零）。"""
         return int(self._active_slots)
 
-    @staticmethod
-    def is_available() -> bool:
-        """Playwright 与 Chromium 可用性探测（无依赖/无浏览器时安全返回 False）。"""
+    def is_available(
+        self: Any = None,
+        executable_path: str | os.PathLike[str] | None = None,
+    ) -> bool:
+        """Playwright 与 Chromium 可用性探测（无依赖/无浏览器时安全返回 False）。
+
+        可作为类方法 ``BrowserRenderPool.is_available()`` 或实例方法
+        ``pool.is_available()`` 调用；实例调用优先考虑构造参数 ``executable_path``。
+        """
+        if self is not None and not isinstance(self, BrowserRenderPool):
+            if executable_path is None:
+                executable_path = self
+            self = None
+        if executable_path is None and isinstance(self, BrowserRenderPool):
+            executable_path = self._executable_path
         try:
             mod = importlib.import_module("playwright.async_api")
             if mod is None or not hasattr(mod, "async_playwright"):
@@ -159,14 +172,16 @@ class BrowserRenderPool:
         except Exception:
             return False
         try:
+            if executable_path:
+                return Path(str(executable_path)).is_file()
             return _find_chromium_executable() is not None
         except Exception:
             return False
 
     # ── 浏览器生命周期 ──────────────────────────────────────
 
-    async def _query_browser_pid(self) -> int | None:
-        browser = self._browser
+    async def _query_browser_pid(self, browser: Any | None = None) -> int | None:
+        browser = browser if browser is not None else self._browser
         if browser is None:
             return None
         try:
@@ -197,14 +212,48 @@ class BrowserRenderPool:
     def _on_browser_disconnected(self, *_: Any) -> None:
         logger.debug("BrowserRenderPool: 检测到 Chromium 连接断开，将在下次抓帧时自动重启")
 
-    async def _launch_browser_impl(self) -> Any:
+    @staticmethod
+    async def _close_browser_quietly(browser: Any) -> None:
+        if browser is None:
+            return
+        try:
+            await asyncio.wait_for(browser.close(), timeout=3.0)
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _stop_playwright_quietly(pw: Any) -> None:
+        if pw is None:
+            return
+        try:
+            await asyncio.wait_for(pw.stop(), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await asyncio.sleep(0)
+        except Exception:
+            pass
+
+    async def _launch_browser_impl(self, epoch: int | None = None) -> Any:
+        if epoch is None:
+            epoch = self._epoch
         if not self.is_available():
             raise RuntimeError("BrowserRenderPool: Playwright/Chromium 不可用")
         from playwright.async_api import async_playwright
 
+        pw: Any = self._playwright
+        pw_owned = False
+        browser: Any = None
         try:
-            if self._playwright is None:
-                self._playwright = await async_playwright().start()
+            if pw is None:
+                pw = await async_playwright().start()
+                pw_owned = True
+            if self._epoch != epoch:
+                if pw_owned:
+                    await self._stop_playwright_quietly(pw)
+                raise asyncio.CancelledError("BrowserRenderPool launch superseded")
+            if pw_owned:
+                self._playwright = pw
             launch_kwargs: dict[str, Any] = {
                 "headless": self.headless,
                 "args": list(self._launch_args),
@@ -217,16 +266,47 @@ class BrowserRenderPool:
             )
             if exe:
                 launch_kwargs["executable_path"] = exe
-            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
-            self._browser_pid = await self._query_browser_pid()
+            browser = await pw.chromium.launch(**launch_kwargs)
+            if self._epoch != epoch:
+                await self._close_browser_quietly(browser)
+                browser = None
+                if pw_owned:
+                    if self._playwright is pw:
+                        self._playwright = None
+                    await self._stop_playwright_quietly(pw)
+                raise asyncio.CancelledError("BrowserRenderPool launch superseded")
+            pid = await self._query_browser_pid(browser)
+            if self._epoch != epoch:
+                await self._close_browser_quietly(browser)
+                browser = None
+                if pw_owned:
+                    if self._playwright is pw:
+                        self._playwright = None
+                    await self._stop_playwright_quietly(pw)
+                raise asyncio.CancelledError("BrowserRenderPool launch superseded")
+            self._browser = browser
+            self._browser_pid = pid
             try:
-                self._browser.on("disconnected", self._on_browser_disconnected)
+                browser.on("disconnected", self._on_browser_disconnected)
             except Exception:
                 pass
-            return self._browser
+            return browser
         except BaseException as exc:
+            if browser is not None:
+                await self._close_browser_quietly(browser)
+                if self._browser is browser:
+                    self._browser = None
+                    self._browser_pid = None
+            if pw_owned and pw is not None:
+                if self._playwright is pw:
+                    self._playwright = None
+                await self._stop_playwright_quietly(pw)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if self._epoch != epoch:
+                raise asyncio.CancelledError("BrowserRenderPool launch superseded") from exc
             await self._shutdown_browser_resources(keep_playwright=False)
-            if isinstance(exc, (RuntimeError, asyncio.CancelledError)):
+            if isinstance(exc, RuntimeError):
                 raise
             logger.warning("BrowserRenderPool: Chromium 启动失败: %s", exc)
             raise RuntimeError(f"BrowserRenderPool: Chromium 启动失败: {exc}") from exc
@@ -235,6 +315,7 @@ class BrowserRenderPool:
         loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not loop:
             # 事件循环切换（例如多轮 asyncio.run）：旧句柄不可跨循环 await，丢弃后重建。
+            self._epoch += 1
             self._browser = None
             self._playwright = None
             self._page = None
@@ -257,7 +338,7 @@ class BrowserRenderPool:
 
         task = self._launch_task
         if task is None or task.done() or task.get_loop() is not loop:
-            task = loop.create_task(self._launch_browser_impl())
+            task = loop.create_task(self._launch_browser_impl(self._epoch))
             self._launch_task = task
 
             def _consume_result(t: asyncio.Task) -> None:
@@ -274,6 +355,7 @@ class BrowserRenderPool:
         return await asyncio.shield(task)
 
     async def _shutdown_browser_resources(self, *, keep_playwright: bool = False) -> None:
+        self._epoch += 1
         contexts = list(self._contexts)
         self._contexts.clear()
         for ctx in contexts:
@@ -318,19 +400,21 @@ class BrowserRenderPool:
             try:
                 await asyncio.wait_for(
                     asyncio.shield(task),
-                    timeout=max(2.0, min(self.launch_timeout + 1.0, 15.0)),
+                    timeout=max(0.25, self.launch_timeout + 1.0),
                 )
             except Exception:
                 pass
 
     async def restart(self) -> None:
         """关闭当前 Chromium 并重置池状态（下次抓帧自动拉起新实例）。"""
+        self._epoch += 1
         self._cancel_idle_timer()
         await self._drain_launch_task()
         await self._shutdown_browser_resources(keep_playwright=False)
 
     async def close(self) -> None:
         """幂等关闭池并释放所有浏览器资源。"""
+        self._epoch += 1
         self._cancel_idle_timer()
         await self._drain_launch_task()
         # 先关闭浏览器与 Playwright（browser.close 会终止任何仍在进行的慢页面
@@ -453,6 +537,22 @@ class BrowserRenderPool:
                         pass
 
             await context.route("**/*", _route)
+            route_ws = getattr(context, "route_web_socket", None)
+            if callable(route_ws):
+                async def _ws_route(ws: Any) -> None:
+                    url = getattr(ws, "url", "") or ""
+                    scheme = urlparse(url).scheme.lower()
+                    if scheme in _EXTERNAL_SCHEMES:
+                        self.blocked_external_requests += 1
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+
+                try:
+                    await route_ws(lambda _url: True, _ws_route)
+                except Exception:
+                    pass
             page = await context.new_page()
             page.set_default_timeout(int(max(1.0, timeout_s) * 1000))
             page.set_default_navigation_timeout(int(max(1.0, timeout_s) * 1000))
