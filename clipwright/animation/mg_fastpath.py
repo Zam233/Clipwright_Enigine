@@ -48,21 +48,26 @@ from clipwright.config import logger
 
 # ── 白名单 ────────────────────────────────────────────────
 
-#: 支持的元素类型（`arc` 用 top-half 圆角实现，`bg` 铺满全幅）
+#: 支持的元素类型（`arc` 用 top-half 圆角实现，`bg` 铺满全幅，`group` 承载嵌套子元素）
 FAST_ELEMENT_TYPES: frozenset[str] = frozenset(
-    {"text", "shape", "line", "circle", "ring", "arc", "bg"}
+    {"text", "shape", "line", "circle", "ring", "arc", "bg", "group"}
 )
 
 #: 支持的关键帧属性
 FAST_KEYFRAME_PROPS: frozenset[str] = frozenset(
-    {"opacity", "scale", "rotate", "translate_x", "translate_y", "width", "height"}
+    {"opacity", "scale", "scale_x", "scale_y", "rotate",
+     "translate_x", "translate_y", "width", "height"}
 )
 
 #: 各元素类型允许出现的字段（白名单；未列出即拒绝）
-_COMMON_KEYS = {"type", "keyframes", "x", "y", "x_offset", "y_offset"}
+_COMMON_KEYS = {
+    "type", "keyframes", "x", "y", "x_offset", "y_offset",
+    "id", "name", "scale", "scale_x", "scale_y",
+}
 _TEXT_KEYS = _COMMON_KEYS | {
-    "content", "font_size", "font_color", "font_weight",
-    "letter_spacing", "line_height", "text_shadow",
+    "content", "font_size", "font_color", "font_weight", "font_family",
+    "letter_spacing", "line_height", "text_shadow", "text_align",
+    "text_stroke", "stroke_width", "stroke_color",
     # `color` 在 HTML 路径里被 STATIC_EXCLUDE_KEYS 排除 → 文本实际用 font_color 默认白；
     # 这里接受但**同样忽略**，保证两条路径输出一致（详见模块 docstring）。
     "color",
@@ -74,7 +79,11 @@ _SHAPE_KEYS = _COMMON_KEYS | {
     # 元素级静态旋转（关键帧 rotate 早已支持，整段恒定角度只是它的退化情形）
     "rotate",
 }
-_BG_KEYS = {"type", "keyframes", "background", "color"}
+_GROUP_KEYS = _COMMON_KEYS | {
+    "children", "width", "height", "transform_origin",
+    "opacity", "rotate", "translate_x", "translate_y",
+}
+_BG_KEYS = {"type", "keyframes", "background", "color", "id", "name"}
 
 _ELEMENT_KEYS: dict[str, set[str]] = {
     "text": set(_TEXT_KEYS),
@@ -84,11 +93,24 @@ _ELEMENT_KEYS: dict[str, set[str]] = {
     "circle": set(_SHAPE_KEYS),
     "ring": set(_SHAPE_KEYS),
     "arc": set(_SHAPE_KEYS),
+    "group": set(_GROUP_KEYS),
 }
 
-#: 支持的字族（空/未声明 → 系统默认 CJK 字体）
+#: 支持的字族（空/未声明 → 系统默认 CJK 字体；支持逗号分隔的 CJK 字体栈）
 _SAFE_FONT_FAMILIES = frozenset(
-    {"", "sans-serif", "sans", "system-ui", "arial", "helvetica", "微软雅黑", "msyh", "黑体", "simhei"}
+    {
+        "", "sans-serif", "sans", "system-ui", "ui-sans-serif",
+        "arial", "helvetica", "helvetica neue", "segoe ui", "roboto", "inter",
+        # CJK 字体及常见字体栈成员
+        "微软雅黑", "microsoft yahei", "microsoft yahei ui", "msyh",
+        "黑体", "simhei", "heiti sc",
+        "宋体", "simsun", "songti sc",
+        "pingfang sc", "pingfang hk", "hiragino sans gb", "hiragino sans",
+        "noto sans sc", "noto sans cjk sc", "noto sans",
+        "source han sans sc", "source han sans",
+        "wenquanyi micro hei", "dengxian", "等线",
+        "fangsong", "仿宋", "kaiti", "楷体",
+    }
 )
 
 #: CSS 命名缓动的贝塞尔控制点（与 CSS 规范一致）
@@ -106,7 +128,7 @@ CSS_NAMED_BEZIER: dict[str, tuple[float, float, float, float]] = {
 
 #: 底层值（Chromium 在缺少 0%/100% 关键帧时用它合成端点）
 _UNDERLYING: dict[str, float] = {
-    "opacity": 1.0, "scale": 1.0, "rotate": 0.0,
+    "opacity": 1.0, "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "rotate": 0.0,
     "translate_x": 0.0, "translate_y": 0.0,
 }
 
@@ -187,6 +209,12 @@ class ElementSpec:
     tracks: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
     easings: dict[float, str] = field(default_factory=dict)
     payload: dict[str, Any] = field(default_factory=dict)
+    # 文本排版 / 描边
+    text_align: str = "left"
+    text_stroke_width: float = 0.0
+    text_stroke_color: tuple[int, int, int, int] | None = None
+    # group 嵌套子元素
+    children: list["ElementSpec"] = field(default_factory=list)
 
 
 # ── CSS 值解析（纯函数，单独可测） ─────────────────────────
@@ -590,6 +618,20 @@ def track_value(
 # ── 资格判定 ──────────────────────────────────────────────
 
 
+def _font_family_supported(value: Any) -> bool:
+    """校验字体栈：逗号分隔的每一段都必须落在安全白名单内。"""
+    s = str(value or "").strip()
+    if not s:
+        return True
+    for raw in s.split(","):
+        part = raw.strip().strip("'\"").strip().lower()
+        if not part:
+            continue
+        if part not in _SAFE_FONT_FAMILIES:
+            return False
+    return True
+
+
 def _check_style(style: Any, bg_fill_allowed: bool) -> None:
     if style in (None, {}):
         return
@@ -603,7 +645,7 @@ def _check_style(style: Any, bg_fill_allowed: bool) -> None:
                     and parse_radial_gradient(val) is None):
                 raise FastPathIneligible(f"style.background 无法解析: {str(val)[:40]}")
         elif key == "font_family":
-            if str(val or "").strip().lower() not in _SAFE_FONT_FAMILIES:
+            if not _font_family_supported(val):
                 raise FastPathIneligible(f"不支持的字族: {str(val)[:30]}")
         else:
             raise FastPathIneligible(f"style 含未支持字段: {key}")
@@ -624,6 +666,31 @@ def fastpath_eligible(mg_def: Any, params: dict | None = None) -> tuple[bool, st
         return False, f"快路径判定异常: {exc}"
 
 
+def _parse_text_stroke(value: Any) -> tuple[float, tuple[int, int, int, int] | None] | None:
+    """解析 `text_stroke`（`<width> <color>` 或反序，支持 rgb()/rgba()）；失败返回 None。"""
+    if value in (None, ""):
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    color: tuple[int, int, int, int] | None = None
+    color_span: tuple[int, int] | None = None
+    for m in re.finditer(r"rgba?\([^)]*\)|#[0-9a-fA-F]{3,8}|\b[a-zA-Z]+\b", s):
+        c = parse_color(m.group(0))
+        if c is not None:
+            color = c
+            color_span = (m.start(), m.end())
+            break
+    rest = s if color_span is None else (s[:color_span[0]] + " " + s[color_span[1]:])
+    rest = rest.strip()
+    if not rest:
+        return (0.0, color)
+    w = parse_length(rest, None)
+    if w is None or float(w) < 0:
+        return None
+    return (float(w), color)
+
+
 def _build_specs(mg_def: dict[str, Any], params: dict[str, Any]) -> list[ElementSpec]:
     """把 `mg_def` 解析成 `ElementSpec` 列表；任何不支持的东西抛 `FastPathIneligible`。"""
     if not isinstance(mg_def, dict):
@@ -634,7 +701,8 @@ def _build_specs(mg_def: dict[str, Any], params: dict[str, Any]) -> list[Element
     dur = float(mg_def.get("duration_sec") or 0)
     if dur <= 0:
         raise FastPathIneligible("duration_sec 非法")
-    _check_style(mg_def.get("style"), bg_fill_allowed=True)
+    style = mg_def.get("style")
+    _check_style(style, bg_fill_allowed=True)
 
     def fill(val: Any) -> Any:
         if isinstance(val, str):
@@ -642,34 +710,35 @@ def _build_specs(mg_def: dict[str, Any], params: dict[str, Any]) -> list[Element
                 val = val.replace("{" + k + "}", "" if v is None else str(v))
         return val
 
-    specs: list[ElementSpec] = []
-    for i, elem in enumerate(elements):
+    index_counter = [0]
+
+    def parse_one(elem: Any, idx_label: int | str) -> ElementSpec:
         if not isinstance(elem, dict):
-            raise FastPathIneligible(f"元素 #{i} 不是对象")
+            raise FastPathIneligible(f"元素 #{idx_label} 不是对象")
         kind = str(elem.get("type", "text"))
         if kind not in FAST_ELEMENT_TYPES:
-            raise FastPathIneligible(f"元素类型 {kind!r} 需 Chrome（元素 #{i}）")
+            raise FastPathIneligible(f"元素类型 {kind!r} 需 Chrome（元素 #{idx_label}）")
         allowed = _ELEMENT_KEYS[kind]
         extra = set(elem.keys()) - allowed
         if extra:
-            raise FastPathIneligible(f"元素 #{i}({kind}) 含未支持字段: {', '.join(sorted(extra))}")
+            raise FastPathIneligible(f"元素 #{idx_label}({kind}) 含未支持字段: {', '.join(sorted(extra))}")
+        if kind == "group":
+            children_raw = elem.get("children")
+            if not isinstance(children_raw, list) or not children_raw:
+                raise FastPathIneligible(f"元素 #{idx_label}(group) 缺少 children 或为空")
         kfs = elem.get("keyframes") or []
         if not isinstance(kfs, list) or not kfs:
-            raise FastPathIneligible(f"元素 #{i} 无关键帧")
-        # 关键帧里的「静态外观属性」：LLM 常把 text_shadow / letter_spacing 逐帧写一遍
-        # 以求全程生效。值不变时提升为元素级属性（PIL 可忠实复现）；
-        # 值真的在变（阴影动画）仍回退 Chrome。
-        promoted: dict[str, set[str]] = {}
+            raise FastPathIneligible(f"元素 #{idx_label} 无关键帧")
         kf_ls: list[tuple[float, str]] = []
         for kf in kfs:
             if not isinstance(kf, dict):
-                raise FastPathIneligible(f"元素 #{i} 关键帧结构异常")
+                raise FastPathIneligible(f"元素 #{idx_label} 关键帧结构异常")
             for key, value in kf.items():
                 if key == "time":
                     continue
                 if key == "easing":
                     if not _easing_supported(value):
-                        raise FastPathIneligible(f"元素 #{i} 用了未支持缓动: {str(value)[:30]}")
+                        raise FastPathIneligible(f"元素 #{idx_label} 用了未支持缓动: {str(value)[:30]}")
                     continue
                 if key == "text_shadow" and kind == "text":
                     # 动画阴影：由 _build_one 解析成 shadow_tracks，不走数值轨迹
@@ -679,17 +748,15 @@ def _build_specs(mg_def: dict[str, Any], params: dict[str, Any]) -> list[Element
                     kf_ls.append((float(kf.get("time") or 0), str(value)))
                     continue
                 if key not in FAST_KEYFRAME_PROPS:
-                    raise FastPathIneligible(f"元素 #{i} 关键帧属性 {key!r} 需 Chrome")
+                    raise FastPathIneligible(f"元素 #{idx_label} 关键帧属性 {key!r} 需 Chrome")
                 if kind == "text" and key in ("width", "height"):
-                    raise FastPathIneligible(f"元素 #{i} 文本尺寸关键帧需 Chrome")
+                    raise FastPathIneligible(f"元素 #{idx_label} 文本尺寸关键帧需 Chrome")
+                if kind == "group" and key in ("width", "height"):
+                    raise FastPathIneligible(f"元素 #{idx_label}(group) 尺寸关键帧需 Chrome")
+                if kind == "bg" and key not in ("opacity",):
+                    raise FastPathIneligible(
+                        f"元素 #{idx_label}(bg) 含尺寸/变换关键帧 {key!r}，需 Chrome")
 
-        for key, values in promoted.items():
-            if len(values) > 1:
-                raise FastPathIneligible(
-                    f"元素 #{i} 关键帧 {key} 在片段内变化（{len(values)} 种取值），需 Chrome")
-            value = next(iter(values))
-            if not elem.get(key):
-                elem = {**elem, key: value}  # 提升为元素级静态属性（不改原 dict）
         if kind == "text" and kf_ls:
             if not elem.get("letter_spacing"):
                 elem = {**elem, "letter_spacing": kf_ls[0][1]}
@@ -704,22 +771,49 @@ def _build_specs(mg_def: dict[str, Any], params: dict[str, Any]) -> list[Element
                     elem = {**elem, "text_shadow": kf_shadows[0][1]}
                 elem = {**elem, "_kf_shadows": kf_shadows}
 
-        spec = _build_one(kind, elem, fill, i, dur)
+        elem_index = index_counter[0]
+        index_counter[0] += 1
+        spec = _build_one(kind, elem, fill, idx_label, dur, elem_index=elem_index)
         # bg 是 `inset:0` 的全幅底层：只有 opacity 是"安全的"关键帧属性。
-        # 尺寸/变换关键帧在 HTML 路径会作用于全幅层（以元素中心为原点），
-        # 快路径不建模，因此直接判为不适用而不是硬猜。
         if kind == "bg":
             extra_props = set(spec.tracks) - {"opacity"}
             if extra_props:
                 raise FastPathIneligible(
-                    f"元素 #{i}(bg) 含尺寸/变换关键帧 {', '.join(sorted(extra_props))}，需 Chrome")
-        # 没被 params 解析掉的 `{placeholder}` 绝不能画进画面——HTML 路径靠
-        # `RenderService._ensure_mg_placeholders_filled` 兜底，快路径没有那一步，
-        # 因此直接把这种情况判为"不适用"（回退 Chrome，由既有兜底逻辑处理）。
+                    f"元素 #{idx_label}(bg) 含尺寸/变换关键帧 {', '.join(sorted(extra_props))}，需 Chrome")
+        # 没被 params 解析掉的 `{placeholder}` 绝不能画进画面（回退 Chrome 兜底）。
         if _PLACEHOLDER_RE.search(spec.content or ""):
             raise FastPathIneligible(
-                f"元素 #{i} 的文本仍含未解析占位符（缺 params），回退 Chrome")
-        specs.append(spec)
+                f"元素 #{idx_label} 的文本仍含未解析占位符（缺 params），回退 Chrome")
+        if kind == "group":
+            child_specs = [
+                parse_one(child, f"{idx_label}.{j}")
+                for j, child in enumerate(elem.get("children") or [])
+            ]
+            if not child_specs:
+                raise FastPathIneligible(f"元素 #{idx_label}(group) 没有可渲染子元素")
+            if any(ch.kind == "bg" for ch in child_specs):
+                raise FastPathIneligible(f"元素 #{idx_label}(group) 内含 bg 需 Chrome")
+            spec.children = child_specs
+        return spec
+
+    specs: list[ElementSpec] = []
+    if isinstance(style, dict):
+        style_bg = style.get("background")
+        if style_bg not in (None, "", "transparent"):
+            grad, radial, fill_color = _parse_background(style_bg, -1)
+            if grad is not None or radial is not None or (fill_color is not None and fill_color[3] > 0):
+                specs.append(ElementSpec(
+                    index=-1, kind="bg", width=0.0, height=0.0, left=0.0, top=0.0,
+                    gradient=grad, radial=radial, fill=fill_color,
+                    payload={
+                        "x_anchor": "abs", "x_rel": None, "x_off": 0.0,
+                        "y_anchor": "abs", "top": 0.0, "y_off": 0.0,
+                        "left": 0.0, "raw_width": 0.0, "raw_height": 0.0,
+                        "full_bleed": True, "underlying": {"opacity": 1.0},
+                    },
+                ))
+    for i, elem in enumerate(elements):
+        specs.append(parse_one(elem, i))
     return specs
 
 
@@ -754,7 +848,8 @@ def _parse_background(value: Any, idx: int):
     return None, None, color
 
 
-def _build_one(kind: str, elem: dict, fill, idx: int, dur: float) -> ElementSpec:
+def _build_one(kind: str, elem: dict, fill, idx: int | str, dur: float,
+               elem_index: int | None = None) -> ElementSpec:
     """解析单个元素（尺寸/位置/外观/动画轨迹）。"""
     # 元素级字符串字段也要填占位符：旧实现只对关键帧值与 content 做 fill，
     # ackground: "{accent}" 会原样残留 → _parse_background 直接判「需 Chrome」。
@@ -774,7 +869,8 @@ def _build_one(kind: str, elem: dict, fill, idx: int, dur: float) -> ElementSpec
     if width is None or height is None:
         raise FastPathIneligible(f"元素 #{idx} 尺寸非 px 数值")
 
-    spec = ElementSpec(index=idx, kind=kind, width=0.0, height=0.0, left=0.0, top=0.0)
+    spec_index = elem_index if elem_index is not None else (idx if isinstance(idx, int) else 0)
+    spec = ElementSpec(index=spec_index, kind=kind, width=0.0, height=0.0, left=0.0, top=0.0)
 
     # 关键帧属性 → 轨迹（时间, 值）；尺寸类属性先记原始值，稍后按需解析
     raw_tracks: dict[str, list[tuple[float, Any]]] = {}
@@ -894,8 +990,48 @@ def _build_one(kind: str, elem: dict, fill, idx: int, dur: float) -> ElementSpec
                     tracks[slot]["alpha"].append((t, float(sh.color[3]) / 255.0))
             spec.shadow_tracks = [tr for tr in tracks if tr["dx"]]
         # 文本盒尺寸在 layout 阶段按字体测量
+        spec.payload["explicit_width"] = elem.get("width") is not None
+        if elem.get("font_family") not in (None, ""):
+            if not _font_family_supported(elem.get("font_family")):
+                raise FastPathIneligible(f"元素 #{idx} 不支持的字族: {str(elem.get('font_family'))[:30]}")
+        align = str(fill(elem.get("text_align", "left")) or "left").strip().lower()
+        if align == "start":
+            align = "left"
+        elif align == "end":
+            align = "right"
+        if align not in ("left", "center", "right"):
+            raise FastPathIneligible(f"元素 #{idx} text_align 非法: {align[:20]}")
+        spec.text_align = align
+        ts_raw = fill(elem.get("text_stroke"))
+        if ts_raw not in (None, ""):
+            parsed_ts = _parse_text_stroke(ts_raw)
+            if parsed_ts is None:
+                raise FastPathIneligible(f"元素 #{idx} text_stroke 无法解析: {str(ts_raw)[:30]}")
+            ts_w, ts_c = parsed_ts
+            spec.text_stroke_width = float(ts_w)
+            spec.text_stroke_color = ts_c if ts_c is not None else spec.font_color
+        elif elem.get("stroke_width") not in (None, "", 0, "0"):
+            swv = parse_length(fill(elem.get("stroke_width")), 0.0)
+            if swv is None or swv < 0:
+                raise FastPathIneligible(f"元素 #{idx} stroke_width 非法")
+            if swv > 0:
+                sc_raw = fill(elem.get("stroke_color", "#000000"))
+                sc = parse_color(sc_raw) if sc_raw is not None else None
+                if sc is None:
+                    sc = spec.font_color
+                spec.text_stroke_width = float(swv)
+                spec.text_stroke_color = sc
         spec.width = math.nan
         spec.height = spec.line_height
+    elif kind == "group":
+        if width <= 0 or height <= 0:
+            raise FastPathIneligible(f"元素 #{idx}(group) 尺寸非法")
+        spec.width = float(width)
+        spec.height = float(height)
+        origin = parse_transform_origin(elem.get("transform_origin"))
+        if origin is None:
+            raise FastPathIneligible(f"元素 #{idx} transform_origin 非法: {str(elem.get('transform_origin'))[:24]}")
+        spec.origin = origin
     else:  # shape / line / circle / ring / arc
         bg = elem.get("background") or elem.get("color") or "#4f8cff"
         spec.gradient, spec.radial, spec.fill = _parse_background(bg, idx)
@@ -959,6 +1095,12 @@ def _build_one(kind: str, elem: dict, fill, idx: int, dur: float) -> ElementSpec
     static_rotate = elem.get("rotate")
     if isinstance(static_rotate, (int, float)) and not isinstance(static_rotate, bool):
         underlying["rotate"] = float(static_rotate)
+    for static_key in ("scale", "scale_x", "scale_y"):
+        if elem.get(static_key) is not None:
+            sv = parse_length(elem.get(static_key), None)
+            if sv is None:
+                raise FastPathIneligible(f"元素 #{idx} {static_key} 非数值")
+            underlying[static_key] = float(sv)
     for prop, pts in raw_tracks.items():
         if prop in ("width", "height"):
             vals: list[tuple[float, float]] = []
@@ -1076,11 +1218,16 @@ def _measure_run(run: list[tuple[str, Any]], letter_spacing: float) -> float:
 
 
 def _draw_run(draw, run: list[tuple[str, Any]], x: float, baseline: float,
-              color, letter_spacing: float) -> None:
-    """逐字符绘制（不同字符可能用不同字体）。"""
+              color, letter_spacing: float, *, stroke_width: int = 0,
+              stroke_fill: Any = None) -> None:
+    """逐字符绘制（不同字符可能用不同字体；支持直通 Alpha 描边）。"""
     cursor = x
     for ch, font in run:
-        draw.text((cursor, baseline), ch, font=font, fill=color, anchor="ls")
+        kwargs: dict[str, Any] = {}
+        if stroke_width > 0 and stroke_fill is not None:
+            kwargs["stroke_width"] = int(stroke_width)
+            kwargs["stroke_fill"] = stroke_fill
+        draw.text((cursor, baseline), ch, font=font, fill=color, anchor="ls", **kwargs)
         cursor += font.getlength(ch) + letter_spacing
 
 
@@ -1109,10 +1256,15 @@ def layout_specs(specs: list[ElementSpec], width: int, height: int) -> list[Elem
         p = spec.payload
         if spec.kind == "text":
             run = _text_run(spec.content, _is_bold(spec.font_weight), spec.font_size)
-            spec.width = float(_measure_run(run, spec.letter_spacing))
+            measured = float(_measure_run(run, spec.letter_spacing))
+            if p.get("explicit_width") and p.get("raw_width") is not None and float(p["raw_width"]) > 0:
+                spec.width = float(p["raw_width"])
+            else:
+                spec.width = measured
             spec.height = float(spec.line_height)
             if spec.width <= 0:
                 spec.width = 1.0
+            spec.payload["text_width"] = measured
         w, h = spec.width, spec.height
         # 这里给出 CSS **变换前**的盒位置（`left:50%` 就是 50），
         # `translateX(-50%)` 的折算放在 `_transform_paste` 里做——位置只算一次。
@@ -1129,6 +1281,10 @@ def layout_specs(specs: list[ElementSpec], width: int, height: int) -> list[Elem
         else:
             t = p["top"]
         spec.left, spec.top = float(l), float(t)
+        if spec.kind == "group" and spec.children:
+            gw = max(1, int(round(spec.width)))
+            gh = max(1, int(round(spec.height)))
+            layout_specs(spec.children, gw, gh)
     return specs
 
 
@@ -1228,116 +1384,237 @@ def _radial_image(radial: RadialGradient, w: int, h: int, cache: dict | None = N
     return out
 
 
-def _shape_mask(spec: ElementSpec, w: int, h: int):
-    """形状遮罩（L 模式，255 = 实心）。"""
+def _resolved_radius(br: Any, w: int, h: int) -> float:
+    if isinstance(br, float) and 0 < br < 1:
+        return max(0.0, min(br * min(w, h) / 2.0, min(w, h) / 2.0))
+    try:
+        radius = float(br)
+    except (TypeError, ValueError):
+        radius = 0.0
+    return max(0.0, min(radius, min(w, h) / 2.0))
+
+
+def _shape_mask(spec: ElementSpec, w: int, h: int, *, outline_width: int = 0):
+    """形状遮罩（L 模式，255 = 实心/描边）；曲线形状走高倍超采样抗锯齿。"""
     from PIL import Image, ImageDraw
 
-    mask = Image.new("L", (w, h), 0)
-    d = ImageDraw.Draw(mask)
+    w, h = max(1, int(w)), max(1, int(h))
     br = spec.border_radius
-    if spec.kind in ("circle", "ring") or br == "50%":
-        d.ellipse([0, 0, w - 1, h - 1], fill=255)
-    elif spec.kind == "arc" or br == "arc-top":
-        # border-radius: 50% 50% 0 0 → 上半椭圆 + 下半矩形
-        d.pieslice([0, 0, w - 1, h - 1], 180, 360, fill=255)
-        d.rectangle([0, h // 2, w - 1, h - 1], fill=255)
+    curved = (
+        spec.kind in ("circle", "ring", "arc")
+        or br == "50%"
+        or br == "arc-top"
+        or (isinstance(br, (int, float)) and _resolved_radius(br, w, h) > 0.5)
+    )
+    if curved and w * h <= 250_000:
+        ss = 4
+    elif curved and w * h <= 1_500_000:
+        ss = 2
     else:
-        radius = 0.0
-        try:
-            radius = float(br)
-        except (TypeError, ValueError):
-            radius = 0.0
-        if isinstance(br, float) and 0 < br < 1:
-            radius = br * min(w, h) / 2  # 百分比圆角
-        radius = max(0.0, min(radius, min(w, h) / 2.0))
-        if radius > 0.5:
-            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+        ss = 1
+    mw, mh = w * ss, h * ss
+    mask = Image.new("L", (mw, mh), 0)
+    d = ImageDraw.Draw(mask)
+    x0, y0, x1, y1 = 0, 0, mw - 1, mh - 1
+    if outline_width > 0:
+        ow = max(1, int(round(outline_width * ss)))
+        if spec.kind in ("circle", "ring") or br == "50%":
+            d.ellipse([x0, y0, x1, y1], outline=255, width=ow)
+        elif spec.kind == "arc" or br == "arc-top":
+            d.arc([x0, y0, x1, y1], 180, 360, fill=255, width=ow)
+            d.line([x0, mh - 1, x1, mh - 1], fill=255, width=ow)
         else:
-            d.rectangle([0, 0, w - 1, h - 1], fill=255)
+            radius = _resolved_radius(br, w, h) * ss
+            if radius > 0.5:
+                d.rounded_rectangle([x0, y0, x1, y1], radius=radius, outline=255, width=ow)
+            else:
+                d.rectangle([x0, y0, x1, y1], outline=255, width=ow)
+    else:
+        if spec.kind in ("circle", "ring") or br == "50%":
+            d.ellipse([x0, y0, x1, y1], fill=255)
+        elif spec.kind == "arc" or br == "arc-top":
+            # border-radius: 50% 50% 0 0 → 上半椭圆 + 下半矩形
+            d.pieslice([x0, y0, x1, y1], 180, 360, fill=255)
+            d.rectangle([0, mh // 2, x1, y1], fill=255)
+        else:
+            radius = _resolved_radius(br, w, h) * ss
+            if radius > 0.5:
+                d.rounded_rectangle([x0, y0, x1, y1], radius=radius, fill=255)
+            else:
+                d.rectangle([x0, y0, x1, y1], fill=255)
+    if ss > 1:
+        box = getattr(Image, "Resampling", Image).BOX
+        mask = mask.resize((w, h), box)
     return mask
+
+
+def _masked_solid_rgba(size: tuple[int, int], color: tuple[int, int, int, int], mask):
+    """把纯色按 L 遮罩写成直通 Alpha RGBA（边缘 RGB 保持原色，不预乘黑底）。"""
+    from PIL import Image, ImageChops
+
+    r, g, b, a = color
+    alpha = mask if a >= 255 else ImageChops.multiply(mask, Image.new("L", size, a))
+    img = Image.new("RGBA", size, (r, g, b, 0))
+    img.putalpha(alpha)
+    return img
+
+
+def _apply_mask_to_rgba(src, mask):
+    """用 L 遮罩缩放 RGBA 的 alpha，保留 RGB（直通 Alpha）。"""
+    from PIL import Image, ImageChops
+
+    r, g, b, a = src.split()
+    return Image.merge("RGBA", (r, g, b, ImageChops.multiply(a, mask)))
+
+
+def _alpha_aware_blur(img, radius: float):
+    """预乘-模糊-反预乘，消除高斯模糊直通 Alpha 边缘的暗边。"""
+    from PIL import Image, ImageChops, ImageFilter
+
+    if radius <= 0:
+        return img
+    r, g, b, a = img.split()
+    premul = Image.merge("RGBA", (
+        ImageChops.multiply(r, a),
+        ImageChops.multiply(g, a),
+        ImageChops.multiply(b, a),
+        a,
+    )).filter(ImageFilter.GaussianBlur(radius))
+    pr, pg, pb, pa = premul.split()
+    try:
+        import numpy as np
+
+        arr_a = np.asarray(pa, dtype=np.float32)
+        af = arr_a / 255.0
+        out_ch = []
+        for channel in (pr, pg, pb):
+            cp = np.asarray(channel, dtype=np.float32)
+            rgb = np.where(af > 1e-6, cp / np.maximum(af, 1e-6), 0.0)
+            out_ch.append(Image.fromarray(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), "L"))
+        return Image.merge("RGBA", (out_ch[0], out_ch[1], out_ch[2], pa))
+    except Exception:
+        a_bytes = pa.tobytes()
+        src_bytes = [ch.tobytes() for ch in (pr, pg, pb)]
+        dst_bytes = [bytearray(len(a_bytes)) for _ in range(3)]
+        for i, aa in enumerate(a_bytes):
+            if aa:
+                for c in range(3):
+                    dst_bytes[c][i] = min(255, (src_bytes[c][i] * 255 + aa // 2) // aa)
+        return Image.merge("RGBA", (
+            Image.frombytes("L", img.size, bytes(dst_bytes[0])),
+            Image.frombytes("L", img.size, bytes(dst_bytes[1])),
+            Image.frombytes("L", img.size, bytes(dst_bytes[2])),
+            pa,
+        ))
+
+
+def _safe_alpha_composite(frame, layer, x: int, y: int) -> None:
+    """负坐标/越界安全合成（PIL alpha_composite 负偏移会抛 ValueError）。"""
+    lx0, ly0 = int(x), int(y)
+    lx1, ly1 = lx0 + layer.width, ly0 + layer.height
+    ix0, iy0 = max(0, lx0), max(0, ly0)
+    ix1, iy1 = min(frame.width, lx1), min(frame.height, ly1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return
+    crop = layer.crop((ix0 - lx0, iy0 - ly0, ix1 - lx0, iy1 - ly0))
+    if crop.mode != "RGBA":
+        crop = crop.convert("RGBA")
+    frame.alpha_composite(crop, (ix0, iy0))
 
 
 def _paint_element(spec: ElementSpec, cache: dict | None = None):
     """把一个元素画进它自己的 RGBA 图层（含阴影，含 padding）。返回 (img, pad)。"""
-    from PIL import Image, ImageDraw, ImageFilter
+    from PIL import Image, ImageDraw
+
+    text_run = None
+    text_baseline = 0.0
+    text_x0 = 0.0
+    stroke_px = 0
+    text_pad = 0
+    if spec.kind == "text":
+        text_run = _text_run(spec.content, _is_bold(spec.font_weight), spec.font_size)
+        ascent, descent = _run_metrics(text_run)
+        half_leading = (spec.line_height - (ascent + descent)) / 2.0
+        text_baseline = half_leading + ascent
+        stroke_px = max(1, int(round(spec.text_stroke_width / 2.0))) if spec.text_stroke_width > 0 else 0
+        ink_top, ink_bottom = text_baseline, text_baseline
+        for ch, font in text_run:
+            try:
+                bb = font.getbbox(ch, anchor="ls")
+            except Exception:
+                bb = None
+            if bb:
+                ink_top = min(ink_top, text_baseline + bb[1])
+                ink_bottom = max(ink_bottom, text_baseline + bb[3])
+        overflow_v = max(0.0, -ink_top, ink_bottom - spec.line_height)
+        text_pad = int(math.ceil(overflow_v + stroke_px + 2))
+        measured_w = _measure_run(text_run, spec.letter_spacing)
+        if spec.text_align == "center":
+            text_x0 = max(0.0, (spec.width - measured_w) / 2.0)
+        elif spec.text_align == "right":
+            text_x0 = max(0.0, spec.width - measured_w)
+        else:
+            text_x0 = 0.0
 
     pad = 0.0
     for sh in spec.shadows:
         pad = max(pad, abs(sh.dx) + sh.blur, abs(sh.dy) + sh.blur)
     pad = int(math.ceil(pad)) + 2
+    if spec.kind == "text":
+        pad = max(pad, text_pad)
 
     w = max(1, int(math.ceil(spec.width)))
     h = max(1, int(math.ceil(spec.height)))
     lw, lh = w + 2 * pad, h + 2 * pad
     layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
 
-    def _body_image() -> "Image.Image":
-        """不含阴影的元素本体（尺寸 w×h）。"""
+    def _body_image(color_override=None) -> "Image.Image":
+        """不含阴影的元素本体（尺寸 w×h）；全程直通 Alpha 合成。"""
         body = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         if spec.kind == "text":
-            run = _text_run(spec.content, _is_bold(spec.font_weight), spec.font_size)
+            if not spec.content:
+                return body
+            run = text_run or _text_run(spec.content, _is_bold(spec.font_weight), spec.font_size)
+            color = color_override if color_override is not None else spec.font_color
+            stroke_fill = color_override if color_override is not None else spec.text_stroke_color
             draw = ImageDraw.Draw(body)
-            ascent, descent = _run_metrics(run)
-            half_leading = max(0.0, (spec.line_height - (ascent + descent)) / 2.0)
-            _draw_run(draw, run, 0.0, half_leading + ascent, spec.font_color, spec.letter_spacing)
+            _draw_run(
+                draw, run, text_x0, text_baseline, color, spec.letter_spacing,
+                stroke_width=stroke_px if (stroke_px > 0 and stroke_fill is not None) else 0,
+                stroke_fill=stroke_fill,
+            )
             return body
         mask = _shape_mask(spec, w, h)
         fill = spec.fill
-        if fill is not None and not (spec.kind == "ring"):
-            body.paste(Image.new("RGBA", (w, h), fill), (0, 0), mask)
-        elif fill is not None and spec.kind == "ring":
-            pass  # ring 只有描边
+        if fill is not None and spec.kind != "ring":
+            body.alpha_composite(_masked_solid_rgba((w, h), fill, mask))
         if spec.gradient is not None:
-            body.paste(_ramp_image(spec.gradient, w, h, cache), (0, 0), mask)
+            body.alpha_composite(_apply_mask_to_rgba(_ramp_image(spec.gradient, w, h, cache), mask))
         elif spec.radial is not None:
-            body.paste(_radial_image(spec.radial, w, h, cache), (0, 0), mask)
+            body.alpha_composite(_apply_mask_to_rgba(_radial_image(spec.radial, w, h, cache), mask))
         if spec.border_width > 0 and spec.border_color is not None:
-            border_mask = Image.new("L", (w, h), 0)
-            bd = ImageDraw.Draw(border_mask)
             sw = max(1, int(round(spec.border_width)))
-            if spec.kind in ("circle", "ring") or spec.border_radius == "50%":
-                bd.ellipse([0, 0, w - 1, h - 1], outline=255, width=sw)
-            elif spec.kind == "arc" or spec.border_radius == "arc-top":
-                bd.arc([0, 0, w - 1, h - 1], 180, 360, fill=255, width=sw)
-                bd.line([0, h - 1, w - 1, h - 1], fill=255, width=sw)
-            else:
-                br = spec.border_radius
-                radius = float(br) if isinstance(br, (int, float)) else 0.0
-                if isinstance(br, float) and 0 < br < 1:
-                    radius = br * min(w, h) / 2
-                radius = max(0.0, min(radius, min(w, h) / 2.0))
-                if radius > 0.5:
-                    bd.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, outline=255, width=sw)
-                else:
-                    bd.rectangle([0, 0, w - 1, h - 1], outline=255, width=sw)
-            body.paste(Image.new("RGBA", (w, h), spec.border_color), (0, 0), border_mask)
+            border_mask = _shape_mask(spec, w, h, outline_width=sw)
+            body.alpha_composite(_masked_solid_rgba((w, h), spec.border_color, border_mask))
         return body
 
     # 阴影（先画，位于本体之下）
     for sh in spec.shadows:
         shadow_layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
-        core = _body_image()
         if spec.kind == "text":
-            core = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            run = _text_run(spec.content, _is_bold(spec.font_weight), spec.font_size)
-            ascent, descent = _run_metrics(run)
-            half_leading = max(0.0, (spec.line_height - (ascent + descent)) / 2.0)
-            sd = ImageDraw.Draw(core)
-            _draw_run(sd, run, 0.0, half_leading + ascent, sh.color, spec.letter_spacing)
+            core = _body_image(color_override=sh.color)
         else:
-            # 形状阴影：用纯色重画本体
             mask = _shape_mask(spec, w, h)
             core = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            core.paste(Image.new("RGBA", (w, h), sh.color), (0, 0), mask)
+            core.alpha_composite(_masked_solid_rgba((w, h), sh.color, mask))
             if spec.kind == "ring" and spec.border_width > 0:
-                bm = Image.new("L", (w, h), 0)
-                ImageDraw.Draw(bm).ellipse([0, 0, w - 1, h - 1], outline=255,
-                                           width=max(1, int(round(spec.border_width))))
-                core.paste(Image.new("RGBA", (w, h), sh.color), (0, 0), bm)
-        shadow_layer.paste(core, (int(pad + sh.dx), int(pad + sh.dy)), core)
+                sw = max(1, int(round(spec.border_width)))
+                bm = _shape_mask(spec, w, h, outline_width=sw)
+                core.alpha_composite(_masked_solid_rgba((w, h), sh.color, bm))
+        _safe_alpha_composite(shadow_layer, core, pad + int(round(sh.dx)), pad + int(round(sh.dy)))
         if sh.blur > 0:
-            shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(sh.blur / 2.0))
-        layer = Image.alpha_composite(layer, shadow_layer)
+            shadow_layer = _alpha_aware_blur(shadow_layer, sh.blur / 2.0)
+        layer.alpha_composite(shadow_layer)
 
     body = _body_image()
     layer.alpha_composite(body, (pad, pad))
@@ -1345,96 +1622,91 @@ def _paint_element(spec: ElementSpec, cache: dict | None = None):
 
 
 def _transform_paste(frame, layer, pad: int, spec: ElementSpec, scale: float, angle: float,
-                     tx: float, ty: float, opacity: float) -> None:
+                     tx: float, ty: float, opacity: float, *,
+                     scale_x: float = 1.0, scale_y: float = 1.0) -> None:
     """把元素图层按 CSS 变换链贴到帧画布上。
 
-    变换链（与 MGRenderer 输出一致）：
-    `translateX(-50%) translateY(-50%) scale rotate translateY(ty) translateX(tx)`
-    —— CSS 左→右是矩阵乘法顺序，作用于点是从右往左。百分比位移按元素自身盒尺寸折算。
+    变换链（与 MGRenderer 输出一致，从左到右为矩阵乘法、作用于点从右到左）：
+    `translateX(-50%) translateY(-50%) translateX(tx) translateY(ty)
+     scale(scale) scaleX(scale_x) scaleY(scale_y) rotate(angle)`
     """
     from PIL import Image
 
     if opacity <= 0.0:
         return
+    sx = float(scale) * float(scale_x)
+    sy = float(scale) * float(scale_y)
+    if abs(sx) < 1e-9 or abs(sy) < 1e-9:
+        return
     w, h = spec.width, spec.height
     x_pct = (-w / 2.0) if spec.payload.get("x_anchor") == "center" else 0.0
     y_pct = (-h / 2.0) if spec.payload.get("y_anchor") == "middle" else 0.0
     L, T = spec.left, spec.top
-    # 元素盒的 transform-origin 在盒坐标系中的位置（**不含**阴影 padding）
     oxb = spec.origin[0] * w
     oyb = spec.origin[1] * h
-    # 图层坐标系里的同一原点（图层比盒四周各大 pad）
     ox = pad + oxb
     oy = pad + oyb
-    cx0 = int(round(L + x_pct - pad))
-    cy0 = int(round(T + y_pct - pad))
-    # 恒等变换（无缩放/旋转/位移）走直贴：避免 1920×1080 元素每帧重采样
-    if scale == 1.0 and angle == 0.0 and tx == 0.0 and ty == 0.0:
-        paste = _apply_opacity(layer, opacity) if opacity < 1.0 else layer
-        frame.alpha_composite(paste, (cx0, cy0))
-        return
-    # 纯缩放（无旋转）：resize + 整数贴图。PIL 的 resize 比通用仿射快约 3 倍
-    # （实测 540×540×50 次：仿射 BICUBIC 19.2ms vs resize BICUBIC 6.2ms），
-    # 代价是亚像素定位退化为整数像素（≤0.5px），已在文档里标注。
-    if angle == 0.0:
-        from PIL import Image as _Image
+    base_cx = L + x_pct + oxb + tx
+    base_cy = T + y_pct + oyb + ty
 
-        ow = max(1, int(round(layer.width * scale)))
-        oh = max(1, int(round(layer.height * scale)))
-        x0 = L + oxb + x_pct + scale * (tx - ox)
-        y0 = T + oyb + y_pct + scale * (ty - oy)
-        scaled = layer if scale == 1.0 else layer.resize((ow, oh), _Image.BICUBIC)
+    # 恒等变换（无缩放/旋转/位移）走直贴：避免 1920×1080 元素每帧重采样
+    if sx == 1.0 and sy == 1.0 and angle == 0.0 and tx == 0.0 and ty == 0.0:
+        paste = _apply_opacity(layer, opacity) if opacity < 1.0 else layer
+        _safe_alpha_composite(frame, paste, int(round(base_cx - ox)), int(round(base_cy - oy)))
+        return
+
+    # 纯缩放（无旋转，含非均匀 scale_x / scale_y 与平移）：resize + 整数贴图
+    if angle == 0.0 and sx > 0.0 and sy > 0.0:
+        lw, lh = layer.width, layer.height
+        ow = max(1, int(round(lw * sx)))
+        oh = max(1, int(round(lh * sy)))
+        scaled = layer if (abs(sx - 1.0) < 1e-9 and abs(sy - 1.0) < 1e-9) else layer.resize(
+            (ow, oh), Image.Resampling.BICUBIC)
+        x0 = base_cx + sx * (0.0 - ox)
+        y0 = base_cy + sy * (0.0 - oy)
         if opacity < 1.0:
             scaled = _apply_opacity(scaled, opacity)
-        frame.alpha_composite(scaled, (int(round(x0)), int(round(y0))))
+        _safe_alpha_composite(frame, scaled, int(round(x0)), int(round(y0)))
         return
-    # 点 u（图层坐标）→ 画布坐标：先绕 origin 做 scale·rotate，
-    # 再叠加百分比位移与关键帧位移，最后放到 (L,T)
+
+    # 一般仿射：点 u（图层坐标）→ 画布坐标：绕 origin 旋转 → 非均匀缩放 → 平移
     rad = math.radians(angle)
     cos_a, sin_a = math.cos(rad), math.sin(rad)
 
     def fwd(ux: float, uy: float) -> tuple[float, float]:
-        # 关键帧位移（先 translateX 后 translateY，见变换链从右往左）
-        px = ux - ox + tx
-        py = uy - oy + ty
-        # rotate（CSS 正角 = 顺时针；屏幕 y 向下）
-        rx = px * cos_a - py * sin_a
-        ry = px * sin_a + py * cos_a
-        # scale
-        sx, sy = rx * scale, ry * scale
-        # 绕原点还原 + 百分比位移 + 盒左上角
-        return (L + oxb + x_pct + sx, T + oyb + y_pct + sy)
+        dx0 = ux - ox
+        dy0 = uy - oy
+        rx = dx0 * cos_a - dy0 * sin_a
+        ry = dx0 * sin_a + dy0 * cos_a
+        return (base_cx + sx * rx, base_cy + sy * ry)
 
     corners = [fwd(0, 0), fwd(layer.width, 0), fwd(layer.width, layer.height), fwd(0, layer.height)]
     xs = [c[0] for c in corners]
     ys = [c[1] for c in corners]
     bx0, bx1 = math.floor(min(xs)), math.ceil(max(xs))
     by0, by1 = math.floor(min(ys)), math.ceil(max(ys))
-    # 与画布求交（画布外的部分不必生成）
     cx0, cy0 = max(0, bx0), max(0, by0)
     cx1, cy1 = min(frame.width, bx1), min(frame.height, by1)
     if cx1 <= cx0 or cy1 <= cy0:
         return
     out_w, out_h = cx1 - cx0, cy1 - cy0
 
-    # 反向映射：画布点 → 图层采样点
-    a = cos_a / scale
-    b = sin_a / scale
-    c = -sin_a / scale
-    d = cos_a / scale
+    # 反向映射：v = C - base_c；R^-1 先除以各自轴缩放，再逆旋转
+    a = cos_a / sx
+    b = sin_a / sy
+    c = -sin_a / sx
+    d = cos_a / sy
 
     def inv(px: float, py: float) -> tuple[float, float]:
-        dx = px - L - oxb - x_pct - tx
-        dy = py - T - oyb - y_pct - ty
-        return (ox + a * dx + b * dy, oy + c * dx + d * dy)
+        vx = px - base_cx
+        vy = py - base_cy
+        return (ox + a * vx + b * vy, oy + c * vx + d * vy)
 
-    # 输出窗口左上角 (cx0, cy0) 的仿射系数
     ux0, uy0 = inv(cx0, cy0)
     affine = (a, b, ux0, c, d, uy0)
     warped = layer.transform((out_w, out_h), Image.AFFINE, affine, resample=Image.BICUBIC)
     if opacity < 1.0:
-        alpha = warped.getchannel("A").point(lambda v: int(v * opacity))
-        warped.putalpha(alpha)
+        warped = _apply_opacity(warped, opacity)
     frame.alpha_composite(warped, (cx0, cy0))
 
 
@@ -1529,6 +1801,8 @@ def composite_frame(specs: list[ElementSpec], frame_size: tuple[int, int], t: fl
             frame.alpha_composite(_apply_opacity(full, opacity))
             continue
         scale = track_value(spec.tracks.get("scale", []), t, spec.easings, dur, under.get("scale", 1.0))
+        scale_x = track_value(spec.tracks.get("scale_x", []), t, spec.easings, dur, under.get("scale_x", 1.0))
+        scale_y = track_value(spec.tracks.get("scale_y", []), t, spec.easings, dur, under.get("scale_y", 1.0))
         angle = track_value(spec.tracks.get("rotate", []), t, spec.easings, dur, under.get("rotate", 0.0))
         tx = track_value(spec.tracks.get("translate_x", []), t, spec.easings, dur, under.get("translate_x", 0.0))
         ty = track_value(spec.tracks.get("translate_y", []), t, spec.easings, dur, under.get("translate_y", 0.0))
@@ -1538,7 +1812,19 @@ def composite_frame(specs: list[ElementSpec], frame_size: tuple[int, int], t: fl
         if "height" in spec.tracks:
             spec.height = max(0.0, track_value(spec.tracks["height"], t, spec.easings, dur,
                                                under.get("height", spec.height)))
-        if spec.width <= 0.01 or spec.height <= 0.01 or scale <= 0.0:
+        if (spec.width <= 0.01 or spec.height <= 0.01 or scale <= 0.0
+                or scale_x <= 0.0 or scale_y <= 0.0):
+            continue
+        if spec.kind == "group":
+            gw = max(1, int(round(spec.width)))
+            gh = max(1, int(round(spec.height)))
+            group_frame = composite_frame(
+                spec.children, (gw, gh), t, dur, cache if cache is not None else {}
+            )
+            _transform_paste(
+                frame, group_frame, 0, spec, scale, angle, tx, ty, opacity,
+                scale_x=scale_x, scale_y=scale_y,
+            )
             continue
         if spec.letter_spacing_tracks:
             # 字距动画：宽度随字距变化 → 重新测量/布局并单独绘制（不进图层缓存）
@@ -1547,7 +1833,8 @@ def composite_frame(specs: list[ElementSpec], frame_size: tuple[int, int], t: fl
             tmp = _with_letter_spacing(spec, ls)
             layout_specs([tmp], frame_size[0], frame_size[1])
             layer, pad = _paint_element(tmp, cache)
-            _transform_paste(frame, layer, pad, tmp, scale, angle, tx, ty, opacity)
+            _transform_paste(frame, layer, pad, tmp, scale, angle, tx, ty, opacity,
+                             scale_x=scale_x, scale_y=scale_y)
             continue
         if spec.shadow_tracks:
             # 动画阴影：每帧插值，且**不进图层缓存**（否则整段只会用第一帧的阴影）
@@ -1558,7 +1845,8 @@ def composite_frame(specs: list[ElementSpec], frame_size: tuple[int, int], t: fl
                 layer, pad = _element_layer(spec, cache)
         else:
             layer, pad = _element_layer(spec, cache)
-        _transform_paste(frame, layer, pad, spec, scale, angle, tx, ty, opacity)
+        _transform_paste(frame, layer, pad, spec, scale, angle, tx, ty, opacity,
+                         scale_x=scale_x, scale_y=scale_y)
     return frame
 
 
