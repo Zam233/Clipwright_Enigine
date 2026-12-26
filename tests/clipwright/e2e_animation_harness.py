@@ -737,8 +737,8 @@ def probe_mp4(path: str | Path) -> dict[str, Any]:
         "pix_fmt": pix_fmt,
         "has_alpha": ("a" in pix_fmt and pix_fmt not in ("yuv420p", "yuv422p", "yuv444p")),
         "duration": float(fmt.get("duration") or (video or {}).get("duration") or 0.0),
-        "video_duration": float((video or {}).get("duration") or fmt.get("duration") or 0.0),
-        "audio_duration": float((audio or {}).get("duration") or fmt.get("duration") or 0.0),
+        "video_duration": float((video or {}).get("duration") or 0.0),
+        "audio_duration": float((audio or {}).get("duration") or 0.0),
         "bit_rate": int(fmt.get("bit_rate") or (video or {}).get("bit_rate") or 0),
         "has_audio": audio is not None,
     }
@@ -755,24 +755,21 @@ def assert_av_sync(
     assert info.get("audio") is not None and info.get("has_audio") is True, (
         "Rendered media missing audio stream"
     )
-    v_dur = float(
-        info.get("video_duration")
-        or (info.get("video") or {}).get("duration")
-        or info.get("duration")
-        or 0.0
-    )
-    a_dur = float(
-        info.get("audio_duration")
-        or (info.get("audio") or {}).get("duration")
-        or info.get("duration")
-        or 0.0
-    )
+    # A container duration cannot prove both streams have the same time span.
+    video, audio = info["video"], info["audio"]
+    v_dur = float(info.get("video_duration") or video.get("duration") or 0.0)
+    a_dur = float(info.get("audio_duration") or audio.get("duration") or 0.0)
     assert v_dur > 0.0 and a_dur > 0.0, f"Invalid stream durations: video={v_dur}, audio={a_dur}"
-    drift = abs(v_dur - a_dur)
-    assert drift <= max_drift_sec, (
-        f"AV sync drift {drift:.3f}s exceeds {max_drift_sec:.3f}s "
-        f"(video={v_dur:.3f}s, audio={a_dur:.3f}s)"
-    )
+    v_start = float(video.get("start_time") or 0.0)
+    a_start = float(audio.get("start_time") or 0.0)
+    for label, delta in (
+        ("start", v_start - a_start),
+        ("duration", v_dur - a_dur),
+        ("end", (v_start + v_dur) - (a_start + a_dur)),
+    ):
+        assert abs(delta) <= max_drift_sec + 1e-9, (
+            f"AV sync {label} drift {delta:.3f}s exceeds {max_drift_sec:.3f}s"
+        )
     if expected_duration is not None:
         assert abs(v_dur - expected_duration) <= max_drift_sec, (
             f"Video duration {v_dur:.3f}s deviates from expected {expected_duration:.3f}s"
@@ -799,11 +796,9 @@ def count_lossy_reencodes(cmds: list[list[str]], *, include_trims: bool = False)
             or out_name.startswith(("trim_", "fallback_", "gap"))
         ):
             continue
-        if Path(out_path).suffix.lower() == ".mov":
-            continue
         vcodec = ""
         for idx, tok in enumerate(cmd[:-1]):
-            if tok in ("-c:v", "-vcodec", "-codec:v") and idx + 1 < len(cmd):
+            if tok in ("-c:v", "-vcodec", "-codec:v", "-c:v:0", "-codec:v:0") and idx + 1 < len(cmd):
                 vcodec = str(cmd[idx + 1]).strip().lower()
             elif tok == "-c" and idx + 1 < len(cmd):
                 vcodec = str(cmd[idx + 1]).strip().lower()
