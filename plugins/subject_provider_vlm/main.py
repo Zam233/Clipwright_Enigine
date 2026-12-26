@@ -1,22 +1,19 @@
 """subject_provider_vlm 插件入口（M4 B4.5）。
 
-贡献 ``ContributionKind.SUBJECT_DETECTOR_PROVIDER``（id='vlm_vision'）；模块导入时
-幂等注册默认实例，供核心检测工具在本地 CV 不可用/失败时回落使用。
+贡献 ``ContributionKind.SUBJECT_DETECTOR_PROVIDER``（id='vlm_vision'）。
+模块导入与插件加载均无注册表副作用：Provider 仅在 ``PluginLoader.load`` 经
+``ContributionRegistry`` 声明授权并转调 ``SubjectDetectorRegistry`` 后生效；
+卸载/禁用时按 owner 注销。
 """
 from __future__ import annotations
 
-import threading
 from typing import Any
 
 from clipwright.plugins import CapabilityPlugin
 from clipwright.plugins.contribution import Contribution, ContributionKind
-from clipwright.providers.subject_base import SubjectDetectorRegistry
 from clipwright.schema.plugin import PluginKind, PluginManifest
 
 from .provider import VLM_CONFIG_SCHEMA, VlmSubjectDetectorProvider
-
-_default_lock = threading.Lock()
-_DEFAULT_PROVIDER: VlmSubjectDetectorProvider | None = None
 
 
 class SubjectProviderVlmPlugin(CapabilityPlugin):
@@ -66,23 +63,8 @@ class SubjectProviderVlmPlugin(CapabilityPlugin):
         self._provider = None
 
 
-def register_default_provider(owner: str = "subject_provider_vlm") -> VlmSubjectDetectorProvider:
-    """创建并幂等注册默认 vlm_vision Provider 实例。"""
-    global _DEFAULT_PROVIDER
-    with _default_lock:
-        if _DEFAULT_PROVIDER is None:
-            _DEFAULT_PROVIDER = VlmSubjectDetectorProvider()
-        provider = _DEFAULT_PROVIDER
-    SubjectDetectorRegistry.register(provider, owner=owner)
-    return provider
-
-
-register_default_provider()
-
-
 __all__ = [
     "VLM_CONFIG_SCHEMA",
     "SubjectProviderVlmPlugin",
     "VlmSubjectDetectorProvider",
-    "register_default_provider",
 ]
