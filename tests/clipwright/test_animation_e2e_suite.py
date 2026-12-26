@@ -6273,7 +6273,9 @@ async def test_F19_T2_03_5_concurrent_clips_across_3_layers_stay_within_2_passes
             },
         )
     )
-    assert sum(len(t.clips) for t in tl.tracks) == 5
+    # 3 base animation layers + 2 appended concurrent clips = 5 animation clips
+    # (the timeline also carries a separate caption clip, which is not an animation layer).
+    assert sum(len(t.clips) for t in tl.tracks if str(t.kind) == "animation") == 5
 
     svc = RenderService(work_dir=str(tmp_path / "wd_5clips"))
     cmds = _record_render_ffmpeg_cmds(monkeypatch)
