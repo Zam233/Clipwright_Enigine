@@ -388,61 +388,62 @@ class HyperframesRenderer:
             return None
         work = _Path(out_dir) / f"mg_png_{_uuid.uuid4().hex[:8]}"
         work.mkdir(parents=True, exist_ok=True)
-        html_file = work / "index.html"
-        html_file.write_text(html, encoding="utf-8")
-        png_dir = work / "snapshots"
-
-        # 常驻浏览器池优先：同一 Chromium 进程复用，避免每次 snapshot 冷启动。
-        if run_cmd is None and not HyperframesRenderer._pool_disabled():
-            try:
-                from clipwright.animation.browser_pool import BrowserRenderPool
-
-                if BrowserRenderPool.is_available():
-                    meta = HyperframesRenderer._parse_html_render_meta(html)
-                    pool = HyperframesRenderer.get_browser_pool()
-                    frames = await pool.capture_frames(
-                        html_file,
-                        [max(0.0, float(time_sec))],
-                        width=int(meta.get("width") or 1920),
-                        height=int(meta.get("height") or 1080),
-                        out_dir=png_dir,
-                        transparent=True,
-                        timeout=float(timeout or 20.0),
-                    )
-                    if frames and _Path(frames[0]).is_file():
-                        return _Path(frames[0]).read_bytes()
-            except Exception as exc:  # noqa: BLE001 — 池失败回退既有 CLI 路径
-                logger.debug("HyperframesRenderer: 常驻池单帧失败，回退 snapshot: %s", exc)
-
-        cmd = HyperframesRenderer._cli_cmd(
-            "snapshot", str(work),
-            "--at", f"{max(0.0, float(time_sec)):.3f}",
-            "--no-end", "--keep",
-            "--describe", "false",
-            "--output", str(png_dir),
-            "--timeout", "5000",
-            "--no-browser-gpu",
-        )
         try:
-            if run_cmd is not None:
-                r = await asyncio.wait_for(run_cmd(cmd), timeout=float(timeout or 20.0))
-                rc = getattr(r, "returncode", 1)
-            else:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=HyperframesRenderer._render_env(),
-                )
-                rc = await asyncio.wait_for(proc.wait(), timeout=float(timeout or 20.0))
-            if rc != 0:
+            html_file = work / "index.html"
+            html_file.write_text(html, encoding="utf-8")
+            png_dir = work / "snapshots"
+
+            # 常驻浏览器池优先：同一 Chromium 进程复用，避免每次 snapshot 冷启动。
+            if run_cmd is None and not HyperframesRenderer._pool_disabled():
+                try:
+                    from clipwright.animation.browser_pool import BrowserRenderPool
+
+                    if BrowserRenderPool.is_available():
+                        meta = HyperframesRenderer._parse_html_render_meta(html)
+                        pool = HyperframesRenderer.get_browser_pool()
+                        frames = await pool.capture_frames(
+                            html_file,
+                            [max(0.0, float(time_sec))],
+                            width=int(meta.get("width") or 1920),
+                            height=int(meta.get("height") or 1080),
+                            out_dir=png_dir,
+                            transparent=True,
+                            timeout=float(timeout or 20.0),
+                        )
+                        if frames and _Path(frames[0]).is_file():
+                            return _Path(frames[0]).read_bytes()
+                except Exception as exc:  # noqa: BLE001 — 池失败回退既有 CLI 路径
+                    logger.debug("HyperframesRenderer: 常驻池单帧失败，回退 snapshot: %s", exc)
+
+            cmd = HyperframesRenderer._cli_cmd(
+                "snapshot", str(work),
+                "--at", f"{max(0.0, float(time_sec)):.3f}",
+                "--no-end", "--keep",
+                "--describe", "false",
+                "--output", str(png_dir),
+                "--timeout", "5000",
+                "--no-browser-gpu",
+            )
+            try:
+                if run_cmd is not None:
+                    r = await asyncio.wait_for(run_cmd(cmd), timeout=float(timeout or 20.0))
+                    rc = getattr(r, "returncode", 1)
+                else:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd, stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        env=HyperframesRenderer._render_env(),
+                    )
+                    rc = await asyncio.wait_for(proc.wait(), timeout=float(timeout or 20.0))
+                if rc != 0:
+                    return None
+                pngs = sorted(png_dir.glob("*.png"))
+                if not pngs:
+                    return None
+                return pngs[0].read_bytes()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("HyperframesRenderer: snapshot 失败: %s", exc)
                 return None
-            pngs = sorted(png_dir.glob("*.png"))
-            if not pngs:
-                return None
-            return pngs[0].read_bytes()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("HyperframesRenderer: snapshot 失败: %s", exc)
-            return None
         finally:
             import shutil as _shutil
             _shutil.rmtree(work, ignore_errors=True)
@@ -521,7 +522,7 @@ class HyperframesRenderer:
         import uuid as _uuid
         from pathlib import Path as _Path
 
-        if not html:
+        if not html or HyperframesRenderer._pool_disabled():
             return None
         if pool is None:
             pool = HyperframesRenderer.get_browser_pool()
@@ -634,11 +635,9 @@ class HyperframesRenderer:
 
         # 优先复用常驻 Chromium 池（默认仅在没有外部 run_cmd 注入且无 variables 时启用，
         # 以保持既有 run_cmd / --variables / 追踪注入语义完全不变）。
-        pool_ok = use_pool is True or (
-            use_pool is None
-            and run_cmd is None
-            and not variables
-            and not HyperframesRenderer._pool_disabled()
+        pool_ok = not HyperframesRenderer._pool_disabled() and (
+            use_pool is True
+            or (use_pool is None and run_cmd is None and not variables)
         )
         if pool_ok:
             try:
