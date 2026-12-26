@@ -132,6 +132,7 @@ class TestDispatchRoundTrip:
             ContributionKind.TEXT_MOTION,
             ContributionKind.TEXT_STYLE_PACK,
             ContributionKind.TEXT_ASSET_PACK,
+            ContributionKind.SUBJECT_DETECTOR_PROVIDER,
         }
         assert _WIRED_KINDS == expect
 
