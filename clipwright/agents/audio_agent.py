@@ -146,6 +146,29 @@ def build_word_timestamps(text: str, start_sec: float, end_sec: float) -> list[d
     return out
 
 
+def _segment_words(segment: dict, start: float, end: float) -> tuple[list[dict], str]:
+    """Keep measured timeline word positions and label estimates as such."""
+    words = []
+    for word in segment.get("words") or []:
+        if not isinstance(word, dict):
+            continue
+        text = str(word.get("text") or word.get("word") or "").strip()
+        try:
+            at = float(word.get("start", word.get("t")))
+            stop = float(word.get("end", at))
+        except (TypeError, ValueError):
+            continue
+        if text and start <= at <= end and stop >= at:
+            words.append({"text": text, "start": round(at, 3), "end": round(min(stop, end), 3)})
+    if not words:
+        return build_word_timestamps(str(segment.get("text") or ""), start, end), "estimated"
+    words.sort(key=lambda item: item["start"])
+    for index, word in enumerate(words):
+        if word["end"] == word["start"]:
+            word["end"] = words[index + 1]["start"] if index + 1 < len(words) else end
+    return words, "measured"
+
+
 class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
     """音效 Agent：BGM 匹配、混音编排。"""
 
@@ -332,6 +355,8 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                     "renderer": "ass",
                     "source": "audio_first",
                     "words": words,
+                    "words_timebase": "timeline",
+                    "word_timing_source": "estimated",
                     "dubbing": has_dub,
                     "voice_id": voice_id,
                 },
@@ -396,8 +421,10 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                 start = float(getattr(clip, "start_sec", 0.0) or 0.0)
                 dur = float(getattr(clip, "duration_sec", 0.0) or 0.0)
                 words = meta.get("words") or meta.get("word_timestamps") or []
+                word_timing_source = meta.get("word_timing_source", "unspecified")
                 if not isinstance(words, list) or not words:
                     words = build_word_timestamps(text, start, start + dur)
+                    word_timing_source = "estimated"
                 out.append({
                     "id": str(getattr(clip, "id", "") or ""),
                     "text": text,
@@ -405,6 +432,8 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                     "end_sec": round(start + dur, 3),
                     "duration_sec": round(dur, 3),
                     "words": [dict(w) for w in words if isinstance(w, dict)],
+                    "words_timebase": meta.get("words_timebase", "timeline"),
+                    "word_timing_source": word_timing_source,
                     "dubbing": bool(meta.get("dubbing") or dubbing_any),
                     "voice_id": str(meta.get("voice_id") or voice_id),
                 })
@@ -417,7 +446,8 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
         notes: list[str] = []
         try:
             timeline = input_data.timeline
-            if timeline is None:
+            script_first = timeline is None
+            if script_first:
                 _skeleton = getattr(input_data, "script_skeleton", {}) or {}
                 _extra = getattr(context, "extra_params", {}) or {}
                 if not _skeleton and not _extra.get("production_plan") and not _extra.get("script_text"):
@@ -499,7 +529,7 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                     audio_duration = _real
             if audio_path and audio_duration > 0:
                 has_dub = any(
-                    getattr(c, "metadata", {}).get("dubbing") for c in audio_track.clips
+                    c.asset_id == audio_path and c.metadata.get("dubbing") for c in audio_track.clips
                 )
                 if not has_dub:
                     dub_clip = Clip(
@@ -520,6 +550,7 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                         timeline.duration_sec = audio_duration
                     notes.append(f"已导入配音文件: {audio_duration:.0f}s")
 
+                if not has_dub or script_first:
                     # 轮 83 / 本轮修复：上传配音的字幕强制对齐**默认执行**（受规划书字幕总开关门控）。
                     # 旧实现把整段对齐逻辑缩进到了 SFX 分支里（只有传了音效才跑），
                     # 于是上传配音后字幕仍是 EditAgent 的字数比例估算 → 音画/字幕漂移。
@@ -759,7 +790,7 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
 
             # ── 7. 自动配音（无人声配音时触发）──
             try:
-                voice_id = audio_config.get("voice_id", "")
+                voice_id = audio_config.get("voice_id") or context.extra_params.get("voice_id") or ""
                 auto_dub = bool(audio_config.get("auto_dub", True))
                 script_text = context.extra_params.get("script_text", "")
                 video_mode = context.extra_params.get("video_mode", "")
@@ -775,6 +806,12 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                 if _scene_scripts:
                     script_text = "\n".join(_scene_scripts)
                     notes.append(f"旁白采用规划书逐场景口播稿（{len(_scene_scripts)} 场景）")
+                elif script_first and not script_text.strip():
+                    skeleton = input_data.script_skeleton or {}
+                    scene_scripts = [self._scene_text(scene) for scene in skeleton.get("scenes") or []]
+                    script_text = "\n".join(filter(None, scene_scripts)) or str(
+                        skeleton.get("voiceover") or skeleton.get("script") or ""
+                    )
                 # 主 Agent 裁决的配音策略（2026-12-16 真 Harness 重构）：
                 # 若 audio_strategy.skip_tts == True（例如检测到口播原声免配音），严格跳过 TTS 旁白合成
                 _audio_strategy = context.extra_params.get("audio_strategy")
@@ -804,13 +841,13 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                     auto_dub
                     and voice_id
                     and script_text.strip()
-                    and video_mode == "voiceover"
+                    and (video_mode == "voiceover" or (script_first and not video_mode))
                     and not uploaded_dub
                 ):
                     # 检查是否已有旁白轨（避免重复）
                     has_narration = any(
                         any(
-                            getattr(c, "metadata", {}).get("narration")
+                            c.asset_id and c.metadata.get("narration")
                             for c in t.clips
                         )
                         for t in timeline.tracks
@@ -850,6 +887,7 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                                 # 零长 clip 照样入轨并推进 cursor，字幕按成功段重排
                                 # 后与实际音频系统性漂移
                                 cursor = 0.0
+                                measured_segments = []
                                 _skipped_segments = 0
                                 for idx, seg in enumerate(segments):
                                     dur = float(seg.get("duration_sec", 0) or 0)
@@ -857,6 +895,12 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                                     if dur <= 0 or not _seg_audio:
                                         _skipped_segments += 1
                                         continue
+                                    real_end = cursor + dur
+                                    words, timing_source = _segment_words(seg, cursor, real_end)
+                                    measured_segments.append({
+                                        **seg, "start_sec": cursor, "end_sec": real_end,
+                                        "words": words, "word_timing_source": timing_source,
+                                    })
                                     clip = Clip(
                                         id=f"narr_{idx}_{uuid.uuid4().hex[:6]}",
                                         kind=ClipKind.AUDIO,
@@ -871,6 +915,9 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                                             "text": seg.get("text", ""),
                                             "voice_id": voice_id,
                                             "seed": seg.get("seed"),
+                                            "words": words,
+                                            "words_timebase": "timeline",
+                                            "word_timing_source": timing_source,
                                             # 渲染端 afftdn 仅对带此标记的音源生效
                                             "denoise": _denoise_on,
                                         },
@@ -881,14 +928,20 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                                     notes.append(f"TTS 失败分段已跳过: {_skipped_segments} 段（零时长/无音频）")
 
                                 # 更新时间线总时长（如需）
-                                if timeline.duration_sec < cursor:
+                                if measured_segments and script_first:
+                                    audio_track.clips = [
+                                        c for c in audio_track.clips
+                                        if c.asset_id or not c.metadata.get("narration")
+                                    ]
+                                    timeline.duration_sec = cursor
+                                elif timeline.duration_sec < cursor:
                                     timeline.duration_sec = cursor
 
                                 # 生产加固 2.2：字幕轨按实测旁白窗口重建。
                                 # EditAgent 先于 AudioAgent 运行，字幕是字数比例估算；
                                 # 此处用 TTS 实测句级时间戳替换（仅首次配音触发，
                                 # has_narration=False，不覆盖用户后续手改）。
-                                self._realign_captions_to_narration(timeline, segments)
+                                self._realign_captions_to_narration(timeline, measured_segments)
                                 # Phase 2.3：提取 NEL 配音事件线挂到旁白轨 metadata
                                 # （数字/强调/转折/设问/枚举 cue → 动画对齐消费）
                                 try:
@@ -896,7 +949,7 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                                         align_animations_to_nel,
                                         attach_nel_to_timeline,
                                     )
-                                    attach_nel_to_timeline(timeline, segments, bpm=float(bpm) if bpm else None)
+                                    attach_nel_to_timeline(timeline, measured_segments, bpm=float(bpm) if bpm else None)
                                     # Phase 2.4/2.5：后置对齐 — MG 动画 clip 吸附到 NEL 事件/节拍
                                     # （AnimationAgent 先于本 Agent 运行，生成时 NEL 尚不存在）
                                     align_animations_to_nel(timeline)
@@ -1237,12 +1290,16 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                 return
 
             stt = STTService()
-            aligned = await stt.align(audio_path, "。".join(caption_texts))
+            transcribed = await stt.transcribe(audio_path, word_timestamps=True)
+            aligned = transcribed if transcribed.success and transcribed.segments else await stt.align(
+                audio_path, "。".join(caption_texts)
+            )
             segs = [
                 {
                     "text": s.get("text", ""),
                     "start_sec": float(s.get("start", 0) or 0),
                     "end_sec": float(s.get("end", 0) or 0),
+                    "words": s.get("words") or [],
                     "audio_path": audio_path,
                 }
                 for s in (aligned.segments if aligned.success else [])
@@ -1260,10 +1317,8 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                 # whisper 转写可能有错字，字幕文案不该被它改写。
                 segs = [
                     {
+                        **segs[i],
                         "text": caption_texts[i],
-                        "start_sec": segs[i]["start_sec"],
-                        "end_sec": segs[i]["end_sec"],
-                        "audio_path": audio_path,
                     }
                     for i in range(len(caption_texts))
                 ]
@@ -1288,7 +1343,9 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                 bounds = detect_speech_bounds(
                     audio_path, duration=float(audio_duration or 0) or None,
                 )
-                if bounds.speech:
+                if any(seg.get("words") for seg in segs):
+                    notes.append("上传配音：保留转写给出的词级时间")
+                elif bounds.speech:
                     before = [(float(s["start_sec"]), float(s["end_sec"])) for s in segs]
                     segs, snap_stats = snap_segments_to_speech(segs, bounds)
                     moved = sum(
@@ -1452,6 +1509,7 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
             for i, seg in enumerate(narr):
                 start = float(seg.get("start_sec", 0) or 0)
                 end = float(seg.get("end_sec", start) or start)
+                words, word_timing_source = _segment_words(seg, start, end)
                 new_clips.append(Clip(
                     id=f"cc_narr_{i}_{uuid.uuid4().hex[:6]}",
                     kind=ClipKind.CAPTION,
@@ -1470,7 +1528,12 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                         "shadow_color": "#80000000",
                         **style,
                     },
-                    metadata=base_meta,
+                    metadata={
+                        **base_meta,
+                        "words": words,
+                        "words_timebase": "timeline",
+                        "word_timing_source": seg.get("word_timing_source", word_timing_source),
+                    },
                 ))
             if new_clips:
                 t.clips = new_clips
