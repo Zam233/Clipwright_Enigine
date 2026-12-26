@@ -955,7 +955,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         timeline: Any, context: Any = None, input_data: Any = None
     ) -> bool:
         """识别纯动画/无底视频时间线（full_animation / 无实拍轨但含动画层）。"""
-        _ = input_data
         meta = dict(getattr(timeline, "metadata", None) or {})
         extra = dict(getattr(context, "extra_params", None) or {}) if context is not None else {}
         mode_vals = (
@@ -963,6 +962,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             meta.get("animation_mode"),
             extra.get("mode"),
             extra.get("animation_mode"),
+            extra.get("video_mode"),
         )
         if any(
             str(v or "").strip().lower() in ("full_animation", "pure_animation", "animation_only")
@@ -1000,7 +1000,20 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             if context is not None
             else ""
         )
-        if cat == "explainer_animation" or valid_anim_layers:
+        bp_sources = []
+        if isinstance(meta.get("creative_blueprint"), dict):
+            bp_sources.append(meta["creative_blueprint"])
+        if isinstance(extra.get("creative_blueprint"), dict):
+            bp_sources.append(extra["creative_blueprint"])
+        if isinstance(getattr(input_data, "creative_blueprint", None), dict):
+            bp_sources.append(input_data.creative_blueprint)
+        bp_pure = any(
+            str(src.get("mode") or "").strip().lower()
+            in ("full_animation", "pure_animation", "animation_only")
+            or str(src.get("type_id") or "").strip().lower() == "explainer_animation"
+            for src in bp_sources
+        )
+        if cat == "explainer_animation" or bp_pure or valid_anim_layers:
             return True
         if meta.get("pure_animation_scenes") or meta.get("storyboard"):
             return True
