@@ -407,10 +407,13 @@ async def test_arbitrary_bezier_and_dynamic_contain_crop_match_frontend_geometry
 async def test_mg_generator_compiles_authored_scene_graph_with_host_geometry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from clipwright.animation.hyperframes_renderer import HyperframesRenderer
     from clipwright.animation.mg.generator import MGGenerator
     from clipwright.prompts.engine.mg import MG_SCENE_GRAPH_OUTPUT
 
     assert "scene_graph" in MG_SCENE_GRAPH_OUTPUT and "beat_id" in MG_SCENE_GRAPH_OUTPUT
+    monkeypatch.delenv("CLIPWRIGHT_HF_LINT_GATE", raising=False)
+    monkeypatch.setattr(HyperframesRenderer, "is_available", staticmethod(lambda: True))
     gen = MGGenerator()
 
     async def fake_call_llm(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -444,15 +447,20 @@ async def test_mg_generator_compiles_authored_scene_graph_with_host_geometry(
         fps=30.0,
         duration_s=3.0,
         persist=False,
+        persona_style={"font": "AuditFont", "font_color": "#112233", "accent_color": "#445566"},
     )
     assert res["success"] is True, res.get("error")
     assert res["method"] == "llm_scene_graph"
     assert res["html"] and "<html" in res["html"].lower()
+    assert "AuditFont" in res["html"]
+    lint_ok, lint_findings = await HyperframesRenderer.lint_html(res["html"])
+    assert lint_ok, lint_findings
     mg = res["mg_def"]
     assert mg["version"] == 2
     assert mg["mode"] == "talking_head"
     assert mg["layer"] == "main_anim"
     assert mg["style"]["background"] == "transparent"
+    assert mg["style"]["font_family"] == "AuditFont"
     assert mg["elements"]
 
     def iter_boxes(node: dict[str, Any], ox: float = 0.0, oy: float = 0.0):
@@ -482,3 +490,91 @@ async def test_mg_generator_compiles_authored_scene_graph_with_host_geometry(
         for el in mg["elements"] for kf in (el.get("keyframes") or [])
     ]
     assert any(abs(t - 0.8) <= 0.06 for t in group_keyframe_times), group_keyframe_times[:12]
+
+
+def test_layout_solver_preserves_persona_style_and_nested_parent_motion() -> None:
+    from clipwright.animation.layout_solver import LayoutSolver
+    from clipwright.schema.scene_graph import AnimationSceneGraph
+
+    graph = AnimationSceneGraph.model_validate({
+        "mode": "overlay", "duration_sec": 2.0, "layer": "main_anim",
+        "nodes": [{
+            "kind": "group", "id": "outer",
+            "enter": {"preset": "overshoot", "duration_sec": 0.3},
+            "emphasis": {"preset": "overshoot", "duration_sec": 0.25},
+            "exit": {"preset": "ease_out_expo", "duration_sec": 0.2},
+            "children": [{
+                "kind": "group", "id": "inner",
+                "children": [{
+                    "kind": "kpi_counter", "id": "metric",
+                    "from_val": 0.0, "to_val": 12.0, "decimals": 0,
+                    "prefix": "", "suffix": "%", "label": "指标",
+                }, {
+                    "kind": "quote_callout", "id": "caption",
+                    "quote": "核心结论", "author": "",
+                }],
+            }],
+        }],
+    })
+    mg = LayoutSolver().solve(
+        graph, width=640, height=360,
+        style={"accent_color": "#abcdef", "font_color": "#123456", "font_family": "AuditFont"},
+    )
+
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            yield from walk(node.get("children") or [])
+
+    elements = list(walk(mg["elements"]))
+    counter = next(el for el in elements if el.get("type") == "counter")
+    assert counter["font_color"] == "#abcdef"
+    text = next(el for el in elements if el.get("type") == "text")
+    assert text["font_color"] == "#123456"
+    assert text.get("font_family") == "AuditFont"
+    assert mg["style"]["font_family"] == "AuditFont"
+    groups = [el for el in elements if el.get("type") == "group"]
+    assert groups and groups[0].get("keyframes")
+    # Outer exit motion must reach the leaf frame group (opacity returns to 0 at end).
+    assert any(float(kf.get("opacity", 1.0)) <= 0.05 for kf in groups[0]["keyframes"])
+
+
+@pytest.mark.asyncio
+async def test_subject_detector_relative_path_confined_to_workspace(tmp_path: Path) -> None:
+    from clipwright.providers.subject_base import (
+        FrameSubjectObservation,
+        SubjectDetectorProvider,
+        SubjectDetectorRegistry,
+    )
+    from clipwright.schema.tool import ToolStatus
+    from plugins.subject_detector.main import FrameSubjectDetectTool
+
+    ws = tmp_path / "bound_ws"
+    ws.mkdir()
+    outside = tmp_path / "secret.png"
+    Image.new("RGB", (32, 32), (20, 30, 40)).save(outside)
+    calls: list[str] = []
+
+    class _Prov(SubjectDetectorProvider):
+        provider_id = "bound_cv"
+        display_name = "Bound CV"
+        priority = 10
+        is_local = True
+
+        def is_available(self) -> bool:
+            return True
+
+        async def detect_frames(self, frames, hints):
+            calls.append("called")
+            return [FrameSubjectObservation() for _ in frames]
+
+    SubjectDetectorRegistry.register(_Prov(), owner="boundary_test")
+    try:
+        res = await FrameSubjectDetectTool().execute(
+            video_path="../secret.png", workspace_root=str(ws),
+        )
+    finally:
+        SubjectDetectorRegistry.unregister_owner("boundary_test")
+    assert res.status == ToolStatus.ERROR
+    assert calls == []
+    assert res.output.get("available") is False
