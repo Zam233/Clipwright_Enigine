@@ -27,6 +27,7 @@ from PIL import Image
 
 from clipwright.agents.animation_agent import AnimationAgent
 from clipwright.agents.edit_agent import EditAgent
+from clipwright.agents.quality_agent import QualityAgent
 from clipwright.agents.structure_agent import StructureAgent
 from clipwright.animation import mg_fastpath
 from clipwright.animation.mg.validator import validate_mg_json
@@ -37,6 +38,7 @@ from clipwright.schema.agent import (
     AgentDecision,
     AnimationInput,
     EditInput,
+    QualityInput,
     StructureInput,
 )
 from clipwright.schema.timeline import Timeline
@@ -439,6 +441,15 @@ async def test_b34_zero_footage_pure_animation_pipeline_real_mp4_render(
     assert title_colors == {timeline.metadata["style_bible"]["palette"]["text"]}
 
     wav = _make_sine_wav(tmp_path / "narration.wav", duration_sec=3.0)
+    quality_out = await QualityAgent().execute(
+        QualityInput(
+            context=ctx,
+            timeline=timeline,
+            constraints={"quality_depth": "basic"},
+        ),
+        ctx,
+    )
+    assert quality_out.passed, quality_out.issues
     cmds = _record_render_cmds(monkeypatch)
     svc = RenderService(work_dir=str(tmp_path / "wd_render"))
     out_mp4 = tmp_path / "pure_pipeline.mp4"
