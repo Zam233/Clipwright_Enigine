@@ -435,6 +435,27 @@ def _split_top_level(text: str) -> list[str]:
     return out
 
 
+def _split_shadow_tokens(text: str) -> list[str]:
+    """按顶层空白切分阴影 token（保留 rgba(...) 内部空格）。"""
+    out: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch.isspace() and depth == 0:
+            if cur:
+                out.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        out.append("".join(cur))
+    return out
+
+
 def parse_shadow(value: Any) -> list[Shadow] | None:
     """解析 `box-shadow` / `text-shadow`（可多条，逗号分隔）；失败返回 None。
 
@@ -454,7 +475,7 @@ def parse_shadow(value: Any) -> list[Shadow] | None:
         # 颜色可以出现在任意位置：先摘出颜色，剩下的是长度列表
         color: tuple[int, int, int, int] | None = None
         rest: list[str] = []
-        for tok in s.split():
+        for tok in _split_shadow_tokens(s):
             c = parse_color(tok)
             if c is not None and color is None:
                 color = c
