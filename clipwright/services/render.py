@@ -380,6 +380,11 @@ _QUALITY_RE = re.compile(r"^(?:cq|crf)[:\s]?(\d{1,2})$", re.IGNORECASE)
 #: 默认质量（用户 2026-10-28 裁定）：1080p30 图文/慢镜头内容 CQ26 肉眼无损
 DEFAULT_QUALITY = "cq26"
 
+# Composition can require several FFmpeg invocations. Keep those passes lossless
+# and retain the requested delivery codec for the source trims and final encode.
+_LOSSLESS_COMPOSITION = contextvars.ContextVar("clipwright_lossless_composition", default=False)
+
+
 
 def parse_quality(value: str) -> int | None:
     """`"cq26"` / `"crf23"` → 26 / 23；不是质量语法则返回 None（按 ABR 处理）。"""
@@ -489,6 +494,21 @@ def _encoder_stage_args(encoder: str, preset: str, pix_fmt: str | None = None) -
 
 
 
+def _composition_ext() -> str:
+    return "nut" if _LOSSLESS_COMPOSITION.get() else _current_ext()
+
+
+def _composition_output_args(encoder: str, preset: str, bitrate: str) -> list[str]:
+    if _LOSSLESS_COMPOSITION.get():
+        return ["-c:v", "ffv1", "-pix_fmt", _current_pix_fmt(), *_bt709_args()]
+    return [*_encoder_stage_args(encoder, preset), *video_rate_args(encoder, bitrate),
+            *_delivery_extra_args(encoder)]
+
+
+def _composition_hwaccel(encoder: str) -> list[str]:
+    return [] if _LOSSLESS_COMPOSITION.get() else _hwaccel_args(encoder)
+
+
 def _delivery_extra_args(encoder: str) -> list[str]:
     """交付级编码器附加参数（ProRes HQ profile / x265 静默模式）。"""
     if encoder.startswith("prores"):
@@ -565,7 +585,7 @@ def _timeline_render_fingerprint(
     except Exception:
         canonical = str(timeline)
     payload = "|".join([
-        "local-media-v4", canonical, str(output), str(width), str(height), str(fps), bitrate,
+        "local-media-v5", canonical, str(output), str(width), str(height), str(fps), bitrate,
         audio_bitrate, audio_file_path or "", bgm_file_path or "", encoder, preset, pix_fmt,
     ])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -574,9 +594,13 @@ def _timeline_render_fingerprint(
 def _video_stage_fingerprint(
     trimmed, text_overlays, overlay_segments, hf_ov_local,
     width, height, fps, bitrate, encoder, preset, pix_fmt,
+    *, subtitle_burn_spec=None, transitions=(),
 ) -> str:
     """视频合成阶段指纹（trim 产物 + 文本/MG/画中画 + 设置）— 音频变更不影响本阶段。"""
     parts = [
+        "lossless-composition-v1", _current_ext(), _caption_renderer(),
+        json.dumps(subtitle_burn_spec, sort_keys=True, ensure_ascii=False),
+        json.dumps(transitions),
         "|".join(_file_ident(Path(t)) for t in (trimmed or [])),
         json.dumps(text_overlays or [], sort_keys=True, ensure_ascii=False),
         json.dumps(overlay_segments or [], sort_keys=True, ensure_ascii=False),
@@ -589,7 +613,7 @@ def _video_stage_fingerprint(
 def _prune_video_cache_dir() -> None:
     """按 mtime 删除超额旧阶段缓存（启动时 + 每次渲染前）。"""
     try:
-        entries = sorted(_VIDEO_CACHE_DIR.glob("stage_*.mp4"), key=lambda p: p.stat().st_mtime)
+        entries = sorted(_VIDEO_CACHE_DIR.glob("stage_*.*"), key=lambda p: p.stat().st_mtime)
         total = sum(p.stat().st_size for p in entries)
         for p in entries:
             if total <= _VIDEO_CACHE_MAX_BYTES:
@@ -2070,10 +2094,33 @@ class RenderService:
         # 渲染后自检（动画动效多样性等）产生的警告，结束时并入 RenderResult.warnings
         self.warnings: list[str] = []
         self._motion_check: dict | None = None
+        self._overlay_errors: list[str] = []
 
     def _run_ff(self, cmd, **kw) -> subprocess.CompletedProcess:
         """同步执行 ffmpeg/外部命令（供已在线程池里的 sync 代码直接调用）。"""
+        # A large filter graph can exceed Windows' process command-line limit
+        # even with only one media input. FFmpeg can load the same graph from disk.
+        for option, script_option in (("-filter_complex", "-filter_complex_script"),
+                                      ("-vf", "-filter_script:v")):
+            if option not in cmd:
+                continue
+            index = cmd.index(option)
+            graph = cmd[index + 1]
+            if len(graph) < 8000:
+                continue
+            script = self._work_dir / f"graph_{uuid.uuid4().hex}.txt"
+            script.write_text(graph, encoding="utf-8")
+            try:
+                args = [*cmd[:index], script_option, str(script), *cmd[index + 2:]]
+                return run_tracked_ff(args, **kw)
+            finally:
+                script.unlink(missing_ok=True)
         return run_tracked_ff(cmd, **kw)
+
+    def _record_overlay_error(self, message: str) -> None:
+        self._overlay_errors.append(message)
+        self._final_ffmpeg_log.append(message)
+        logger.error("%s", message)
 
     async def _ff(self, cmd, **kw) -> subprocess.CompletedProcess:
         """在 async 上下文把同步 ffmpeg/外部命令 offload 到 _ffmpeg_pool，避免冻住事件循环。
@@ -2124,6 +2171,7 @@ class RenderService:
         output.parent.mkdir(parents=True, exist_ok=True)
         self._final_ffmpeg_log = []
         self._fallback_count = 0
+        self._overlay_errors.clear()
 
         ok, info = await asyncio.to_thread(ffmpeg_available)
         if not ok:
@@ -2208,6 +2256,7 @@ class RenderService:
         # 软字幕模式——caption 类烧入滤镜剔除（字幕走 mov_text 轨封装），
         # TEXT/动画类覆盖物仍烧入
         _soft_sub_active = bool(soft_subtitle_srt and Path(soft_subtitle_srt).exists())
+        has_soft_caption = _soft_sub_active and any(t.get("category") == "caption" for t in text_overlays)
         if _soft_sub_active:
             text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
 
@@ -2292,7 +2341,8 @@ class RenderService:
             or overlay_segments
             or text_overlays
             or hf_ov_local
-            or (_subtitle_burn_spec and _subtitle_burn_spec.get("segments"))
+            or _subtitle_burn_spec
+            or has_soft_caption
         )
         if not _has_visual_content:
             return RenderResult(
@@ -2308,7 +2358,7 @@ class RenderService:
 
         # 纯动画时间线（无实拍视频片段）：用 FFmpeg lavfi color 生成底层画布流，
         # 使 MG 多图层动画 / 文本字幕 / 音频仍可按原合成链路正常出片。
-        if not video_segments and (hf_ov_local or text_overlays or overlay_segments):
+        if not video_segments:
             _canvas_dur = self._resolve_pure_animation_duration(timeline)
             if _canvas_dur > 0:
                 _bg_color = self._resolve_pure_animation_bg_color(timeline, hf_ov_local)
@@ -2338,8 +2388,12 @@ class RenderService:
         # Phase 3.1: 视频合成阶段缓存（pre-audio）— 命中时跳过 concat/text/MG/PIP 全量重编
         stage_fp = _video_stage_fingerprint(
             trimmed, text_overlays, overlay_segments, hf_ov_local,
-            width, height, fps, bitrate, encoder, preset, _current_pix_fmt())
-        cached_stage = _VIDEO_CACHE_DIR / f"stage_{stage_fp}.mp4"
+            width, height, fps, bitrate, encoder, preset, _current_pix_fmt(),
+            subtitle_burn_spec=_subtitle_burn_spec,
+            transitions=[(seg.get("transition_in"), seg.get("transition_duration_sec"))
+                         for seg in video_segments],
+        )
+        cached_stage = _VIDEO_CACHE_DIR / f"stage_{stage_fp}.{_current_ext()}"
         video_from_cache = False
 
         # 转场时间漂移校正——xfade 每处转场使成片缩短 td，下游字幕/音频/
@@ -2370,9 +2424,14 @@ class RenderService:
                 await progress_callback("video", 60, "视频阶段命中缓存（音频可快路径混入）")
         else:
             # 拼接
-            final_video = await self._concat_segments(trimmed, video_segments, fps, bitrate,
-                                                      encoder, preset, progress_callback,
-                                                      width=width, height=height)
+            token = _LOSSLESS_COMPOSITION.set(True)
+            try:
+                final_video = await self._concat_segments(
+                    trimmed, video_segments, fps, bitrate, encoder, preset, progress_callback,
+                    width=width, height=height,
+                )
+            finally:
+                _LOSSLESS_COMPOSITION.reset(token)
 
             # 漂移校正（R1）：文本/MG/PIP/生产字幕 的 start_sec 都要按 xfade 累计漂移前移，
             # 且必须在本轮合成之前完成。音频段的漂移在下面单独处理（缓存命中同样需要）。
@@ -2394,11 +2453,20 @@ class RenderService:
             # 合成顺序（video-use 硬规则 1：字幕/文字必须在所有 overlay 之后）：
             # 图解 + MG 动画 → 画中画 → 文本/字幕。旧的顺序把文字烧在中途，
             # MG/图解 overlay 随后覆盖上来 → 动画挡住字幕。
-            final_video = await self._compose_video_stages(
-                final_video, text_overlays, hf_ov_local, overlay_segments,
-                encoder, preset, width, height, fps, progress_callback,
-                subtitle_burn_spec=_subtitle_burn_spec,
-            )
+            token = _LOSSLESS_COMPOSITION.set(True)
+            try:
+                final_video = await self._compose_video_stages(
+                    final_video, text_overlays, hf_ov_local, overlay_segments,
+                    encoder, preset, width, height, fps, progress_callback,
+                    subtitle_burn_spec=_subtitle_burn_spec,
+                )
+            finally:
+                _LOSSLESS_COMPOSITION.reset(token)
+            if self._overlay_errors:
+                return RenderResult(False, error="；".join(self._overlay_errors),
+                                    ffmpeg_log=chr(10).join(self._final_ffmpeg_log[-50:]))
+            if final_video and Path(final_video).suffix == ".nut":
+                final_video = await self._encode_composition(final_video, encoder, preset, bitrate)
 
         # 音频段漂移校正（缓存命中路径同样需要：音频在视频阶段之后混入）
         if _r1_seg_shifts:
@@ -2454,9 +2522,12 @@ class RenderService:
                          "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
                          "-movflags", "+faststart", str(output)],
                         capture_output=True, text=False, timeout=3600)
-                    _srt_ok = _is_valid_video(output)
+                    _srt_ok = _is_valid_video(output, require_streams=True)
                 except Exception as e:
                     logger.warning("D4 软字幕封装失败，回退无字幕轨: %s", e)
+            if _soft_sub_active and not _srt_ok:
+                return RenderResult(False, error="软字幕封装失败",
+                                    ffmpeg_log=chr(10).join(self._final_ffmpeg_log[-50:]))
             if not _srt_ok:
                 shutil.copy2(final_video, str(output))
             if not _is_valid_video(output):
@@ -3768,12 +3839,11 @@ class RenderService:
         return await self._ff_concat(self._run_concat_all, trimmed, fps, bitrate, encoder, preset)
 
     def _run_concat(self, a, b, fps, bitrate, encoder, preset, out_name="concat.{ext}"):
-        out_name = out_name.format(ext=_current_ext())
+        out_name = out_name.format(ext=_composition_ext())
         out = Path(a).parent / out_name
-        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", a, "-i", b,
+        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", a, "-i", b,
                        "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0[v]",
-                       "-map", "[v]", *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
+                       "-map", "[v]", *_composition_output_args(encoder, preset, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
                       capture_output=True, text=False, timeout=3600)
         if _is_valid_video(out, require_streams=True):
             return str(out)
@@ -3788,15 +3858,14 @@ class RenderService:
         ffmpeg 无法从 ``.{ext}`` 推断 muxer（"Error initializing the muxer"）→ 每次都
         静默降级硬切拼接，转场从未进入成片（连带使转场漂移校正把字幕/音频错误前移）。
         """
-        out_name = str(out_name).format(ext=_current_ext())
+        out_name = str(out_name).format(ext=_composition_ext())
         acc = _get_actual_duration(left)
         off = max(0, acc - td)
         out = str(self._work_dir / out_name)
-        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", left, "-i", right,
+        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", left, "-i", right,
                        "-filter_complex",
                        f"[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]xfade=transition={tt}:duration={td}:offset={off}[v]",
-                       "-map", "[v]", *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", _ffmpeg_fps(fps), out],
+                       "-map", "[v]", *_composition_output_args(encoder, preset, bitrate), "-r", _ffmpeg_fps(fps), out],
                       capture_output=True, text=False, timeout=3600)
         if _is_valid_video(out, require_streams=True):
             return out
@@ -3876,7 +3945,7 @@ class RenderService:
             merged = await asyncio.gather(*(_merge(p) for p in pairs))
             items = list(merged) + ([odd] if odd else [])
 
-        final = str(self._work_dir / f"concat.{_current_ext()}")
+        final = str(self._work_dir / f"concat.{_composition_ext()}")
         if _is_valid_video(items[0]["path"], require_streams=True):
             shutil.copy2(items[0]["path"], final)
             return final
@@ -3884,16 +3953,15 @@ class RenderService:
         return trimmed[0]
 
     def _run_concat_all(self, clips, fps, bitrate, encoder, preset):
-        out = Path(clips[0]).parent / f"concat.{_current_ext()}"
+        out = Path(clips[0]).parent / f"concat.{_composition_ext()}"
         inputs = sum([["-i", f] for f in clips], [])
         n = len(clips)
         # 每个输入先 setsar=1 归一化，保证 concat 输入参数一致（含旧缓存里 SAR 未归一化的片段）
         flt = "".join(f"[{i}:v]setsar=1[v{i}];" for i in range(n)) + "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
         timeout = 120 + n * 60  # 120s base + 60s per segment
-        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), *inputs,
+        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), *inputs,
                        "-filter_complex", flt, "-map", "[v]",
-                       *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
+                       *_composition_output_args(encoder, preset, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
                       capture_output=True, text=False, timeout=timeout)
         if _is_valid_video(out, require_streams=True):
             return str(out)
@@ -3911,6 +3979,18 @@ class RenderService:
         return acc
 
     # ── M2: concat + text 合并 ────────────────────
+
+    async def _encode_composition(self, video, encoder, preset, bitrate):
+        out = str(self._work_dir / f"composed.{_current_ext()}")
+        result = await self._ff([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", video,
+            "-map", "0:v:0", "-map", "0:a?", *_encoder_stage_args(encoder, preset),
+            *video_rate_args(encoder, bitrate), *_delivery_extra_args(encoder), "-c:a", "copy", out,
+        ], capture_output=True, text=False, timeout=3600)
+        if result.returncode == 0 and _is_valid_video(out, require_streams=True):
+            return out
+        self._final_ffmpeg_log.append(f"成片编码失败：{_sanitize_ffmpeg_error(result.stderr)}")
+        return None
 
     async def _compose_video_stages(self, video, text_overlays, hf_ov_local, overlay_segments,
                                     encoder, preset, width, height, fps, progress_callback=None,
@@ -3984,6 +4064,7 @@ class RenderService:
             )
 
         if not ass_content.strip():
+            self._record_overlay_error("生产字幕与章节未生成烧录内容")
             return video
 
         ass_path = self._work_dir / "production_subtitles.ass"
@@ -3996,23 +4077,20 @@ class RenderService:
             _abs = ass_path.resolve().as_posix().replace(":", r"\:")
             ass_arg = f"'{_abs}'"
 
-        out = str(self._work_dir / f"prod_sub.{_current_ext()}")
+        out = str(self._work_dir / f"prod_sub.{_composition_ext()}")
         if progress_callback:
             await progress_callback("text", 96.5, "烧录生产字幕与章节叠层")
         cmd = [
-            "ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", video,
+            "ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", video,
             "-vf", f"ass={ass_arg}",
-            *_encoder_stage_args(encoder, preset),
-            *video_rate_args(encoder, _current_bitrate()),
-            *_delivery_extra_args(encoder),
+            *_composition_output_args(encoder, preset, _current_bitrate()),
             "-c:a", "copy", out,
         ]
         r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
         if r.returncode == 0 and _is_valid_video(out, require_streams=True):
             return out
         err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
-        self._final_ffmpeg_log.append(f"生产字幕烧录失败: {err_tail[:200]}")
-        logger.warning("生产字幕与章节烧录失败，回退无烧录视频: %s", err_tail[:200])
+        self._record_overlay_error(f"生产字幕与章节烧录失败: {err_tail[:200]}")
         return video
 
     async def _apply_text_concat(self, video, overlays, encoder, preset, progress_callback=None,
@@ -4202,8 +4280,9 @@ class RenderService:
             await progress_callback("text", self._text_progress_pct(progress_base, 0, len(dialogues)),
                                     f"烧录 {len(dialogues)} 条字幕/文字")
 
-        # 分批：每批一个 .ass + 单次 FFmpeg（长视频数百秒单趟 5-15 分钟 → 超时放大）
-        batch_size = 100
+        # libass reads the dialogue file directly. A single pass also preserves
+        # layer ordering when dialogues from different batches overlap.
+        batch_size = len(dialogues)
         current = video
         for bi in range(0, len(dialogues), batch_size):
             batch = dialogues[bi:bi + batch_size]
@@ -4231,12 +4310,10 @@ class RenderService:
                 # （本机 ffmpeg 实测：'C\:/…' 引号形式 rc=0，其余 3 种形式全部失败）。
                 _abs = ass_path.resolve().as_posix().replace(":", r"\:")
                 ass_arg = f"'{_abs}'"
-            out = str(self._work_dir / f"txt_{bi}.{_current_ext()}")
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", current,
+            out = str(self._work_dir / f"txt_{bi}.{_composition_ext()}")
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", current,
                    "-vf", f"ass={ass_arg}",
-                   *_encoder_stage_args(encoder, preset),
-                   *video_rate_args(encoder, _current_bitrate()),
-                   *_delivery_extra_args(encoder),
+                   *_composition_output_args(encoder, preset, _current_bitrate()),
                    "-c:a", "copy", out]
             r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
             if r.returncode == 0 and _is_valid_video(out, require_streams=True):
@@ -4244,8 +4321,7 @@ class RenderService:
             else:
                 # 修复：烧录失败原先静默通过 → 成片零字幕交付且无任何日志
                 err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
-                self._final_ffmpeg_log.append(f"字幕烧录批次 {bi} 失败（该批字幕缺失）: {err_tail[:200]}")
-                logger.warning("字幕烧录批次 %d 失败，该批字幕未入片", bi)
+                self._record_overlay_error(f"字幕烧录批次 {bi} 失败: {err_tail[:200]}")
             if progress_callback:
                 done = bi + len(batch)
                 pct = self._text_progress_pct(progress_base, done, len(dialogues))
@@ -4276,13 +4352,11 @@ class RenderService:
         current = video
         for bi in range(0, len(filters), batch_size):
             batch = filters[bi:bi + batch_size]
-            out = str(self._work_dir / f"txt_{bi}.{_current_ext()}")
+            out = str(self._work_dir / f"txt_{bi}.{_composition_ext()}")
             # 用 -vf 而非重新 -filter_complex，减少复杂度
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", current,
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", current,
                    "-vf", ",".join(batch),
-                   *_encoder_stage_args(encoder, preset),
-                   *video_rate_args(encoder, _current_bitrate()),
-                   *_delivery_extra_args(encoder),
+                   *_composition_output_args(encoder, preset, _current_bitrate()),
                    "-c:a", "copy", out]
             r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
             if r.returncode == 0 and _is_valid_video(out, require_streams=True):
@@ -4290,8 +4364,7 @@ class RenderService:
             else:
                 # 修复：烧录失败原先静默通过 → 成片零字幕交付且无任何日志
                 err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
-                self._final_ffmpeg_log.append(f"字幕烧录批次 {bi} 失败（该批字幕缺失）: {err_tail[:200]}")
-                logger.warning("字幕烧录批次 %d 失败，该批字幕未入片", bi)
+                self._record_overlay_error(f"字幕烧录批次 {bi} 失败: {err_tail[:200]}")
             if progress_callback:
                 done = bi + len(batch)
                 pct = self._text_progress_pct(progress_base, done, len(filters))
@@ -4435,25 +4508,15 @@ class RenderService:
                       float(mg.get("duration_sec", 0) or 0))
                      for mg, mov in zip(hf_ov_local, movs)
                      if not isinstance(mov, BaseException) and mov and _is_valid_video(mov)]
+            if len(pairs) != len(hf_ov_local):
+                self._record_overlay_error(f"{len(hf_ov_local) - len(pairs)} 个 MG 动画未生成可用画面")
             pairs = await self._bake_scrims(video, pairs, progress_callback)
             await self._check_animation_motion(pairs)
             if pairs:
                 if progress_callback:
                     await progress_callback("mg", 90, "链式叠加 MG 动画")
-                chained = await self._apply_mg_overlay_chained(
+                video = await self._apply_mg_overlay_chained(
                     video, pairs, width, height, fps, progress_callback=progress_callback)
-                if chained != video:
-                    video = chained
-                else:
-                    logger.warning("R5: 链式 MG 叠加失败，回退 per-MOV 逐个叠加")
-                    for mg, mov in zip(hf_ov_local, movs):
-                        if isinstance(mov, BaseException):
-                            continue
-                        if mov and _is_valid_video(mov):
-                            video = await self._apply_mg_overlay(
-                                video, mov, width, height, fps,
-                                start_sec=float(mg.get("start_sec", 0) or 0),
-                                duration_sec=(float(mg.get("duration_sec", 0) or 0) or None))
             if progress_callback:
                 await progress_callback("mg", 92, "MG 叠加完成")
 
@@ -4502,24 +4565,12 @@ class RenderService:
                 cluster_pairs = await self._bake_scrims(
                     video, cluster_pairs, progress_callback)
                 # 一次性链式叠加（N 个簇只做 1 次全片重编），避免逐簇重编 N 次。
-                merged = await self._apply_mg_overlay_chained(
+                video = await self._apply_mg_overlay_chained(
                     video, sorted(cluster_pairs, key=lambda x: x[1]),
                     width, height, fps, progress_callback=progress_callback,
                 )
-                if merged and merged != video:
-                    video = merged
-                else:
-                    logger.warning("Render: 图解动画链式叠加失败，回退逐簇叠加")
-                    for mov_p, s0, span in cluster_pairs:
-                        video = await self._apply_mg_overlay(
-                            video, mov_p, width, height, fps,
-                            start_sec=s0, duration_sec=span,
-                        )
             if failed_frames:
-                logger.error(
-                    "Render: %d 个图解动画 overlay 渲染失败（不会出现在成片里）", failed_frames,
-                )
-                self._overlay_failures = getattr(self, "_overlay_failures", 0) + failed_frames
+                self._record_overlay_error(f"{failed_frames} 个图解动画未生成可用画面")
         return video
 
     async def _render_mg_mov(self, mg_ov: dict, width: int, height: int, fps: float) -> str | None:
@@ -4647,28 +4698,20 @@ class RenderService:
           每批仍为单次 ffmpeg 调用（M8：每批完成上报进度事件）。
         - 失败时回退返回原 ``video``，绝不让 MG 阶段拖垮整个导出。
         """
-        # 合并决策：不再按 Path.exists() 预过滤——缺失/损坏 MOV 由上游
-        # `_render_mg_mov` 返回 None / `_is_valid_video` 门控；此处保留 None
-        # 过滤，真不存在的输入由 ffmpeg 失败回退兜底（返回原 video 不断链）。
-        movs = [(m, s, d) for m, s, d in movs if m]
         if not movs:
             return video
         counter = _counter if _counter is not None else {"done": 0, "total": len(movs)}
-        out = str(self._work_dir / f"mg_chain_{uuid.uuid4().hex[:8]}.{_current_ext()}")
+        out = str(self._work_dir / f"mg_chain_{uuid.uuid4().hex[:8]}.{_composition_ext()}")
         cmd = self._build_mg_chained_cmd(video, movs, width, height, out)
-        length = len(" ".join(cmd))
-        if length > max_len:
-            logger.warning(
-                "[Render] MG chained cmdline %d chars > %d，拆成两批链式叠加",
-                length, max_len)
-            mid = len(movs) // 2
-            first = await self._apply_mg_overlay_chained(
-                video, movs[:mid], width, height, fps, max_len=max_len,
-                progress_callback=progress_callback, _counter=counter)
-            result = await self._apply_mg_overlay_chained(
-                first, movs[mid:], width, height, fps, max_len=max_len,
-                progress_callback=progress_callback, _counter=counter)
-            return result
+        command_for_length = cmd.copy()
+        graph_index = cmd.index("-filter_complex") + 1
+        if len(cmd[graph_index]) >= 8000:
+            command_for_length[graph_index] = str(self._work_dir / ("graph_" + "0" * 32 + ".txt"))
+        length = len(subprocess.list2cmdline(command_for_length))
+        if len(movs) > 1 and length > max_len:
+            return await self._split_mg_overlay(
+                video, movs, width, height, fps, max_len, progress_callback, counter,
+            )
         logger.info("[Render] MG chained overlay: %d inputs, %d chars",
                     len(movs), length)
         try:
@@ -4680,9 +4723,25 @@ class RenderService:
                     await progress_callback("mg", frac,
                                             f"链式叠加 MG {counter['done']}/{counter['total']}")
                 return out
-            logger.warning("[Render] MG chained overlay fail rc=%s", r.returncode)
+            detail = _sanitize_ffmpeg_error(r.stderr)
+        except RenderCancelledError:
+            raise
         except Exception as e:
-            logger.warning("MG chained overlay fail: %s", e)
+            detail = str(e)
+        if len(movs) > 1:
+            return await self._split_mg_overlay(
+                video, movs, width, height, fps, max_len, progress_callback, counter,
+            )
+        self._record_overlay_error(f"MG 动画叠加失败（{movs[0][1]:.3f}s）: {detail[:200]}")
+        return video
+
+    async def _split_mg_overlay(self, video, movs, width, height, fps, max_len, progress_callback, counter):
+        mid = len(movs) // 2
+        for batch in (movs[:mid], movs[mid:]):
+            video = await self._apply_mg_overlay_chained(
+                video, batch, width, height, fps, max_len=max_len,
+                progress_callback=progress_callback, _counter=counter,
+            )
         return video
 
     def _build_mg_chained_cmd(
@@ -4705,7 +4764,7 @@ class RenderService:
         """
         encoder = _current_encoder()
         preset = _current_preset()
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)),
                "-i", str(video)]
         for mov, _start, _dur in movs:
             cmd += ["-i", str(mov)]
@@ -4735,9 +4794,7 @@ class RenderService:
             prev = f"v{i}"
         cmd += ["-filter_complex", ";".join(parts),
                 "-map", f"[{prev}]", "-map", "0:a?",
-                *_encoder_stage_args(encoder, preset),
-                *video_rate_args(encoder, _current_bitrate()),
-                *_delivery_extra_args(encoder),
+                *_composition_output_args(encoder, preset, _current_bitrate()),
                 "-c:a", "copy", str(out)]
         return cmd
 
@@ -4872,12 +4929,20 @@ class RenderService:
     # ── overlay / audio（同原版精简）─────────────
 
     async def _apply_overlays_safe(self, video, segments, width, height):
-        out = str(self._work_dir / f"ov.{_current_ext()}")
+        out = str(self._work_dir / f"ov_{uuid.uuid4().hex[:8]}.{_composition_ext()}")
         try:
             await self._apply_overlays(video, segments, out, width, height)
-            return out if _is_valid_video(out) else video
+            if _is_valid_video(out, require_streams=True):
+                return out
+            raise ValueError("生成的视频流无效")
+        except RenderCancelledError:
+            raise
         except Exception as e:
-            logger.warning("画中画合成失败，跳过覆盖层: %s", e)
+            if len(segments) > 1:
+                midpoint = len(segments) // 2
+                video = await self._apply_overlays_safe(video, segments[:midpoint], width, height)
+                return await self._apply_overlays_safe(video, segments[midpoint:], width, height)
+            self._record_overlay_error(f"画中画合成失败: {e}")
             return video
 
     async def _apply_overlays(self, input_video, overlays, output_path, tw, th):
@@ -4890,7 +4955,8 @@ class RenderService:
         for i, ov in enumerate(overlays):
             src, dur, start, opacity = ov.get("source_path",""), ov.get("duration_sec",5), ov.get("start_sec",0), ov.get("opacity",1.0)
             rect = ov.get("image_rect") or {"x":0.65,"y":0.05,"w":0.3,"h":0.3}
-            if not src or not Path(src).exists(): continue
+            if not src or not Path(src).exists():
+                raise ValueError(f"素材不可用（{start:.3f}s）")
             used += 1
             ow, oh = int(tw*rect["w"]), int(th*rect["h"])
             ox, oy = int(tw*rect["x"]), int(th*rect["y"])
@@ -4902,9 +4968,10 @@ class RenderService:
             if mode in ("screen", "multiply", "overlay"):
                 filters.append(
                     f"{chain_head}scale={ow}:{oh},format=yuv420p[ov{i}];"
-                    f"{base}crop={ow}:{oh}:{ox}:{oy},format=yuv420p[cb{i}];"
+                    f"{base}split[ovbase{i}][cropsrc{i}];"
+                    f"[cropsrc{i}]crop={ow}:{oh}:{ox}:{oy},format=yuv420p[cb{i}];"
                     f"[cb{i}][ov{i}]blend=all_mode={mode}:all_opacity={opacity}[bl{i}];"
-                    f"{base}[bl{i}]overlay={ox}:{oy}:enable='between(t,{start},{start+dur})'[v{i}]"
+                    f"[ovbase{i}][bl{i}]overlay={ox}:{oy}:enable='between(t,{start},{start+dur})'[v{i}]"
                 )
             else:
                 filters.append(f"{chain_head}scale={ow}:{oh},format=rgba,colorchannelmixer=aa={opacity}[ov{i}];{base}[ov{i}]overlay={ox}:{oy}:enable='between(t,{start},{start+dur})'[v{i}]")
@@ -4915,13 +4982,14 @@ class RenderService:
             s = ov.get("source_path","")
             if s and Path(s).exists(): inputs.extend(["-i", s])
         c = ";".join(filters)
-        await self._ff(["ffmpeg","-y","-loglevel","error",*(_hwaccel_args(encoder)),*inputs,"-filter_complex",c,
-                       "-map",f"[v{used-1}]","-map","0:a?",
-                       *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, _current_bitrate()),
-                       *_delivery_extra_args(encoder),
-                       "-c:a","copy",output_path],
-                      capture_output=True, text=False, timeout=1800)
+        result = await self._ff([
+            "ffmpeg", "-y", "-loglevel", "error", *_composition_hwaccel(encoder), *inputs,
+            "-filter_complex", c, "-map", f"[v{used-1}]", "-map", "0:a?",
+            *_composition_output_args(encoder, preset, _current_bitrate()),
+            "-c:a", "copy", output_path,
+        ], capture_output=True, text=False, timeout=1800)
+        if result.returncode != 0:
+            raise ValueError(_sanitize_ffmpeg_error(result.stderr))
 
     async def _mix_audio_safe(self, video, segments, audio_path, bitrate, ab, bgm_path,
                               video_cached: bool = False,
