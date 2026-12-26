@@ -605,14 +605,37 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 input_captions = [c for c in _extra["captions"] if isinstance(c, dict)]
             _audio_first = audio_tl is not None or bool(input_captions)
             _mode_raw = str(
-                _extra.get("mode") or _extra.get("animation_mode") or ""
+                _extra.get("mode")
+                or _extra.get("animation_mode")
+                or _extra.get("video_mode")
+                or ""
             ).strip().lower()
-            _full_animation_mode = _mode_raw in (
-                "full_animation", "pure_animation", "animation_only"
-            ) or bool(_extra.get("full_animation")) or bool(_extra.get("pure_animation"))
+            _sk_mode_raw = str(
+                ((input_data.script_skeleton or {}).get("mode") if isinstance(input_data.script_skeleton, dict) else "")
+                or ""
+            ).strip().lower()
+            _pure_modes = ("full_animation", "pure_animation", "animation_only", "explainer_animation")
+            _full_animation_mode = (
+                _mode_raw in _pure_modes
+                or _sk_mode_raw in _pure_modes
+                or bool(_extra.get("full_animation"))
+                or bool(_extra.get("pure_animation"))
+            )
             _has_visual_material = _has_visual_candidate_material(candidate_clips)
-            _pure_intent = _full_animation_mode or (
-                str(context.category_plugin_id or "").strip().lower() == "explainer_animation"
+            _bp_sources = []
+            if isinstance(_extra.get("creative_blueprint"), dict):
+                _bp_sources.append(_extra["creative_blueprint"])
+            if isinstance(getattr(input_data, "creative_blueprint", None), dict):
+                _bp_sources.append(input_data.creative_blueprint)
+            _bp_pure = any(
+                str(src.get("mode") or "").strip().lower() in _pure_modes
+                or str(src.get("type_id") or "").strip().lower() == "explainer_animation"
+                for src in _bp_sources
+            )
+            _pure_intent = (
+                _full_animation_mode
+                or _bp_pure
+                or str(context.category_plugin_id or "").strip().lower() == "explainer_animation"
             )
             if not scenes and _audio_first:
                 scenes = _scenes_from_audio_resources(audio_tl, input_captions, context)
