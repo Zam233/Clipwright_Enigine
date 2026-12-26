@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+from urllib.parse import unquote
 from typing import Any
 
 REQUIRED_TOP_KEYS = {"animation_id", "elements"}
@@ -248,6 +249,46 @@ def _validate_camera(camera, dur):
     return []
 
 
+_PATH_TOKEN = re.compile(r'[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?')
+_ARITY = {'M': 2, 'L': 2, 'T': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'A': 7, 'Z': 0}
+
+
+def _valid_path(data):
+    """Consume the entire path, including implicit repeats and arc flags."""
+    if not isinstance(data, str) or len(data) > 65536 or not data.lstrip().startswith(('M', 'm')):
+        return False
+    command = None
+    count = end = 0
+    for match in _PATH_TOKEN.finditer(data):
+        gap = data[end:match.start()].strip()
+        token = match.group()
+        if gap and (gap != ',' or not count or token.isalpha()):
+            return False
+        end = match.end()
+        if token.isalpha():
+            if command and command != 'Z' and (not count or count % _ARITY[command]):
+                return False
+            command = token.upper()
+            if command not in _ARITY:
+                return False
+            count = 0
+        else:
+            if command in (None, 'Z') or not _is_num(float(token)):
+                return False
+            if command == 'A' and count % 7 in (3, 4) and token not in ('0', '1'):
+                return False
+            count += 1
+    return not data[end:].strip() and (command == 'Z' or bool(count and not count % _ARITY[command]))
+
+
+def _valid_image(src):
+    if src.startswith('data:'):
+        return bool(re.fullmatch(r'data:image/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/=]+', src))
+    path = unquote(src).replace('\\', '/').strip()
+    return (bool(path) and ':' not in path and not path.startswith('/') and '..' not in path.split('/')
+            and not re.search(r'[\x00-\x1f{}]', path))
+
+
 def _v2_errors(elem, prefix):
     kind = elem['type']
     for k, v in elem.items():
@@ -256,8 +297,8 @@ def _v2_errors(elem, prefix):
         if k in ('prefix', 'suffix', 'content', 'src'):
             if not isinstance(v, str):
                 yield f'{prefix}: invalid {k}'
-            if k == 'src' and re.match(r'^(?:[a-z]+:|[/\\])', v.strip(), re.I) and not re.match(r'^data:image/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/=]+$', v):
-                yield f'{prefix}: external image'
+            elif k == 'src' and not _valid_image(v):
+                yield f'{prefix}: unsafe image source'
         elif k in ('x', 'y') and isinstance(v, str) and v in VALID_POSITIONS:
             continue
         elif k in ('x', 'y', 'x_offset', 'y_offset', 'width', 'height', 'stroke_width', 'backdrop_blur', 'stroke_dasharray'):
@@ -266,9 +307,7 @@ def _v2_errors(elem, prefix):
         elif not _safe_style(v):
             yield f'{prefix}: unsafe {k}'
     if kind == 'svg_path':
-        d = elem.get('d')
-        if (not isinstance(d, str) or len(d) > 65536 or not re.fullmatch(r'\s*[Mm]\s*[-+.0-9][0-9eE.,+\sMmZzLlHhVvCcSsQqTtAa-]*', d)
-                or len(re.findall(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?', d)) < 2):
+        if not _valid_path(elem.get('d')):
             yield f'{prefix}: invalid SVG path data'
     if kind == 'counter':
         digits = elem.get('decimals', 0)
@@ -279,6 +318,8 @@ def _v2_errors(elem, prefix):
     for frame in elem.get('keyframes', []):
         if not isinstance(frame, dict):
             continue
+        if 'easing' in frame and _validate_easing(frame['easing'], prefix):
+            yield f'{prefix}: invalid easing'
         if 'properties' in frame and set(frame) - {'properties', 'time', 'easing'}:
             yield f'{prefix}: mixed keyframe properties'
         props = frame.get('properties', frame)
@@ -290,6 +331,9 @@ def _v2_errors(elem, prefix):
             if k == 'clip_inset':
                 if not isinstance(v, list) or len(v) != 4 or not all(_is_num(x) or isinstance(x, str) and re.fullmatch(r'\d+(?:\.\d+)?%', x) for x in v):
                     yield f'{prefix}: invalid clip_inset'
+            elif k in ('opacity', 'scale', 'scale_x', 'scale_y', 'rotate', 'translate_x', 'translate_y'):
+                if not _is_num(v):
+                    yield f'{prefix}: non-numeric {k}'
             elif k == 'progress':
                 if kind not in ('clip_wipe', 'counter', 'svg_path') or not _is_num(v) or not 0 <= v <= 1:
                     yield f'{prefix}: invalid progress'
@@ -362,6 +406,12 @@ def _validate_element(
     if not isinstance(elem_type, str) or elem_type not in VALID_ELEMENT_TYPES:
         errors.append(f"{prefix}: type must be one of {VALID_ELEMENT_TYPES}, got '{elem_type}'")
     else:
+        if not v2 and isinstance(elem.get('keyframes'), list):
+            for frame in elem['keyframes']:
+                if isinstance(frame, dict):
+                    props = frame.get('properties', frame)
+                    if isinstance(props, dict) and {'progress', 'stroke_dashoffset'} & props.keys():
+                        errors.append(f'{prefix}: progress and stroke_dashoffset require a v2 primitive')
         if v2:
             if not isinstance(elem.get('keyframes'), list) or len(elem['keyframes']) > 4096:
                 return [f'{prefix}: invalid keyframes']
