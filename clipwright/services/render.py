@@ -521,8 +521,12 @@ def _media_source(clip) -> str:
     """Resolve the same local file as the editor without changing the asset ID."""
     from clipwright.security import assert_allowed_path
 
-    local = (clip.metadata or {}).get("local_path")
-    for candidate in (local, clip.asset_id):
+    meta = clip.metadata or {}
+    local = meta.get("local_path")
+    # 兼容直接挂在 clip.source_path（Clip extra=allow）或 metadata.source_path 的本地文件，
+    # 与 asset_id（可能是纯 ID）分离解析。
+    direct_source = getattr(clip, "source_path", None) or meta.get("source_path")
+    for candidate in (local, direct_source, clip.asset_id):
         if not candidate:
             continue
         path = Path(candidate)
