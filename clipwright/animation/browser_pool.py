@@ -285,6 +285,10 @@ class BrowserRenderPool:
                     await asyncio.wait_for(pw.stop(), timeout=3.0)
                 except Exception:
                     pass
+                try:
+                    await asyncio.sleep(0)
+                except Exception:
+                    pass
 
     async def restart(self) -> None:
         """关闭当前 Chromium 并重置池状态（下次抓帧自动拉起新实例）。"""
@@ -294,19 +298,27 @@ class BrowserRenderPool:
     async def close(self) -> None:
         """幂等关闭池并释放所有浏览器资源。"""
         self._cancel_idle_timer()
-        tasks = [t for t in self._cleanup_tasks if not t.done()]
-        for task in tasks:
-            try:
-                task.cancel()
-            except Exception:
-                pass
-        if self._cleanup_tasks:
-            try:
-                await asyncio.wait(list(self._cleanup_tasks), timeout=1.0)
-            except Exception:
-                pass
-            self._cleanup_tasks.clear()
+        # 先关闭浏览器与 Playwright（browser.close 会终止任何仍在进行的慢页面
+        # context.close），再收敛后台清理任务，避免取消中的协程留下未关闭管道。
         await self._shutdown_browser_resources(keep_playwright=False)
+        if self._cleanup_tasks:
+            pending = [t for t in self._cleanup_tasks if not t.done()]
+            if pending:
+                try:
+                    _done, still = await asyncio.wait(pending, timeout=1.0)
+                except Exception:
+                    still = set(pending)
+                for task in still:
+                    try:
+                        task.cancel()
+                    except Exception:
+                        pass
+                if still:
+                    try:
+                        await asyncio.gather(*still, return_exceptions=True)
+                    except Exception:
+                        pass
+            self._cleanup_tasks.clear()
         self._sem = None
         self._sem_loop = None
 
