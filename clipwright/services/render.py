@@ -1584,6 +1584,21 @@ class RenderService:
             # Bug4：prepare 从 0 起步，保证全阶段进度单调不减（trim 阶段从 0→50）。
             await progress_callback("prepare", 0, "解析时间线")
 
+        # 空视觉时间线快速失败：无任何视频/图片/动画/文字/字幕可渲染时不再白跑
+        # trim/concat/ffmpeg；直接返回带清晰 error 的 RenderResult（F24_T2_01）。
+        _has_visual_content = bool(
+            video_segments
+            or overlay_segments
+            or text_overlays
+            or hf_ov_local
+            or (_subtitle_burn_spec and _subtitle_burn_spec.get("segments"))
+        )
+        if not _has_visual_content:
+            return RenderResult(
+                False,
+                error="时间线没有可渲染的视觉内容（缺少视频/图片/动画/文字/字幕轨）",
+            )
+
         # 并行裁剪
         encoder = _current_encoder()
         preset = _current_preset()
@@ -2776,19 +2791,67 @@ class RenderService:
         return tl_dur if tl_dur > 0 else max_end
 
     @staticmethod
+    def _extract_style_bible_bg_color(timeline: Any) -> str | None:
+        """从 StyleBible 底色/背景规格提取 FFmpeg 画布主色（含渐变首色/纹理基底）。"""
+        meta = getattr(timeline, "metadata", None) or {}
+        if not isinstance(meta, dict):
+            return None
+        style_bible = meta.get("style_bible")
+        if hasattr(style_bible, "model_dump"):
+            try:
+                style_bible = style_bible.model_dump(mode="json")
+            except Exception:  # noqa: BLE001
+                style_bible = None
+        if isinstance(style_bible, dict):
+            candidates: list[Any] = []
+            palette = style_bible.get("palette")
+            if isinstance(palette, dict):
+                candidates.extend([
+                    palette.get("background"),
+                    palette.get("bg"),
+                    palette.get("background_color"),
+                    palette.get("surface"),
+                ])
+            bg_spec = style_bible.get("background")
+            if isinstance(bg_spec, str):
+                candidates.append(bg_spec)
+            elif isinstance(bg_spec, dict):
+                candidates.extend([
+                    bg_spec.get("color"),
+                    bg_spec.get("background"),
+                    bg_spec.get("base"),
+                ])
+                gradient = bg_spec.get("gradient")
+                if isinstance(gradient, (list, tuple)) and gradient:
+                    candidates.append(gradient[0])
+            candidates.extend([
+                style_bible.get("background_color"),
+                style_bible.get("bg_color"),
+            ])
+            for cand in candidates:
+                color = _normalize_ffmpeg_color(cand)
+                if color:
+                    return color
+        for key in ("background_color", "bg_color", "background"):
+            val = meta.get(key)
+            if isinstance(val, dict):
+                gradient = val.get("gradient")
+                val = val.get("color") or val.get("background") or (
+                    gradient[0] if isinstance(gradient, (list, tuple)) and gradient else None
+                )
+            color = _normalize_ffmpeg_color(val)
+            if color:
+                return color
+        return None
+
+    @staticmethod
     def _resolve_pure_animation_bg_color(
         timeline: Any, hf_ov_local: list[dict[str, Any]] | None = None,
     ) -> str:
-        """纯动画底层画布颜色：style_bible.palette.background → bg_anim mg_def → 安全默认色。"""
-        meta = getattr(timeline, "metadata", None) or {}
-        if isinstance(meta, dict):
-            style_bible = meta.get("style_bible")
-            if isinstance(style_bible, dict):
-                palette = style_bible.get("palette")
-                if isinstance(palette, dict):
-                    color = _normalize_ffmpeg_color(palette.get("background"))
-                    if color:
-                        return color
+        """纯动画底层画布颜色：StyleBible 底色/渐变基底 → bg_anim mg_def → 安全默认色。"""
+        style_bible_color = RenderService._extract_style_bible_bg_color(timeline)
+        if style_bible_color:
+            return style_bible_color
         for entry in hf_ov_local or []:
             if not isinstance(entry, dict):
                 continue
