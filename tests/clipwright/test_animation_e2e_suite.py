@@ -88,7 +88,7 @@ def e2e_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[P
     yield from e2e_isolation_guard(tmp_path, monkeypatch)
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def stub_llm(monkeypatch: pytest.MonkeyPatch) -> StubLLMRouter:
     """Install fail-closed deterministic `StubLLMRouter` on `LLMService`."""
     return StubLLMRouter().install(monkeypatch)
@@ -235,6 +235,20 @@ def _require_fastpath_m1_expansion() -> None:
     }
     ok, reason = mg_fastpath.fastpath_eligible(probe)
     _require_condition(ok, f"mg_fastpath M1 expansion not implemented: {reason}", milestone="M1")
+
+
+def _merge_stage_tracks(tid: str, *stages: str) -> None:
+    """Feed disjoint stage outputs, so a last-writer-wins merge cannot pass."""
+    from clipwright.services import stage_merge
+
+    source = make_sample_timeline(video_path="video.mp4", audio_path="dub.wav", caption_text="")
+    for stage in stages:
+        kind = "video" if stage == "edit" else stage
+        partial = source.model_dump(mode="json")
+        partial["tracks"] = [track for track in partial["tracks"] if track["kind"] == kind]
+        assert len(partial["tracks"]) == 1
+        written, errors = stage_merge.merge(stage, {"timeline": partial}, task_id=tid)
+        assert not errors and "timeline" in written, (stage, written, errors)
 
 
 def _require_m2_soft_orchestration() -> None:
@@ -3457,9 +3471,9 @@ def test_F21_T1_03_blueprint_resolver_merges_stage_orchestration_with_provenance
     from clipwright.services.blueprint_resolver import BlueprintResolver
 
     hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
-    eff = BlueprintResolver.resolve(
+    eff = BlueprintResolver().resolve(
         type_id="explainer_animation",
-        override_bundle=creative_bundle.CreativeBundle(
+        type_bundle_override=creative_bundle.CreativeBundle(
             stage_orchestration=hint_cls(
                 recommended_order=["structure", "audio", "edit", "animation", "quality"],
                 optional_stages=["material"],
@@ -4221,8 +4235,8 @@ async def test_F27_T1_01_set_clip_framing_tool_attaches_validated_keyframes() ->
         },
     ]
     res = await tool.execute(clip_id=clip_id, framing_keyframes=kfs, timeline=tl.model_dump())
-    assert res.status.value == "success"
-    attached = (res.data or {}).get("framing_keyframes")
+    assert res.status == "success"
+    attached = res.output.get("framing_keyframes")
     assert isinstance(attached, list) and len(attached) == 2
     assert attached[1]["translate_x"] == pytest.approx(-0.25)
 
@@ -4285,7 +4299,7 @@ async def test_F27_T1_03_talking_head_supports_sidebar_without_move_or_pan_via_f
         ],
         timeline=tl_pan.model_dump(),
     )
-    assert pan_res.status.value == "success"
+    assert pan_res.status == "success"
     face_box = {"x": 80.0, "y": 180.0, "width": 520.0, "height": 580.0}
     sidebar_box = {"x": 1060.0, "y": 160.0, "width": 760.0, "height": 700.0}
     assert boxes_intersection_area(face_box, sidebar_box) == 0.0
@@ -6613,9 +6627,9 @@ def test_F21_T2_05_persona_stage_notes_override_preserves_type_recommended_order
 
     hint_cls = _require_attr(creative_bundle, "StageOrchestrationHint", milestone="M2")
     base_hint = BUILTIN_TYPE_BUNDLES["explainer_animation"].stage_orchestration
-    eff = BlueprintResolver.resolve(
+    eff = BlueprintResolver().resolve(
         type_id="explainer_animation",
-        persona_bundle=creative_bundle.CreativeBundle(
+        persona_bundle_override=creative_bundle.CreativeBundle(
             stage_orchestration=hint_cls(stage_notes={"animation": "Persona 覆盖备注"})
         ),
     )
@@ -6659,17 +6673,13 @@ def test_F22_T2_02_dispatch_quality_without_timeline_fails_input_insufficient() 
 @pytest.mark.e2e_tier2
 @pytest.mark.m2
 def test_F22_T2_03_edit_after_audio_does_not_raise_blackboard_error() -> None:
-    from clipwright.services import stage_merge, task_blackboard
+    from clipwright.services import task_blackboard
 
     _require_m2_soft_orchestration()
     tid = "t_audio_then_edit"
     task_blackboard.clear(tid)
     try:
-        tl = make_sample_timeline(duration_sec=3.0).model_dump()
-        written_a, errs_a = stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
-        assert not errs_a and "timeline" in written_a
-        written_e, errs_e = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
-        assert not errs_e and "timeline" in written_e
+        _merge_stage_tracks(tid, "audio", "edit")
         board = task_blackboard.get(tid)
         kinds = [t.get("kind") for t in (board.get("timeline") or {}).get("tracks", [])]
         assert "audio" in kinds and "video" in kinds
@@ -6711,7 +6721,7 @@ async def test_F22_T2_05_kernel_closeout_guard_blocks_premature_final_without_qu
     tid = "t_kernel_no_quality"
     task_blackboard.clear(tid)
     tl_dict = make_sample_timeline(duration_sec=2.0).model_dump()
-    task_blackboard.set(tid, "final_timeline", tl_dict)
+    task_blackboard.put(tid, "final_timeline", tl_dict, by="audio")
 
     seen_prompts: list[str] = []
 
@@ -7713,7 +7723,7 @@ async def test_T3_11_pure_animation_2997_fps_bt709_bitrate_and_av_sync(
     info = probe_mp4(target_mp4)
     assert info["color_space"] == "bt709"
     assert info["avg_frame_rate"] == "30000/1001"
-    assert_av_sync(target_mp4, max_diff=0.1)
+    assert_av_sync(info, max_drift_sec=0.1)
 
 
 @pytest.mark.e2e_tier3
@@ -7849,7 +7859,7 @@ def test_T3_15_explainer_audio_first_soft_orchestration_with_empty_candidates() 
 @pytest.mark.m2
 def test_T3_16_kichiku_edit_first_soft_orchestration_merges_without_clobber() -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.services import stage_closure, stage_merge, task_blackboard
+    from clipwright.services import stage_closure, task_blackboard
 
     _require_m2_soft_orchestration()
     hint = BUILTIN_TYPE_BUNDLES["kichiku_fastcut"].stage_orchestration
@@ -7861,10 +7871,7 @@ def test_T3_16_kichiku_edit_first_soft_orchestration_merges_without_clobber() ->
     tid = "t3_16_merge"
     task_blackboard.clear(tid)
     try:
-        tl = make_sample_timeline(duration_sec=2.0).model_dump()
-        w1, e1 = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
-        w2, e2 = stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
-        assert not e1 and not e2 and "timeline" in w1 and "timeline" in w2
+        _merge_stage_tracks(tid, "edit", "audio")
         kinds = [
             t.get("kind")
             for t in (task_blackboard.get(tid).get("timeline") or {}).get("tracks", [])
@@ -8254,7 +8261,7 @@ async def test_T3_28_talking_head_soft_orchestration_feeds_beats_and_subject_det
 @pytest.mark.e2e_tier3
 @pytest.mark.m2
 def test_T3_29_quality_redo_animation_closure_preserves_audio_and_video() -> None:
-    from clipwright.services import stage_closure, stage_merge, task_blackboard
+    from clipwright.services import stage_closure, task_blackboard
 
     _require_m2_soft_orchestration()
     plan = stage_closure.replan_plan("animation")
@@ -8262,14 +8269,12 @@ def test_T3_29_quality_redo_animation_closure_preserves_audio_and_video() -> Non
     tid = "t3_29_replan"
     task_blackboard.clear(tid)
     try:
-        tl = make_sample_timeline(duration_sec=2.0).model_dump()
-        stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
-        stage_merge.merge("animation", {"timeline": tl}, task_id=tid)
+        _merge_stage_tracks(tid, "edit", "audio", "animation")
         kinds = {
             t.get("kind")
             for t in (task_blackboard.get(tid).get("timeline") or {}).get("tracks", [])
         }
-        assert {"video", "audio"}.issubset(kinds)
+        assert {"video", "audio", "animation"}.issubset(kinds)
     finally:
         task_blackboard.clear(tid)
 
@@ -8333,7 +8338,7 @@ async def test_T4_01_knowledge_longform_explainer_full_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.schema.timeline import Clip, ClipKind, Track
+    from clipwright.schema.timeline import Timeline
     from clipwright.services import stage_merge, task_blackboard
     from clipwright.services.capability_matrix import TIER_MAP
     from clipwright.services.render import RenderService
@@ -8342,7 +8347,8 @@ async def test_T4_01_knowledge_longform_explainer_full_pipeline(
     assert TIER_MAP == {}
     _require_m2_soft_orchestration()
     _require_module("clipwright.schema.scene_graph", milestone="M1")
-    _require_module("plugins.visual_judge.judge", milestone="M2")
+    judge = _require_module("plugins.visual_judge.judge", milestone="M2")
+    evaluate = _require_attr(judge, "evaluate_visual_rules", milestone="M2")
     _require_ffmpeg()
     assert "knowledge_longform" in BUILTIN_TYPE_BUNDLES
 
@@ -8366,48 +8372,41 @@ async def test_T4_01_knowledge_longform_explainer_full_pipeline(
     try:
         vid = synthetic_media.make_bg_video("t4_01.mp4", duration=2.0)
         wav = synthetic_media.make_audio_wav("t4_01.wav", duration=2.0)
-        tl = make_sample_timeline(video_path=vid, audio_path=wav, duration_sec=2.0)
-        tl.tracks.append(
-            Track(
-                id="mg_t401",
-                name="main_anim",
-                kind=ClipKind.ANIMATION,
-                index=2,
-                clips=[
-                    Clip(
-                        id="c_mg",
-                        kind=ClipKind.ANIMATION,
-                        asset_id="",
-                        track_id="mg_t401",
-                        start_sec=0.0,
-                        duration_sec=2.0,
-                        metadata={
-                            "layer": "main_anim",
-                            "mg_def": batch.output["items"][0]["mg_def"],
-                        },
-                    )
-                ],
-            )
+        items = batch.output["items"]
+        for item in items:
+            assert item["status"] == "ok" and item["mg_def"], item
+            assert evaluate(mg_def=item["mg_def"])["passed"] is True
+        source = make_sample_timeline(
+            video_path=vid, audio_path=wav, mg_def=items[0]["mg_def"],
+            duration_sec=2.0, fps=15, caption_text="",
         )
-        tl_dict = tl.model_dump()
-        _, errs_a = stage_merge.merge("audio", {"timeline": tl_dict}, task_id=tid)
-        _, errs_e = stage_merge.merge("edit", {"timeline": tl_dict}, task_id=tid)
-        _, errs_m = stage_merge.merge("animation", {"timeline": tl_dict}, task_id=tid)
-        assert not errs_a and not errs_e and not errs_m
+        # Send only the contribution of each stage so stale or lost tracks are visible.
+        for stage, kind in (("audio", "audio"), ("edit", "video"), ("animation", "animation")):
+            partial = source.model_dump(mode="json")
+            partial["tracks"] = [t for t in partial["tracks"] if t["kind"] == kind]
+            assert len(partial["tracks"]) == 1
+            written, errors = stage_merge.merge(stage, {"timeline": partial}, task_id=tid)
+            assert not errors and "final_timeline" in written, (stage, written, errors)
+        tl = Timeline.model_validate(task_blackboard.get(tid)["final_timeline"])
+        tracks = {track.id: track for track in tl.tracks}
+        assert len(tl.tracks) == len(tracks) == 3
+        assert tracks["t_video"].clips[0].asset_id == str(vid)
+        assert tracks["t_audio"].clips[0].asset_id == str(wav)
+        assert tracks["t_anim_main"].clips[0].metadata["mg_def"] == items[0]["mg_def"]
 
         svc = RenderService(work_dir=str(tmp_path / "wd_t401"))
         cmds = _record_render_ffmpeg_cmds(svc, monkeypatch)
         out_mp4 = tmp_path / "t4_01_out.mp4"
         res = await svc.render(
             tl, str(out_mp4), width=640, height=360, fps=15,
-            audio_file_path=str(wav), force_render=True,
+            audio_file_path=tracks["t_audio"].clips[0].asset_id, force_render=True,
         )
         assert res.success is True, res.error
         target_mp4 = Path(res.output_path or out_mp4)
         info = probe_mp4(target_mp4)
         assert info["video"] is not None and info["has_audio"]
-        assert_av_sync(target_mp4, max_diff=0.1)
-        assert count_lossy_reencodes(cmds) <= 2
+        assert_av_sync(info, max_drift_sec=0.1)
+        assert cmds and count_lossy_reencodes(cmds) <= 2
     finally:
         task_blackboard.clear(tid)
 
@@ -8447,8 +8446,8 @@ async def test_T4_02_talking_head_centered_speaker_autonomous_split_screen(
         ],
         timeline=tl.model_dump(),
     )
-    assert pan.status.value == "success"
-    tl.tracks[0].clips[0].framing_keyframes = pan.data["framing_keyframes"]
+    assert pan.status == "success"
+    tl.tracks[0].clips[0].framing_keyframes = pan.output["framing_keyframes"]
 
     svc = RenderService(work_dir=str(tmp_path / "wd_t402"))
     out_mp4 = tmp_path / "t4_02_out.mp4"
@@ -8460,7 +8459,7 @@ async def test_T4_02_talking_head_centered_speaker_autonomous_split_screen(
     target_mp4 = Path(res.output_path or out_mp4)
     info = probe_mp4(target_mp4)
     assert info["color_space"] == "bt709" and info["has_audio"]
-    assert_av_sync(target_mp4, max_diff=0.1)
+    assert_av_sync(info, max_drift_sec=0.1)
 
 
 @pytest.mark.e2e_tier4
@@ -8522,7 +8521,7 @@ async def test_T4_04_pure_animation_explainer_zero_footage_full_render(
     target_mp4 = Path(res.output_path or out_mp4)
     info = probe_mp4(target_mp4)
     assert info["video"] is not None and info["has_audio"] and info["color_space"] == "bt709"
-    assert_av_sync(target_mp4, max_diff=0.1)
+    assert_av_sync(info, max_drift_sec=0.1)
     assert count_lossy_reencodes(cmds) <= 2
 
 
@@ -8582,7 +8581,7 @@ def test_T4_06_digital_hardware_review_charts_counters_local_pngs(
 @pytest.mark.m2
 def test_T4_07_lyric_mv_beat_sync_edit_first_soft_orchestration() -> None:
     from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
-    from clipwright.services import stage_merge, task_blackboard
+    from clipwright.services import task_blackboard
 
     _require_m2_soft_orchestration()
     hint = BUILTIN_TYPE_BUNDLES["lyric_mv"].stage_orchestration
@@ -8590,10 +8589,7 @@ def test_T4_07_lyric_mv_beat_sync_edit_first_soft_orchestration() -> None:
     tid = "t4_07_lyric"
     task_blackboard.clear(tid)
     try:
-        tl = make_sample_timeline(duration_sec=2.0).model_dump()
-        w1, e1 = stage_merge.merge("edit", {"timeline": tl}, task_id=tid)
-        w2, e2 = stage_merge.merge("audio", {"timeline": tl}, task_id=tid)
-        assert not e1 and not e2 and "timeline" in w1 and "timeline" in w2
+        _merge_stage_tracks(tid, "edit", "audio")
         kinds = {
             t.get("kind")
             for t in (task_blackboard.get(tid).get("timeline") or {}).get("tracks", [])
@@ -8642,7 +8638,7 @@ def test_T4_09_kichiku_fastcut_short_clips_no_dedup_poison_and_fastpath() -> Non
 
     _require_m2_soft_orchestration()
     assert "kichiku_fastcut" in BUILTIN_TYPE_BUNDLES
-    tl = make_sample_timeline(duration_sec=3.0)
+    tl = make_sample_timeline(video_path="rapid.mp4", duration_sec=3.0)
     # 6 repeated rapid cuts reusing the same asset must not be deduplicated away.
     base_clip = tl.tracks[0].clips[0]
     tl.tracks[0].clips = [
@@ -8689,8 +8685,9 @@ async def test_T4_10_news_commentary_2997_fps_and_quote_callout(
     )
     assert res.success is True, res.error
     target_mp4 = Path(res.output_path or out_mp4)
-    assert probe_mp4(target_mp4)["avg_frame_rate"] == "30000/1001"
-    assert_av_sync(target_mp4, max_diff=0.1)
+    info = probe_mp4(target_mp4)
+    assert info["avg_frame_rate"] == "30000/1001"
+    assert_av_sync(info, max_drift_sec=0.1)
 
     quote_mg = _make_strong_mg_v1(
         animation_id="news_quote", duration_sec=2.0, content="新闻引用要点"
@@ -8853,8 +8850,9 @@ async def test_T4_14_vlog_daily_uploaded_dubbing_and_cjk_filenames(
     )
     assert res.success is True, res.error
     target_mp4 = Path(res.output_path or out_mp4)
-    assert probe_mp4(target_mp4)["has_audio"]
-    assert_av_sync(target_mp4, max_diff=0.1)
+    info = probe_mp4(target_mp4)
+    assert info["has_audio"]
+    assert_av_sync(info, max_drift_sec=0.1)
 
 
 @pytest.mark.e2e_tier4
@@ -8930,7 +8928,7 @@ def test_T4_16_fullstack_custom_video_type_roundtrip_contract(tmp_path: Path) ->
         assert resp.status_code == 200, resp.text
         got = client.get(f"/api/type-maker/{tid}")
         assert got.status_code == 200
-        eff = BlueprintResolver.resolve(type_id=tid)
+        eff = BlueprintResolver().resolve(type_id=tid)
         assert eff.stage_orchestration.recommended_order == [
             "structure", "audio", "edit", "animation", "quality"
         ]
