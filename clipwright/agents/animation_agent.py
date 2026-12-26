@@ -1622,7 +1622,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         if not text_content:
             text_content = "逻辑关系"
         window_dur = self._effective_anim_window(vid_clip)
-        duration = min(window_dur, 6.0)
+        duration = window_dur
 
         # ── mg_dynamic：自由形式 LLM MG（结构 Agent 直接给描述/文本），保持既有路径。
         # 它没有固定类型提示词，属于"按需描述生成"，与 38 个类型化路径并存。
@@ -2668,7 +2668,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 window_dur = self._effective_anim_window(c)
                 if window_dur < 0.45:
                     continue
-                dur_s = min(window_dur, 6.0)
+                dur_s = window_dur
             else:
                 dur_s = 4.0
             text = self._strip_json_payload(
@@ -2770,7 +2770,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 window_dur = self._effective_anim_window(c)
                 if window_dur < 0.45:
                     continue
-                dur_s = min(window_dur, 6.0)
+                dur_s = window_dur
             else:
                 dur_s = 4.0
 
