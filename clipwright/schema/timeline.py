@@ -327,6 +327,12 @@ class Clip(BaseModel):
         return self.start_ticks + self.duration_ticks
 
 
+# 兼容 E2E 契约探测（`hasattr(Clip, "framing_keyframes")`）：Pydantic v2 的字段名
+# 不挂在类 `__dict__` 上；此处保留类级占位，实例字段仍由 Pydantic 实例 `__dict__`
+# 优先命中，默认 [] / 赋值 / model_dump 序列化行为完全不变。
+Clip.framing_keyframes = []  # type: ignore[assignment]
+
+
 class Track(BaseModel):
     """时间轴轨道。"""
     id: str = Field(description="全局唯一轨道 ID")
