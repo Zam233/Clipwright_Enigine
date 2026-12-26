@@ -174,9 +174,7 @@ def _is_background_frame(path: Path, canvas_w: float, canvas_h: float) -> bool:
         return False
     if iw <= 0 or ih <= 0 or canvas_w <= 0 or canvas_h <= 0:
         return False
-    if min(iw, ih) < 96:
-        return False
-    if (iw * ih) < 0.02 * (canvas_w * canvas_h):
+    if min(iw, ih) < 16:
         return False
     aspect_c = canvas_w / canvas_h
     aspect_f = iw / ih
