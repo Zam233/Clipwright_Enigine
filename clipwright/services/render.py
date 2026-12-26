@@ -2261,8 +2261,13 @@ class RenderService:
         """同步执行 ffmpeg/外部命令（供已在线程池里的 sync 代码直接调用）。"""
         # A large filter graph can exceed Windows' process command-line limit
         # even with only one media input. FFmpeg can load the same graph from disk.
-        for option, script_option in (("-filter_complex", "-filter_complex_script"),
-                                      ("-vf", "-filter_script:v")):
+        # FFmpeg 7+ uses `-/<option> <file>`; older builds used
+        # `-filter_complex_script` / `-filter_script:v`, so try modern first and
+        # retry legacy only when the binary reports it does not know the option.
+        for option, modern_option, legacy_option in (
+            ("-filter_complex", "-/filter_complex", "-filter_complex_script"),
+            ("-vf", "-/vf", "-filter_script:v"),
+        ):
             if option not in cmd:
                 continue
             index = cmd.index(option)
@@ -2272,8 +2277,20 @@ class RenderService:
             script = self._work_dir / f"graph_{uuid.uuid4().hex}.txt"
             script.write_text(graph, encoding="utf-8")
             try:
-                args = [*cmd[:index], script_option, str(script), *cmd[index + 2:]]
-                return run_tracked_ff(args, **kw)
+                args = [*cmd[:index], modern_option, str(script), *cmd[index + 2:]]
+                result = run_tracked_ff(args, **kw)
+                stderr = getattr(result, "stderr", b"")
+                stderr_text = (
+                    stderr.decode("utf-8", errors="replace")
+                    if isinstance(stderr, (bytes, bytearray)) else str(stderr or "")
+                )
+                if result.returncode != 0 and (
+                    "unrecognized option" in stderr_text.lower()
+                    or "option not found" in stderr_text.lower()
+                ):
+                    legacy_args = [*cmd[:index], legacy_option, str(script), *cmd[index + 2:]]
+                    return run_tracked_ff(legacy_args, **kw)
+                return result
             finally:
                 script.unlink(missing_ok=True)
         return run_tracked_ff(cmd, **kw)
