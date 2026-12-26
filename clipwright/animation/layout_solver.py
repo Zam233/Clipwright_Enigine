@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 from functools import lru_cache
+from typing import Any
 
 from PIL import ImageFont
 
@@ -308,3 +309,189 @@ class LayoutSolver:
         if not valid:
             raise ValueError('; '.join(errors[:4]))
         return mg
+
+    @staticmethod
+    def _timeline_field(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    @staticmethod
+    def _normalized_framing(raw: Any) -> list[dict[str, Any]]:
+        """容错归一 framing_keyframes（纯 dict；与 render/set_clip_framing 契约一致）。"""
+        if isinstance(raw, tuple):
+            raw = list(raw)
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                t = float(item.get("time_sec"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(t) or t < 0:
+                continue
+
+            def _num(key: str, default: float) -> float:
+                try:
+                    val = float(item.get(key, default))
+                except (TypeError, ValueError):
+                    return default
+                return val if math.isfinite(val) else default
+
+            scale = _num("scale", 1.0)
+            if scale <= 0:
+                scale = 1.0
+            out.append({
+                "time_sec": round(t, 6),
+                "scale": scale,
+                "translate_x": _num("translate_x", 0.0),
+                "translate_y": _num("translate_y", 0.0),
+                "border_radius": max(0.0, _num("border_radius", 0.0)),
+                "easing": str(item.get("easing") or "linear"),
+            })
+        out.sort(key=lambda kf: float(kf["time_sec"]))
+        return out
+
+    def solve_tracks(
+        self,
+        timeline: Any,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> dict[str, Any]:
+        """时间线级构图/运镜布局（M4 B4.6 公共接口，不改变 ``solve(graph)`` 行为）。
+
+        输出每个 clip 的 framing 关键帧归一化显示框（中心 = 0.5+translate，
+        宽高 = scale；无 framing 时为 identity 全幅框 0/0/1/1），以及可选
+        ``recommended_avoid_boxes``/``safe_zones``，供口播自主构图、Harness
+        上下文注入与回归断言复用。
+        """
+        tl_w = int(width or self._timeline_field(timeline, "width", 1920) or 1920)
+        tl_h = int(height or self._timeline_field(timeline, "height", 1080) or 1080)
+        if tl_w <= 0 or tl_h <= 0:
+            raise ValueError('canvas must be positive')
+        tracks_raw = self._timeline_field(timeline, "tracks", None)
+        if not isinstance(tracks_raw, list):
+            tracks_raw = []
+        track_rows: list[dict[str, Any]] = []
+        all_boxes: list[dict[str, Any]] = []
+        max_end = 0.0
+        clip_count = 0
+        for track in tracks_raw:
+            track_id = str(self._timeline_field(track, "id", "") or "")
+            track_kind = str(self._timeline_field(track, "kind", "") or "")
+            try:
+                track_index = int(self._timeline_field(track, "index", 0) or 0)
+            except (TypeError, ValueError):
+                track_index = 0
+            clips_raw = self._timeline_field(track, "clips", None)
+            if not isinstance(clips_raw, list):
+                clips_raw = []
+            clip_rows: list[dict[str, Any]] = []
+            for clip in clips_raw:
+                clip_id = str(self._timeline_field(clip, "id", "") or "")
+                asset_id = str(self._timeline_field(clip, "asset_id", "") or "")
+                try:
+                    start = float(self._timeline_field(clip, "start_sec", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    start = 0.0
+                try:
+                    dur = float(self._timeline_field(clip, "duration_sec", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    dur = 0.0
+                if not math.isfinite(start) or start < 0:
+                    start = 0.0
+                if not math.isfinite(dur) or dur < 0:
+                    dur = 0.0
+                max_end = max(max_end, start + dur)
+                meta = self._timeline_field(clip, "metadata", None)
+                meta = dict(meta) if isinstance(meta, dict) else {}
+                framing_raw = self._timeline_field(clip, "framing_keyframes", None)
+                if not framing_raw:
+                    framing_raw = meta.get("framing_keyframes")
+                kfs = self._normalized_framing(framing_raw)
+                if kfs:
+                    boxes: list[dict[str, Any]] = []
+                    for kf in kfs:
+                        scale = float(kf["scale"])
+                        tx = float(kf["translate_x"])
+                        ty = float(kf["translate_y"])
+                        boxes.append({
+                            "clip_id": clip_id,
+                            "track_id": track_id,
+                            "time_sec": kf["time_sec"],
+                            "scale": scale,
+                            "translate_x": tx,
+                            "translate_y": ty,
+                            "border_radius": kf["border_radius"],
+                            "easing": kf["easing"],
+                            "x": round(0.5 + tx - scale / 2.0, 6),
+                            "y": round(0.5 + ty - scale / 2.0, 6),
+                            "w": round(scale, 6),
+                            "h": round(scale, 6),
+                            "identity": False,
+                        })
+                else:
+                    boxes = [{
+                        "clip_id": clip_id,
+                        "track_id": track_id,
+                        "time_sec": 0.0,
+                        "scale": 1.0,
+                        "translate_x": 0.0,
+                        "translate_y": 0.0,
+                        "border_radius": 0.0,
+                        "easing": "linear",
+                        "x": 0.0,
+                        "y": 0.0,
+                        "w": 1.0,
+                        "h": 1.0,
+                        "identity": True,
+                    }]
+                all_boxes.extend(boxes)
+                comp = meta.get("composition_context") if isinstance(meta.get("composition_context"), dict) else {}
+                avoid = (
+                    meta.get("recommended_avoid_boxes")
+                    or comp.get("recommended_avoid_boxes")
+                    or []
+                )
+                safe_zones = (
+                    meta.get("safe_zones")
+                    or comp.get("safe_zones")
+                    or {}
+                )
+                clip_rows.append({
+                    "clip_id": clip_id,
+                    "asset_id": asset_id,
+                    "start_sec": round(start, 6),
+                    "duration_sec": round(dur, 6),
+                    "framing_keyframes": kfs,
+                    "boxes": boxes,
+                    "recommended_avoid_boxes": list(avoid) if isinstance(avoid, list) else [],
+                    "safe_zones": dict(safe_zones) if isinstance(safe_zones, dict) else {},
+                })
+                clip_count += 1
+            track_rows.append({
+                "track_id": track_id,
+                "kind": track_kind,
+                "index": track_index,
+                "clips": clip_rows,
+            })
+        try:
+            duration = float(self._timeline_field(timeline, "duration_sec", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if not math.isfinite(duration) or duration <= 0:
+            duration = max_end
+        return {
+            "width": tl_w,
+            "height": tl_h,
+            "duration_sec": round(duration, 6),
+            "track_count": len(track_rows),
+            "clip_count": clip_count,
+            "tracks": track_rows,
+            "boxes": all_boxes,
+            "framing_boxes": [b for b in all_boxes if not b.get("identity")],
+        }
