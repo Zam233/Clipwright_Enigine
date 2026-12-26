@@ -4277,7 +4277,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     # 若第一轮已因视觉/检查失败达修复上限，也不得重启新预算重复消耗；
                     # 仅当真正缺少可用视觉证据时才补跑第二轮。
                     _has_evidence, _has_passed_evidence = _visual_evidence_state(result.observations)
-                    if _has_passed_evidence or (_has_evidence and result.status == "failed"):
+                    if seed_mg is not None:
+                        # 预置 MG 的视觉复核只允许有界的确定性闭环，
+                        # 证据不足/降级时不得再起一轮带 LLM 的生成循环。
+                        vis_observations = list(result.observations)
+                    elif _has_passed_evidence or (_has_evidence and result.status == "failed"):
                         vis_observations = list(result.observations)
                     else:
                         # 视觉循环回到 Agent：把 mg 作为观察交给同一个 Agent，由它决定
