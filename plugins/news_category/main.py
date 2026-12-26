@@ -54,6 +54,27 @@ class NewsCategoryPlugin(BaseCategoryPlugin):
         """新契约（P1 迁移）：类型插件把自身作为「视频类型」贡献出去。"""
         return [Contribution(ContributionKind.CATEGORY, self.plugin_id, self)]
 
+    def get_creative_bundle(self):
+        """六元蓝图：继承官方预设的软性编排建议（预设缺失时兜底）。"""
+        bundle = super().get_creative_bundle()
+        if not bundle.stage_orchestration.recommended_order:
+            from clipwright.schema.creative_bundle import StageOrchestrationHint
+
+            bundle.stage_orchestration = StageOrchestrationHint(
+                recommended_order=[
+                    "structure", "audio", "material", "edit", "animation", "quality",
+                ],
+                optional_stages=["material"],
+                stage_notes={
+                    "audio": "先锁定新闻导语与观点口播时间轴",
+                    "material": "按报道节点匹配信源画面与现场素材",
+                    "edit": "按事件脉络组装报道与分析段落",
+                    "animation": "用引用角标与时间轴强化信源可查性",
+                },
+                rationale="新闻播报以口播导语与事实时间轴先行，画面与引用动画服务信源可信度",
+            ).normalized()
+        return bundle.normalized()
+
     def shutdown(self) -> None: pass
 
 __all__ = ["NewsCategoryPlugin"]
