@@ -45,6 +45,7 @@ _WIRED_KINDS = {
     ContributionKind.TEXT_PROMPT_PACK,
     ContributionKind.TEXT_STYLE_PACK,
     ContributionKind.TEXT_ASSET_PACK,
+    ContributionKind.SUBJECT_DETECTOR_PROVIDER,
 }
 
 #: Provider 类 kind（facade-only，但注册前要做协议符合性校验 —— B2）
@@ -348,6 +349,22 @@ def register(owner: str, item: Contribution, *, policy=None) -> Optional[str]:
                 priority=int(item.meta.get("priority", 0) or 0),
                 description=str(item.meta.get("description", "")),
             )
+
+        elif item.kind is ContributionKind.SUBJECT_DETECTOR_PROVIDER:
+            from clipwright.providers.subject_base import (
+                SubjectDetectorRegistry,
+                missing_subject_detector_provider_methods,
+            )
+
+            missing = missing_subject_detector_provider_methods(item.object)
+            if missing:
+                return (f"subject_detector_provider:{item.id} 不符合协议，缺少方法/属性: "
+                        f"{', '.join(missing)}")
+            provider_id = str(getattr(item.object, "provider_id", "") or "").strip()
+            if provider_id != item.id:
+                return (f"subject_detector_provider:{item.id} 的 provider_id={provider_id!r} "
+                        "与贡献 id 不一致")
+            SubjectDetectorRegistry.register(item.object, owner=owner)
         else:  # pragma: no cover — _WIRED_KINDS 已穷举
             return f"未实现的贡献类型: {item.kind.value}"
     except ValueError as e:
@@ -422,6 +439,10 @@ def unregister(owner: str, keys: list[str]) -> list[str]:
                 PluginPromptRegistry.unregister(owner)
                 # B5-T3：插件禁用/卸载时符号覆盖必须立刻消失，回落 prompts.py 默认值
                 prompt_overrides.clear_plugin(owner)
+            elif kind_value == ContributionKind.SUBJECT_DETECTOR_PROVIDER.value:
+                from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+                SubjectDetectorRegistry.unregister_owner(owner)
             else:
                 # 未接线的 kind 只从门面移除（本期无注册表绑定）
                 pass
