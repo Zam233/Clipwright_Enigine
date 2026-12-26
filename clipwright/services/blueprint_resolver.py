@@ -137,6 +137,16 @@ class BlueprintResolver:
         tid = (type_id or "").strip() or "knowledge_longform"
         plugin = CategoryRegistry.get(tid)
         if plugin is None:
+            # 独立调用（未启动 app 注册表 / 单测）时回退内置官方类型蓝图，
+            # 否则内置类型的 stage_orchestration / 主题 / 能力会静默丢失。
+            try:
+                from clipwright.category.builtin_bundles import get_builtin_type_bundle
+
+                builtin = get_builtin_type_bundle(tid)
+                if builtin is not None:
+                    return tid, builtin.normalized()
+            except Exception:
+                pass
             return tid, CreativeBundle()
 
         type_name = str(getattr(plugin, "name", tid) or tid)
