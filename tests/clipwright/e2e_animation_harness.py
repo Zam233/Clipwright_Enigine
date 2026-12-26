@@ -810,29 +810,63 @@ def count_lossy_reencodes(cmds: list[list[str]], *, include_trims: bool = False)
     return lossy_count
 
 
+def _as_bbox_coords(box: Any) -> tuple[float, float, float, float]:
+    """Normalize a box given as `(x0, y0, x1, y1)` or `{x, y, width/w, height/h}`."""
+    if isinstance(box, dict):
+        x = float(box.get("x", 0.0) or 0.0)
+        y = float(box.get("y", 0.0) or 0.0)
+        w = float(box.get("width", box.get("w", 0.0)) or 0.0)
+        h = float(box.get("height", box.get("h", 0.0)) or 0.0)
+        return (x, y, x + w, y + h)
+    vals = tuple(box)
+    assert len(vals) == 4, f"Expected 4-value bbox, got {box!r}"
+    return (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))
+
+
+def _normalize_box_collection(boxes: Any) -> list[tuple[float, float, float, float]]:
+    """Accept a single bbox or a sequence of bboxes (tuples or dicts)."""
+    if boxes is None:
+        return []
+    if isinstance(boxes, dict):
+        return [_as_bbox_coords(boxes)]
+    if isinstance(boxes, (list, tuple)):
+        if (
+            len(boxes) == 4
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in boxes)
+        ):
+            return [_as_bbox_coords(boxes)]
+        return [_as_bbox_coords(item) for item in boxes]
+    raise TypeError(f"Unsupported bbox collection: {type(boxes).__name__}")
+
+
 def boxes_intersection_area(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
+    a: Any,
+    b: Any,
 ) -> float:
-    """Return intersection area between two `(x0, y0, x1, y1)` bounding boxes."""
-    ax0, ay0, ax1, ay1 = a
-    bx0, by0, bx1, by1 = b
+    """Return intersection area between two boxes (tuple or dict form)."""
+    ax0, ay0, ax1, ay1 = _as_bbox_coords(a)
+    bx0, by0, bx1, by1 = _as_bbox_coords(b)
     ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
     iy = max(0.0, min(ay1, by1) - max(ay0, by0))
     return ix * iy
 
 
 def face_caption_overlap_ratio(
-    avoid_boxes: list[tuple[float, float, float, float]],
-    anim_boxes: list[tuple[float, float, float, float]],
+    avoid_boxes: Any,
+    anim_boxes: Any,
 ) -> float:
-    """Return total intersection / total avoid-box area (`0.0` means zero collision)."""
-    if not avoid_boxes or not anim_boxes:
+    """Return total intersection / total avoid-box area (`0.0` means zero collision).
+
+    Accepts either single bbox values or collections of bboxes (tuple/list/dict).
+    """
+    avoid = _normalize_box_collection(avoid_boxes)
+    anim = _normalize_box_collection(anim_boxes)
+    if not avoid or not anim:
         return 0.0
-    total_avoid = sum(max(0.0, (x1 - x0) * (y1 - y0)) for x0, y0, x1, y1 in avoid_boxes)
+    total_avoid = sum(max(0.0, (x1 - x0) * (y1 - y0)) for x0, y0, x1, y1 in avoid)
     if total_avoid <= 0.0:
         return 0.0
-    overlap = sum(boxes_intersection_area(ab, eb) for ab in avoid_boxes for eb in anim_boxes)
+    overlap = sum(boxes_intersection_area(ab, eb) for ab in avoid for eb in anim)
     return overlap / total_avoid
 
 
