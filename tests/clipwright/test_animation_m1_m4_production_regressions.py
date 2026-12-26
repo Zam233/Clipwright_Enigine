@@ -1,0 +1,484 @@
+"""Production regressions for M1–M4 wiring that milestone fixtures bypassed."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+
+from e2e_animation_harness import (  # noqa: E402
+    apply_e2e_isolation,
+    count_lossy_reencodes,
+    probe_mp4,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_full_animation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    teardown = apply_e2e_isolation(tmp_path, monkeypatch)
+    try:
+        yield
+    finally:
+        teardown()
+
+
+def _write_video(path: Path, images: list[Image.Image], *, fps: float) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = images[0].size
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+        "-r", f"{fps:g}", "-i", "-",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+        "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709", str(path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for img in images:
+            proc.stdin.write(img.convert("RGB").tobytes())
+        proc.stdin.close()
+        stderr = proc.stderr.read() if proc.stderr else b""
+        code = proc.wait()
+        assert code == 0, stderr.decode("utf-8", errors="replace")[:400]
+    except Exception:
+        proc.kill()
+        raise
+    return path
+
+
+def _solid_video(path: Path, color: tuple[int, int, int], *, size=(640, 360), fps=10, seconds=0.8) -> Path:
+    image = Image.new("RGB", size, color)
+    return _write_video(path, [image] * max(1, round(fps * seconds)), fps=fps)
+
+
+def _color_blocks_video(path: Path, *, size=(640, 360), fps=10, seconds=0.8) -> Path:
+    w, h = size
+    img = Image.new("RGB", size, (220, 40, 40))
+    pixels = img.load()
+    for y in range(h):
+        for x in range(w):
+            if x >= w // 2 and y < h // 2:
+                pixels[x, y] = (40, 200, 60)
+            elif x < w // 2 and y >= h // 2:
+                pixels[x, y] = (40, 60, 220)
+            elif x >= w // 2 and y >= h // 2:
+                pixels[x, y] = (230, 210, 40)
+    return _write_video(path, [img] * max(1, round(fps * seconds)), fps=fps)
+
+
+def _extract_rgb(video: Path, t: float, out: Path) -> Image.Image:
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(video),
+         "-frames:v", "1", str(out)],
+        capture_output=True, check=True,
+    )
+    return Image.open(out).convert("RGB")
+
+
+def _assert_color(pixel: tuple[int, int, int], expected: str, tol: int = 70) -> None:
+    r, g, b = pixel
+    if expected == "black":
+        assert max(r, g, b) < 48, pixel
+        return
+    targets = {
+        "red": (220, 40, 40),
+        "green": (40, 200, 60),
+        "blue": (40, 60, 220),
+        "yellow": (230, 210, 40),
+        "pip_red": (220, 40, 40),
+    }
+    tr, tg, tb = targets[expected]
+    assert abs(r - tr) + abs(g - tg) + abs(b - tb) <= tol * 2, (expected, pixel)
+
+
+@pytest.mark.asyncio
+async def test_mixed_render_keeps_lossy_passes_within_two_and_renders_all_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.schema.subtitle import SubtitleProductionConfig
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
+    from clipwright.services import render as render_mod
+    from clipwright.services.render import RenderService
+    from clipwright.tool.registry import ToolRegistry
+    from plugins.subtitle_builtin.main import SubtitleBuiltinPlugin
+
+    base = tmp_path / "base.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=0x1e3a8a:s=320x180:r=10:d=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(base),
+    ], capture_output=True, check=True)
+    pip = tmp_path / "pip.png"
+    Image.new("RGB", (80, 80), (220, 40, 40)).save(pip)
+
+    def box_mg(anim_id: str, color: str, x: int, y: int) -> dict[str, Any]:
+        return {
+            "animation_id": anim_id, "width": 320, "height": 180, "duration_sec": 2.0,
+            "style": {"background": "transparent"},
+            "elements": [{
+                "type": "shape", "shape": "rect", "x": x, "y": y, "width": 100, "height": 30,
+                "background": color,
+                "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 2.0, "opacity": 1.0}],
+            }],
+        }
+
+    tracks = [
+        Track(id="v", kind=ClipKind.VIDEO, index=0, clips=[Clip(
+            id="v1", kind=ClipKind.VIDEO, asset_id=str(base), track_id="v",
+            start_sec=0, duration_sec=2, metadata={"local_path": str(base)},
+        )]),
+        Track(id="pip", kind=ClipKind.IMAGE, index=1, clips=[Clip(
+            id="p1", kind=ClipKind.IMAGE, asset_id=str(pip), track_id="pip",
+            start_sec=0.2, duration_sec=1.4,
+            image_rect={"x": 0.68, "y": 0.06, "w": 0.24, "h": 0.28},
+            metadata={"local_path": str(pip)},
+        )]),
+        Track(id="anim", kind=ClipKind.ANIMATION, index=2, metadata={"layer": "main_anim"}, clips=[Clip(
+            id="a1", kind=ClipKind.ANIMATION, asset_id="", track_id="anim",
+            start_sec=0.0, duration_sec=2.0, text="主标题",
+            metadata={"renderer": "mg_hyperframes", "mg_html": "",
+                      "mg_def": box_mg("mixed_main", "#22c55e", 20, 20), "mg_params": {}},
+        )]),
+        Track(id="anim2", kind=ClipKind.ANIMATION, index=3, metadata={"layer": "accent_anim"}, clips=[Clip(
+            id="a2", kind=ClipKind.ANIMATION, asset_id="", track_id="anim2",
+            start_sec=0.0, duration_sec=2.0, text="强调",
+            metadata={"renderer": "mg_hyperframes", "mg_html": "",
+                      "mg_def": box_mg("mixed_accent", "#facc15", 20, 140), "mg_params": {}},
+        )]),
+        Track(id="txt", kind=ClipKind.TEXT, index=4, clips=[Clip(
+            id="t1", kind=ClipKind.TEXT, asset_id="", track_id="txt",
+            start_sec=0.0, duration_sec=2.0, text="顶部文字",
+            metadata={"position": "top"},
+        )]),
+        Track(id="cap", kind=ClipKind.CAPTION, index=5, clips=[Clip(
+            id="c1", kind=ClipKind.CAPTION, asset_id="", track_id="cap",
+            start_sec=0.0, duration_sec=2.0, text="底部生产字幕",
+            metadata={"category": "caption"},
+        )]),
+    ]
+    timeline = Timeline(
+        id="mixed_layers", width=320, height=180, fps=10.0, duration_sec=2.0,
+        subtitle_config=SubtitleProductionConfig(
+            enabled=True, font_size=28, max_chars_per_line=12, position="bottom", stroke_width=1.0,
+        ),
+        tracks=tracks,
+    )
+
+    cmds: list[list[str]] = []
+    orig = render_mod.run_tracked_ff
+
+    def spy(cmd, **kw):
+        cmds.append(list(cmd))
+        return orig(cmd, **kw)
+
+    monkeypatch.setattr(render_mod, "run_tracked_ff", spy)
+    plugin = SubtitleBuiltinPlugin()
+    for contrib in plugin.contributions():
+        ToolRegistry.register(contrib.object, plugin_id="_test_prod_subtitle")
+    try:
+        svc = RenderService(work_dir=str(tmp_path / "wd_mixed"))
+        out = tmp_path / "mixed.mp4"
+        res = await svc.render(timeline, out, width=320, height=180, fps=10.0, force_render=True)
+    finally:
+        ToolRegistry.unregister_by_plugin("_test_prod_subtitle")
+    assert res.success is True, res.error
+    target = Path(res.output_path or out)
+    info = probe_mp4(target)
+    assert info["video"] is not None and info["has_audio"] is True
+    assert count_lossy_reencodes(cmds) <= 2
+    assert count_lossy_reencodes(cmds, include_trims=True) <= 2
+
+    named = [str(c[-1]).replace("\\", "/").lower() for c in cmds]
+    for expected_stage in ("mg_chain_", "ov_", "txt_", "prod_sub."):
+        assert any(expected_stage in p and p.endswith(".nut") for p in named), named
+    lossless_cmds = [c for c in cmds if any("ffv1" == str(tok) for tok in c)]
+    assert len(lossless_cmds) >= 4
+    composed_cmds = [c for c in cmds if Path(str(c[-1])).name == "composed.mp4"]
+    assert len(composed_cmds) == 1, named
+    final_cmd = composed_cmds[0]
+    assert any(str(tok).lower() in ("libx264", "h264_nvenc") for tok in final_cmd)
+    # The audio mux copies the already encoded video stream, adding no new lossy pass.
+    assert Path(str(cmds[-1][-1])).name == "aud.mp4"
+    assert "-c:v" in cmds[-1] and cmds[-1][cmds[-1].index("-c:v") + 1] == "copy"
+
+    frame = _extract_rgb(target, 0.8, tmp_path / "mixed_frame.png")
+    assert frame.size == (320, 180)
+    # PiP (top-right) and both MG layers are visible on top of base video.
+    pip_px = frame.getpixel((240, 40))
+    assert pip_px[0] > pip_px[1] + 50 and pip_px[0] > pip_px[2] + 50, pip_px
+    green_px = frame.getpixel((60, 30))
+    assert green_px[1] > green_px[0] + 60 and green_px[1] > green_px[2] + 50, green_px
+    yellow_px = frame.getpixel((100, 150))
+    assert yellow_px[0] > 150 and yellow_px[1] > 150 and yellow_px[2] < 110, yellow_px
+    base_px = frame.getpixel((170, 90))
+    assert base_px[2] > base_px[0], base_px
+    # Both the top text overlay and the burned production subtitle are visible.
+    top_white = sum(
+        1 for y in range(0, 62) for x in range(frame.width)
+        if min(frame.getpixel((x, y))) > 170
+    )
+    low_white = sum(
+        1 for y in range(85, 150) for x in range(0, 205)
+        if min(frame.getpixel((x, y))) > 170
+    )
+    assert top_white > 60, top_white
+    assert low_white > 20, low_white
+
+
+@pytest.mark.asyncio
+async def test_long_filter_graphs_use_script_files_and_stay_lossless(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.services import render as render_mod
+    from clipwright.services.render import RenderService
+
+    base = _solid_video(tmp_path / "base_long.mp4", (20, 40, 80), size=(160, 90), fps=5, seconds=0.4)
+    pip = tmp_path / "long_pip.png"
+    Image.new("RGB", (16, 16), (230, 30, 30)).save(pip)
+    work_dir = tmp_path / "wd_long"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    svc = RenderService(work_dir=str(work_dir))
+
+    cmds: list[list[str]] = []
+    orig = render_mod.run_tracked_ff
+
+    def spy(cmd, **kw):
+        cmds.append(list(cmd))
+        return orig(cmd, **kw)
+
+    monkeypatch.setattr(render_mod, "run_tracked_ff", spy)
+
+    overlays = [
+        {
+            "source_path": str(pip), "start_sec": 0.0, "duration_sec": 0.4,
+            "opacity": 1.0,
+            "image_rect": {"x": 0.08 + (i % 5) * 0.16, "y": 0.08 + (i % 3) * 0.26, "w": 0.10, "h": 0.10},
+        }
+        for i in range(80)
+    ]
+    token = render_mod._LOSSLESS_COMPOSITION.set(True)
+    try:
+        await svc._apply_overlays(str(base), overlays, str(tmp_path / "long_ov.nut"), 160, 90)
+    finally:
+        render_mod._LOSSLESS_COMPOSITION.reset(token)
+    assert len(overlays) == 80
+    assert cmds and "-/filter_complex" in cmds[-1] and "-filter_complex" not in cmds[-1]
+    assert "ffv1" in cmds[-1]
+    frame = _extract_rgb(tmp_path / "long_ov.nut", 0.1, tmp_path / "long_ov_frame.png")
+    red_pixels = sum(1 for r, g, b in frame.getdata() if r > 170 and g < 90 and b < 90)
+    assert red_pixels > 80, red_pixels
+
+    # Long MG overlay chains must switch the graph to disk too, while staying lossless.
+    mov = tmp_path / "tiny_mg.mov"
+    subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+        "-i", "color=c=red:s=32x32:r=5:d=1.2",
+        "-vf", "format=argb,colorchannelmixer=aa=0.65",
+        "-c:v", "qtrle", str(mov),
+    ], capture_output=True, check=True)
+    cvar_base = _solid_video(tmp_path / "base_mgchain.mp4", (0, 0, 0), size=(160, 90), fps=5, seconds=1.2)
+    mg_movs = [(str(mov), 0.0, 1.2) for _ in range(36)]
+    built = svc._build_mg_chained_cmd(str(cvar_base), mg_movs, 160, 90, str(tmp_path / "mg_chain.nut"))
+    assert len(built[built.index("-filter_complex") + 1]) > 8000
+    cmds.clear()
+    token = render_mod._LOSSLESS_COMPOSITION.set(True)
+    try:
+        chained = await svc._apply_mg_overlay_chained(str(cvar_base), mg_movs, 160, 90, 5.0)
+    finally:
+        render_mod._LOSSLESS_COMPOSITION.reset(token)
+    assert Path(chained).suffix == ".nut" and Path(chained).is_file()
+    assert cmds and "-/filter_complex" in cmds[-1]
+    assert "ffv1" in cmds[-1]
+    chain_frame = _extract_rgb(Path(chained), 0.1, tmp_path / "mg_chain_frame.png")
+    assert any(r > 120 for r, _g, _b in chain_frame.getdata())
+
+
+@pytest.mark.asyncio
+async def test_arbitrary_bezier_and_dynamic_contain_crop_match_frontend_geometry(
+    tmp_path: Path,
+) -> None:
+    from clipwright.schema.timeline import Clip, ImageFit, Timeline, Track
+    from clipwright.services.render import (
+        RenderService,
+        _framing_ease_py,
+        _framing_easing_expr,
+        _framing_sample_at,
+        _normalize_framing_keyframes,
+    )
+
+    easing = "cubic-bezier(0.2, 0.8, 0.4, 0.95)"
+    eased_mid = _framing_ease_py(easing, 0.5)
+    assert 0.85 < eased_mid < 0.92, eased_mid
+    assert abs(eased_mid - 0.5) > 0.3
+    norm = _normalize_framing_keyframes([
+        {"time_sec": 0.0, "scale": 0.5, "translate_x": 0.0, "translate_y": 0.0,
+         "border_radius": 0.0, "easing": easing},
+        {"time_sec": 0.8, "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+         "border_radius": 0.0, "easing": "linear"},
+    ])
+    assert norm[0]["easing"] == "cubic-bezier(0.2,0.8,0.4,0.95)"
+    expr = _framing_easing_expr(norm[0]["easing"], "u")
+    assert expr.count("if(lt(") >= 20
+    assert abs(_framing_sample_at(norm, 0.4)["scale"] - (0.5 + 0.5 * eased_mid)) < 1e-6
+
+    src_red = _solid_video(tmp_path / "red.mp4", (220, 30, 30), size=(640, 360), fps=10, seconds=0.8)
+    tl_curve = Timeline(
+        id="tl_curve", width=640, height=360, fps=10.0, duration_sec=0.8,
+        tracks=[Track(id="v", kind="video", index=0, clips=[Clip(
+            id="v1", kind="video", asset_id=str(src_red), track_id="v",
+            start_sec=0.0, duration_sec=0.8,
+            framing_keyframes=[
+                {"time_sec": 0.0, "scale": 0.5, "translate_x": 0.0, "translate_y": 0.0,
+                 "border_radius": 0.0, "easing": easing},
+                {"time_sec": 0.8, "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+                 "border_radius": 0.0, "easing": "linear"},
+            ],
+            metadata={"local_path": str(src_red)},
+        )])],
+    )
+    svc = RenderService(work_dir=str(tmp_path / "wd_curve"))
+    out_curve = tmp_path / "curve.mp4"
+    res = await svc.render(tl_curve, out_curve, width=640, height=360, fps=10.0, force_render=True)
+    assert res.success is True, res.error
+    img = _extract_rgb(Path(res.output_path or out_curve), 0.4, tmp_path / "curve_mid.png")
+    row = [img.getpixel((x, 180)) for x in range(img.width)]
+    red_xs = [x for x, (r, g, b) in enumerate(row) if r > 150 and g < 85 and b < 85]
+    assert red_xs, row[:20]
+    expected_scale = 0.5 + 0.5 * eased_mid
+    left_expected = 320.0 * (1.0 - expected_scale)
+    right_expected = 640.0 - left_expected
+    assert abs(min(red_xs) - left_expected) <= 12.0, (min(red_xs), left_expected)
+    assert abs(max(red_xs) - right_expected) <= 12.0, (max(red_xs), right_expected)
+    # Linear interpolation would land near 80 / 560 instead of the eased bounds.
+    assert min(red_xs) < 55, min(red_xs)
+
+    blocks = _color_blocks_video(tmp_path / "blocks.mp4", size=(640, 360), fps=10, seconds=0.8)
+    crop_a = {"x": 0.05, "y": 0.1, "w": 0.5, "h": 0.7}
+    crop_b = {"x": 0.05, "y": 0.05, "w": 0.9, "h": 0.35}
+    tl_contain = Timeline(
+        id="tl_contain", width=640, height=360, fps=10.0, duration_sec=0.8,
+        tracks=[Track(id="v", kind="video", index=0, clips=[Clip(
+            id="v1", kind="video", asset_id=str(blocks), track_id="v",
+            start_sec=0.0, duration_sec=0.8, image_fit=ImageFit.CONTAIN,
+            framing_keyframes=[
+                {"time_sec": 0.0, "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+                 "border_radius": 0.0, "easing": "linear", "crop_rect": crop_a},
+                {"time_sec": 0.2, "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+                 "border_radius": 0.0, "easing": "linear", "crop_rect": crop_a},
+                {"time_sec": 0.4, "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+                 "border_radius": 0.0, "easing": "linear", "crop_rect": crop_b},
+                {"time_sec": 0.8, "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+                 "border_radius": 0.0, "easing": "linear", "crop_rect": crop_b},
+            ],
+            metadata={"local_path": str(blocks)},
+        )])],
+    )
+    svc2 = RenderService(work_dir=str(tmp_path / "wd_contain"))
+    out_contain = tmp_path / "contain.mp4"
+    res2 = await svc2.render(tl_contain, out_contain, width=640, height=360, fps=10.0, force_render=True)
+    assert res2.success is True, res2.error
+    target2 = Path(res2.output_path or out_contain)
+    early = _extract_rgb(target2, 0.05, tmp_path / "contain_early.png")
+    _assert_color(early.getpixel((20, 90)), "black")
+    _assert_color(early.getpixel((150, 90)), "red")
+    _assert_color(early.getpixel((150, 270)), "blue")
+    _assert_color(early.getpixel((540, 90)), "green")
+    _assert_color(early.getpixel((540, 270)), "yellow")
+    _assert_color(early.getpixel((620, 90)), "black")
+
+    late = _extract_rgb(target2, 0.65, tmp_path / "contain_late.png")
+    _assert_color(late.getpixel((150, 40)), "black")
+    _assert_color(late.getpixel((150, 310)), "black")
+    _assert_color(late.getpixel((150, 180)), "red")
+    _assert_color(late.getpixel((500, 180)), "green")
+
+
+@pytest.mark.asyncio
+async def test_mg_generator_compiles_authored_scene_graph_with_host_geometry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.animation.mg.generator import MGGenerator
+    from clipwright.prompts.engine.mg import MG_SCENE_GRAPH_OUTPUT
+
+    assert "scene_graph" in MG_SCENE_GRAPH_OUTPUT and "beat_id" in MG_SCENE_GRAPH_OUTPUT
+    gen = MGGenerator()
+
+    async def fake_call_llm(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "scene_graph": {
+                "region": "center_hero",
+                "nodes": [{
+                    "kind": "kinetic_headline", "title": "核心标题",
+                    "beat_id": "beat_intro",
+                }],
+            }
+        }
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call_llm)
+    res = await gen.generate(
+        description="口播要点标题",
+        text_content="核心标题",
+        scene_context={
+            "animation_mode": "talking_head",
+            "animation_layer": "main_anim",
+            "layout_avoid_boxes": [
+                {"x": 0.02, "y": 0.12, "w": 0.32, "h": 0.72, "label": "face"},
+                {"x": 0.0, "y": 0.82, "w": 1.0, "h": 0.16, "label": "caption_band"},
+            ],
+            "speech_beats": [
+                {"id": "beat_intro", "text": "核心", "trigger_sec": 0.8, "emphasis": True},
+            ],
+        },
+        width=1280,
+        height=720,
+        fps=30.0,
+        duration_s=3.0,
+        persist=False,
+    )
+    assert res["success"] is True, res.get("error")
+    assert res["method"] == "llm_scene_graph"
+    assert res["html"] and "<html" in res["html"].lower()
+    mg = res["mg_def"]
+    assert mg["version"] == 2
+    assert mg["mode"] == "talking_head"
+    assert mg["layer"] == "main_anim"
+    assert mg["style"]["background"] == "transparent"
+    assert mg["elements"]
+
+    def iter_boxes(node: dict[str, Any], ox: float = 0.0, oy: float = 0.0):
+        x = ox + float(node.get("x", 0) or 0)
+        y = oy + float(node.get("y", 0) or 0)
+        w = float(node.get("width", 0) or 0)
+        h = float(node.get("height", 0) or 0)
+        if w > 0 and h > 0:
+            yield (x, y, x + w, y + h)
+        for child in node.get("children") or []:
+            yield from iter_boxes(child, x, y)
+
+    avoid = [
+        (0.02 * 1280, 0.12 * 720, (0.02 + 0.32) * 1280, (0.12 + 0.72) * 720),
+        (0.0, 0.82 * 720, 1280.0, 720.0),
+    ]
+    boxes = [box for el in mg["elements"] for box in iter_boxes(el)]
+    assert boxes
+    for box in boxes:
+        for obstacle in avoid:
+            ix = min(box[2], obstacle[2]) - max(box[0], obstacle[0])
+            iy = min(box[3], obstacle[3]) - max(box[1], obstacle[1])
+            assert not (ix > 0.5 and iy > 0.5), (box, obstacle)
+
+    group_keyframe_times = [
+        float(kf.get("time", 0.0))
+        for el in mg["elements"] for kf in (el.get("keyframes") or [])
+    ]
+    assert any(abs(t - 0.8) <= 0.06 for t in group_keyframe_times), group_keyframe_times[:12]
