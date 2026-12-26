@@ -1,7 +1,16 @@
-"""M2 runtime: bind AnimationAgent decisions to Tool/Skill loop."""
+"""M2 runtime: bind AnimationAgent decisions to Tool/Skill loop.
+
+M2 B2.2 真视觉闭环：
+- `capture_preview_frames` 产出真实抽帧（可带背景合成）后，强制经 `visual_judge`
+  做确定性硬检 + 可选 VLM 审片；
+- 视觉未通过时按 `failure_id` / `observation` 生成 findings 调 `revise_mg` 定向修复；
+- 修复后重新 preview → capture → visual_judge 复检，最多 `MAX_REVISE_ROUNDS=2` 轮；
+- 通过后清理 FailureLedger 旧失败记录；持续缺陷达上限不可 `can_final()`，不伪造通过。
+"""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from clipwright.animation.agent_tools import call_animation_tool
@@ -11,9 +20,10 @@ from clipwright.animation.agentic.ledger import FailureLedger
 from clipwright.animation.prompt_skills import SKILLS, compose_skills
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_BLOCKING_LEVELS = ("error", "blocking", "fatal", "critical")
 
 
-DECIDE_SYSTEM = """你是 AnimationAgent 的导演循环。决定文字颜色/背景前，必须先 read_file 查看给定的真实背景帧；不要凭 palette 猜颜色。生成 mg_def 后必须 preview_html → capture_preview_frames → inspect_frames；有 blocking findings 必须 revise_mg 并重新抽帧质检；没有 inspect_frames 证据时禁止 final。观察里没有 mg_def 时禁止 final。
+DECIDE_SYSTEM = """你是 AnimationAgent 的导演循环。决定文字颜色/背景前，必须先 read_file 查看给定的真实背景帧；不要凭 palette 猜颜色。生成 mg_def 后必须 preview_html → capture_preview_frames → visual_judge（必要时 inspect_frames）；有 blocking findings / 视觉体检未通过必须 revise_mg 并按 failure_id 定向修复后重新抽帧复检；没有视觉证据或仍有未解决缺陷时禁止 final。观察里没有 mg_def 时禁止 final。
 根据目标与已有观察，选择下一步：
 - tool：调用一个动画工具；
 - skill：加载一个方法论/规则包；
@@ -46,7 +56,91 @@ def _vision_available() -> bool:
         return False
 
 
+def _valid_frame_paths(data: dict[str, Any]) -> list[str]:
+    """从抽帧观察数据中提取真实存在的帧文件路径。"""
+    for key in ("frames", "composited_frames", "raw_frames"):
+        raw = data.get(key)
+        if not isinstance(raw, list):
+            continue
+        out: list[str] = []
+        for item in raw:
+            p = item.get("path") if isinstance(item, dict) else item
+            if p and Path(str(p)).is_file():
+                out.append(str(p))
+        if out:
+            return out
+    return []
+
+
+def _visual_findings(obs: Any) -> list[dict[str, Any]]:
+    """把 visual_judge 的 blocking issues / findings 归一成 revise_mg 的定向修复清单。"""
+    data = obs.data if hasattr(obs, "data") else (obs if isinstance(obs, dict) else {})
+    if not isinstance(data, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    issues = data.get("issues")
+    if isinstance(issues, list) and issues:
+        for it in issues:
+            if not isinstance(it, dict):
+                continue
+            sev = str(it.get("severity") or "error").strip().lower()
+            if sev not in _BLOCKING_LEVELS:
+                continue
+            out.append(
+                {
+                    "failure_id": str(it.get("failure_id") or it.get("code") or ""),
+                    "code": str(it.get("code") or ""),
+                    "severity": "blocking",
+                    "category": str(it.get("dimension") or it.get("category") or "visual"),
+                    "observation": str(
+                        it.get("message") or it.get("observation") or it.get("code") or "visual defect"
+                    ),
+                    "suggested_fix": str(it.get("suggested_fix") or ""),
+                }
+            )
+        return out
+    findings = data.get("findings")
+    if isinstance(findings, list):
+        for it in findings:
+            if not isinstance(it, dict):
+                continue
+            if str(it.get("severity") or "blocking").strip().lower() not in _BLOCKING_LEVELS:
+                continue
+            out.append(
+                {
+                    "failure_id": str(it.get("failure_id") or it.get("code") or ""),
+                    "code": str(it.get("code") or ""),
+                    "severity": "blocking",
+                    "category": str(it.get("category") or it.get("dimension") or "visual"),
+                    "observation": str(it.get("observation") or it.get("message") or ""),
+                    "suggested_fix": str(it.get("suggested_fix") or ""),
+                }
+            )
+    return out
+
+
+def _visual_verdict_passed(obs: Any) -> bool:
+    data = obs.data if hasattr(obs, "data") else (obs if isinstance(obs, dict) else {})
+    if not isinstance(data, dict):
+        return False
+    if data.get("passed") is False:
+        return False
+    if _visual_findings(obs):
+        return False
+    if data.get("error"):
+        return False
+    if data.get("success") is False:
+        return False
+    if data.get("passed") is True:
+        return True
+    # 兼容旧观测/fake 输出：无 blocking findings、无 error，视为通过
+    return True
+
+
 class AnimationAgentRuntime:
+    #: 视觉缺陷最多修复轮次（1..2；持续缺陷达上限后不可 can_final）
+    MAX_REVISE_ROUNDS: int = 2
+
     def __init__(self, *, max_rounds: int = 3, max_calls: int = 8,
                  default_args: dict[str, Any] | None = None, require_mg: bool = True) -> None:
         self.max_rounds = max_rounds
@@ -76,7 +170,12 @@ class AnimationAgentRuntime:
             "capture_preview_frames": {"html_path": {"type": "string"}, "times": {"type": "array"},
                                        "duration_sec": {"type": "number"},
                                        "width": {"type": "integer"}, "height": {"type": "integer"},
-                                       "background": {"type": "string"}},
+                                       "background": {"type": "string"},
+                                       "background_paths": {"type": "array"},
+                                       "background_frames": {"type": "array"}},
+            "visual_judge": {"mg_def": {"type": "object"}, "texts": {"type": "array"},
+                             "frame_paths": {"type": "array"},
+                             "mode": {"type": "string", "enum": ["fast_deterministic", "full_vlm"]}},
             "revise_mg": {"mg_def": {"type": "object"}, "findings": {"type": "array"},
                           "brief": {"type": "string"}},
         }
@@ -155,7 +254,11 @@ class AnimationAgentRuntime:
             return {"skill": name, "prompt": compose_skills(category=category or name, shot_type=shot_type, needs=needs)}
 
         ledger = FailureLedger()
-        state: dict[str, str] = {"sha": ""}
+        state: dict[str, Any] = {
+            "sha": "",
+            "visual_revise_rounds": 0,
+            "visual_failed_sha": "",
+        }
         for _seed in (seed_observations or []):
             _d = _seed.data if hasattr(_seed, "data") else {}
             if isinstance(_d, dict):
@@ -166,16 +269,26 @@ class AnimationAgentRuntime:
 
         async def execute(name: str, args: dict[str, Any]) -> Any:
             merged = {**self.default_args, **args}
-            obs = observation_from_result(name, await call_animation_tool(name, **merged))
+            raw_result = await call_animation_tool(name, **merged)
+            obs = observation_from_result(name, raw_result)
             data = obs.data if hasattr(obs, "data") else {}
             if isinstance(data, dict):
                 if name == "generate_mg" and data.get("mg_def") and (getattr(obs, "ok", False) or not state["sha"]):
-                    state["sha"] = mg_fingerprint(data["mg_def"])
+                    new_sha = mg_fingerprint(data["mg_def"])
+                    if new_sha != state["sha"]:
+                        state["sha"] = new_sha
+                    state["visual_revise_rounds"] = 0
+                    state["visual_failed_sha"] = ""
                 elif name == "revise_mg" and getattr(obs, "ok", False) and data.get("mg_def"):
                     state["sha"] = mg_fingerprint(data["mg_def"])
-                # 证据钉在当前版本：版本一变，旧 preview/frames/inspect 全部失效
+                # 证据钉在当前版本：版本一变，旧 preview/frames/inspect/visual 全部失效
                 data["evidence_sha"] = state["sha"]
             ledger.add(obs)
+            if name == "visual_judge" and _visual_verdict_passed(obs):
+                # 视觉复检通过：清理已消解的历史失败记录（同 sha 的视觉失败由 ledger 同工具恢复消解）
+                ledger.clear_resolved()
+                state["visual_revise_rounds"] = 0
+                state["visual_failed_sha"] = ""
             return obs
 
         async def guarded(observations: list[Any]) -> AgentAction:
@@ -207,6 +320,28 @@ class AnimationAgentRuntime:
             html_obs = _bound("preview_html")
             frame_obs = _bound("capture_preview_frames")
             inspect_obs = _bound("inspect_frames")
+            visual_obs = _bound("visual_judge")
+            cap_rev = max(1, min(int(getattr(self, "MAX_REVISE_ROUNDS", 2) or 2), 2))
+
+            def _revise_action(findings: list[dict[str, Any]], reason: str) -> AgentAction:
+                return AgentAction(
+                    "tool",
+                    "revise_mg",
+                    {"mg_def": data_of(mg_obs)["mg_def"], "findings": findings},
+                    reason,
+                )
+
+            def _blocking_inspect_findings() -> list[dict[str, Any]]:
+                raw = data_of(inspect_obs).get("findings") if inspect_obs is not None else []
+                out: list[dict[str, Any]] = []
+                for f in raw or []:
+                    if isinstance(f, dict) and str(f.get("severity") or "") == "blocking":
+                        item = dict(f)
+                        if not item.get("observation"):
+                            item["observation"] = str(item.get("message") or "blocking visual finding")
+                        out.append(item)
+                return out
+
             if action.kind == "final":
                 if not mg_obs:
                     return AgentAction("tool", "generate_mg", {}, "还没有 mg_def")
@@ -237,7 +372,37 @@ class AnimationAgentRuntime:
                     if h:
                         c_args["height"] = h
                     return AgentAction("tool", "capture_preview_frames", c_args, "还没有抽帧证据")
-                if not inspect_obs:
+
+                # ── 真视觉闭环：有真实抽帧 → 强制 visual_judge → 未通过按 failure_id 修复（≤2轮）──
+                valid_frames = _valid_frame_paths(data_of(frame_obs))
+                if valid_frames and visual_obs is None:
+                    v_args: dict[str, Any] = {
+                        "mg_def": data_of(mg_obs)["mg_def"],
+                        "frame_paths": valid_frames,
+                    }
+                    v_mode = self.default_args.get("visual_judge_mode")
+                    if v_mode:
+                        v_args["mode"] = v_mode
+                    return AgentAction(
+                        "tool", "visual_judge", v_args, "对真实抽帧执行确定性+可选 VLM 视觉体检"
+                    )
+                if visual_obs is not None and not _visual_verdict_passed(visual_obs):
+                    findings = _visual_findings(visual_obs)
+                    if not findings:
+                        findings = [{"observation": "visual_judge 未通过"}]
+                    state["visual_failed_sha"] = current_sha
+                    if state["visual_revise_rounds"] < cap_rev:
+                        state["visual_revise_rounds"] += 1
+                        return _revise_action(
+                            findings,
+                            f"视觉体检未通过（第 {state['visual_revise_rounds']}/{cap_rev} 轮按 failure_id 定向修复）",
+                        )
+                    # 达最大修复轮次仍有缺陷：不可 can_final；透传 final 由后置状态改写为 failed
+                    return AgentAction(
+                        "final", "", {}, "视觉缺陷在最大修复轮次后仍未消除（不可通过）"
+                    )
+
+                if inspect_obs is None:
                     if not _vision_available():
                         # 按能力可用性分流：vision 未配置 → 允许交付，但由本层在结果里
                         # 标 `unverified_visual`（调用方必须降级，不得伪装成 ok）
@@ -245,12 +410,17 @@ class AnimationAgentRuntime:
                     return AgentAction("tool", "inspect_frames",
                                        {"frames": data_of(frame_obs).get("frames", []), "brief": ""},
                                        "还没有 vision 质检")
-                findings = data_of(inspect_obs).get("findings") or []
-                blocking = [f for f in findings if isinstance(f, dict) and str(f.get("severity") or "") == "blocking"]
-                if blocking:
-                    return AgentAction("tool", "revise_mg",
-                                       {"mg_def": data_of(mg_obs)["mg_def"], "findings": findings},
-                                       "inspect 仍有 blocking findings")
+                inspect_blocking = _blocking_inspect_findings()
+                if inspect_blocking:
+                    if state["visual_revise_rounds"] < cap_rev:
+                        state["visual_revise_rounds"] += 1
+                        return _revise_action(
+                            inspect_blocking,
+                            f"inspect 仍有 blocking findings（第 {state['visual_revise_rounds']}/{cap_rev} 轮）",
+                        )
+                    return AgentAction(
+                        "final", "", {}, "blocking findings 在最大修复轮次后仍未消除（不可通过）"
+                    )
                 if not ledger.can_final():
                     return AgentAction("tool", "generate_mg", {}, "存在未解决失败")
             if action.kind == "final" and not ledger.can_final():
@@ -289,7 +459,16 @@ class AnimationAgentRuntime:
                 ),
                 None,
             )
-            if inspect_obs is None:
+            visual_obs = next(
+                (
+                    o for o in reversed(result.observations)
+                    if getattr(o, "tool", "") == "visual_judge"
+                    and (not current_sha or _evidence_sha(o) == current_sha)
+                ),
+                None,
+            )
+            visual_ok = visual_obs is not None and _visual_verdict_passed(visual_obs)
+            if inspect_obs is None and not visual_ok:
                 result.observations.append({
                     "kind": "unverified_visual",
                     "reason": "vision_unavailable" if not _vision_available() else "inspect_missing",
@@ -297,4 +476,15 @@ class AnimationAgentRuntime:
                 })
                 if result.status == "ok":
                     result.status = "degraded"
+            # 持续缺陷 / 存在未消解失败：结果绝不伪装为 ok
+            unresolved = ledger.unresolved()
+            if unresolved or (visual_obs is not None and not visual_ok):
+                result.status = "failed"
+                if not result.error:
+                    result.error = "visual_unresolved" if (visual_obs is not None and not visual_ok) else "unresolved_failures"
+                if unresolved:
+                    result.observations.append({
+                        "kind": "unresolved_failures",
+                        "failures": [f.to_dict() for f in unresolved[:10]],
+                    })
         return result
