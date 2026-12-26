@@ -1439,6 +1439,391 @@ def _framing_prop_expr(
     return expr
 
 
+def _framing_ease_py(name: Any, u: float) -> float:
+    """与 keyframes_expr.EASING_EXPR 同公式的 Python 缓动求值（用于 padding 极值采样）。"""
+    x = max(0.0, min(1.0, float(u)))
+    key = str(name or "linear").strip().lower()
+    if key in ("linear", ""):
+        return x
+    if key in ("ease-in", "ease-in-quad"):
+        return x * x
+    if key in ("ease-out", "ease-out-quad"):
+        return x * (2.0 - x)
+    if key in ("ease-in-out", "ease-in-out-quad"):
+        return 2.0 * x * x if x < 0.5 else -1.0 + (4.0 - 2.0 * x) * x
+    if key == "ease-in-cubic":
+        return x ** 3
+    if key == "ease-out-cubic":
+        return 1.0 + (x - 1.0) ** 3
+    if key == "ease-in-out-cubic":
+        return 4.0 * x ** 3 if x < 0.5 else 1.0 + 4.0 * (x - 1.0) ** 3
+    if key == "ease-in-quart":
+        return x ** 4
+    if key == "ease-out-quart":
+        return 1.0 - (x - 1.0) ** 4
+    if key == "ease-in-out-quart":
+        return 8.0 * x ** 4 if x < 0.5 else 1.0 - 8.0 * (x - 1.0) ** 4
+    if key == "ease-in-expo":
+        return 2.0 ** (10.0 * x - 10.0)
+    if key == "ease-out-expo":
+        return 1.0 - 2.0 ** (-10.0 * x)
+    if key == "ease-in-out-expo":
+        if x < 0.5:
+            return (2.0 ** (20.0 * x - 10.0)) / 2.0
+        return (2.0 - 2.0 ** (-20.0 * x + 10.0)) / 2.0
+    if key == "ease-in-back":
+        c = 1.70158
+        return (c + 1.0) * x ** 3 - c * x ** 2
+    if key == "ease-out-back":
+        c = 1.70158
+        return 1.0 + (c + 1.0) * (x - 1.0) ** 3 + c * (x - 1.0) ** 2
+    if key == "ease-in-out-back":
+        c = 1.70158 * 1.525
+        if x < 0.5:
+            return ((2.0 * x) ** 2 * ((c + 1.0) * 2.0 * x - c)) / 2.0
+        return (
+            (2.0 * x - 2.0) ** 2 * ((c + 1.0) * (2.0 * x - 2.0) + c) + 2.0
+        ) / 2.0
+    if key == "ease-out-elastic":
+        return 2.0 ** (-10.0 * x) * math.sin((10.0 * x - 0.75) * (2.0 * math.pi / 3.0)) + 1.0
+    if key == "ease-out-bounce":
+        if x < 0.363636:
+            return 7.5625 * x * x
+        if x < 0.727273:
+            return 7.5625 * (x - 0.545455) ** 2 + 0.75
+        if x < 0.909091:
+            return 7.5625 * (x - 0.818182) ** 2 + 0.9375
+        return 7.5625 * (x - 0.954545) ** 2 + 0.984375
+    return x
+
+
+def _framing_sample_at(kfs: list[dict[str, Any]], t: float) -> dict[str, float]:
+    """按前端 interpolateFramingAt 语义在 clip-local 秒 t 求值（含 cropRect 线性插值）。"""
+    if not kfs:
+        return {
+            "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+            "border_radius": 0.0, "cx": 0.0, "cy": 0.0, "cw": 1.0, "ch": 1.0,
+        }
+    if len(kfs) == 1 or t <= float(kfs[0]["time_sec"]):
+        kf = kfs[0]
+        return {
+            "scale": float(kf.get("scale", 1.0)),
+            "translate_x": float(kf.get("translate_x", 0.0)),
+            "translate_y": float(kf.get("translate_y", 0.0)),
+            "border_radius": float(kf.get("border_radius", 0.0)),
+            "cx": float(kf.get("cx", 0.0)) if kf.get("has_crop") else 0.0,
+            "cy": float(kf.get("cy", 0.0)) if kf.get("has_crop") else 0.0,
+            "cw": float(kf.get("cw", 1.0)) if kf.get("has_crop") else 1.0,
+            "ch": float(kf.get("ch", 1.0)) if kf.get("has_crop") else 1.0,
+        }
+    if t >= float(kfs[-1]["time_sec"]):
+        kf = kfs[-1]
+        return {
+            "scale": float(kf.get("scale", 1.0)),
+            "translate_x": float(kf.get("translate_x", 0.0)),
+            "translate_y": float(kf.get("translate_y", 0.0)),
+            "border_radius": float(kf.get("border_radius", 0.0)),
+            "cx": float(kf.get("cx", 0.0)) if kf.get("has_crop") else 0.0,
+            "cy": float(kf.get("cy", 0.0)) if kf.get("has_crop") else 0.0,
+            "cw": float(kf.get("cw", 1.0)) if kf.get("has_crop") else 1.0,
+            "ch": float(kf.get("ch", 1.0)) if kf.get("has_crop") else 1.0,
+        }
+    lo, hi = 0, len(kfs) - 1
+    while lo < hi - 1:
+        mid = (lo + hi) >> 1
+        if float(kfs[mid]["time_sec"]) <= t:
+            lo = mid
+        else:
+            hi = mid
+    prev, nxt = kfs[lo], kfs[hi]
+    t0, t1 = float(prev["time_sec"]), float(nxt["time_sec"])
+    span = t1 - t0
+    prog = max(0.0, min(1.0, (t - t0) / span)) if span > 1e-12 else 1.0
+    eased = _framing_ease_py(prev.get("easing") or nxt.get("easing") or "linear", prog)
+
+    def _lerp(key: str, default: float) -> float:
+        a = float(prev.get(key, default))
+        b = float(nxt.get(key, default))
+        return a + (b - a) * eased
+
+    a_crop = (
+        (float(prev.get("cx", 0.0)), float(prev.get("cy", 0.0)),
+         float(prev.get("cw", 1.0)), float(prev.get("ch", 1.0)))
+        if prev.get("has_crop") else (0.0, 0.0, 1.0, 1.0)
+    )
+    b_crop = (
+        (float(nxt.get("cx", 0.0)), float(nxt.get("cy", 0.0)),
+         float(nxt.get("cw", 1.0)), float(nxt.get("ch", 1.0)))
+        if nxt.get("has_crop") else (0.0, 0.0, 1.0, 1.0)
+    )
+    return {
+        "scale": max(0.01, _lerp("scale", 1.0)),
+        "translate_x": _lerp("translate_x", 0.0),
+        "translate_y": _lerp("translate_y", 0.0),
+        "border_radius": max(0.0, _lerp("border_radius", 0.0)),
+        "cx": max(0.0, min(1.0, a_crop[0] + (b_crop[0] - a_crop[0]) * eased)),
+        "cy": max(0.0, min(1.0, a_crop[1] + (b_crop[1] - a_crop[1]) * eased)),
+        "cw": max(0.001, min(1.0, a_crop[2] + (b_crop[2] - a_crop[2]) * eased)),
+        "ch": max(0.001, min(1.0, a_crop[3] + (b_crop[3] - a_crop[3]) * eased)),
+    }
+
+
+def _framing_crop_geometry(
+    cx: float,
+    cy: float,
+    cw: float,
+    ch: float,
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+) -> tuple[float, float, float, float]:
+    """按前端 drawMediaFitWithFraming(cover) 把 crop_rect 映射到 contain 底图画布上的有效框。
+
+    返回 ``(ex, ey, ew, eh)``（底图 B 的 W×H 坐标，ew/eh == W/H）。
+    """
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw = sw * base_scale
+    bh = sh * base_scale
+    bx0 = (w - bw) / 2.0
+    by0 = (h - bh) / 2.0
+    # 与前端一致：subAspect > dstAspect 时按裁切高度铺满，否则按裁切宽度铺满
+    if (cw * sw) / max(ch * sh, 1e-9) > w / h:
+        eh = bh * ch
+        ew = eh * (w / h)
+        ex = bx0 + bw * cx + (bw * cw - ew) / 2.0
+        ey = by0 + bh * cy
+    else:
+        ew = bw * cw
+        eh = ew * (h / w)
+        ex = bx0 + bw * cx
+        ey = by0 + bh * cy + (bh * ch - eh) / 2.0
+    return ex, ey, max(ew, 1e-6), max(eh, 1e-6)
+
+
+def _framing_crop_geometry_exprs(
+    kfs: list[dict[str, Any]],
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+    var: str,
+) -> tuple[str, str, str, str]:
+    """动态 crop_rect → 底图坐标有效框的 FFmpeg 表达式（与 _framing_crop_geometry 同式）。"""
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw = sw * base_scale
+    bh = sh * base_scale
+    bx0 = (w - bw) / 2.0
+    by0 = (h - bh) / 2.0
+    cx_e = _framing_prop_expr(kfs, "cx", 0.0, var)
+    cy_e = _framing_prop_expr(kfs, "cy", 0.0, var)
+    cw_e = _framing_prop_expr(kfs, "cw", 1.0, var)
+    ch_e = _framing_prop_expr(kfs, "ch", 1.0, var)
+    cond = f"gt(({cw_e})*{_framing_num(sw * h)},({ch_e})*{_framing_num(sh * w)})"
+    ew_wide = f"({_framing_num(bh * (w / h))}*({ch_e}))"
+    ew_tall = f"({_framing_num(bw)}*({cw_e}))"
+    ew_e = f"if({cond},{ew_wide},{ew_tall})"
+    ex_wide = (
+        f"({_framing_num(bx0)}+{_framing_num(bw)}*({cx_e})+"
+        f"0.5*({_framing_num(bw)}*({cw_e})-({ew_e})))"
+    )
+    ex_tall = f"({_framing_num(bx0)}+{_framing_num(bw)}*({cx_e}))"
+    ex_e = f"if({cond},{ex_wide},{ex_tall})"
+    eh_wide = f"({_framing_num(bh)}*({ch_e}))"
+    eh_tall = f"({_framing_num(bw * (h / w))}*({cw_e}))"
+    eh_e = f"if({cond},{eh_wide},{eh_tall})"
+    ey_wide = f"({_framing_num(by0)}+{_framing_num(bh)}*({cy_e}))"
+    ey_tall = (
+        f"({_framing_num(by0)}+{_framing_num(bh)}*({cy_e})+"
+        f"0.5*({_framing_num(bh)}*({ch_e})-({eh_e})))"
+    )
+    ey_e = f"if({cond},{ey_wide},{ey_tall})"
+    return ex_e, ey_e, ew_e, eh_e
+
+
+@functools.lru_cache(maxsize=128)
+def _probe_video_size_cached(src: str, mtime_ns: int, size_bytes: int) -> tuple[int, int]:
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json", src,
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0:
+            return (0, 0)
+        streams = (json.loads(r.stdout or "{}").get("streams") or [])
+        if not streams:
+            return (0, 0)
+        w = int(streams[0].get("width") or 0)
+        h = int(streams[0].get("height") or 0)
+        return (w, h) if w > 0 and h > 0 else (0, 0)
+    except Exception:  # noqa: BLE001 — 探测失败回退到画布比例假设
+        return (0, 0)
+
+
+def _probe_video_size(src: str) -> tuple[int, int]:
+    try:
+        st = Path(src).stat()
+        return _probe_video_size_cached(src, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def _framing_crop_constant(kfs: list[dict[str, Any]]) -> tuple[float, float, float, float]:
+    first = kfs[0]
+    vals = (
+        float(first.get("cx", 0.0)) if first.get("has_crop") else 0.0,
+        float(first.get("cy", 0.0)) if first.get("has_crop") else 0.0,
+        float(first.get("cw", 1.0)) if first.get("has_crop") else 1.0,
+        float(first.get("ch", 1.0)) if first.get("has_crop") else 1.0,
+    )
+    return vals
+
+
+def _framing_crop_is_constant(kfs: list[dict[str, Any]]) -> bool:
+    if not kfs:
+        return True
+    cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
+    for kf in kfs[1:]:
+        cx = float(kf.get("cx", 0.0)) if kf.get("has_crop") else 0.0
+        cy = float(kf.get("cy", 0.0)) if kf.get("has_crop") else 0.0
+        cw = float(kf.get("cw", 1.0)) if kf.get("has_crop") else 1.0
+        ch = float(kf.get("ch", 1.0)) if kf.get("has_crop") else 1.0
+        if (
+            abs(cx - cx0) > 1e-7 or abs(cy - cy0) > 1e-7
+            or abs(cw - cw0) > 1e-7 or abs(ch - ch0) > 1e-7
+        ):
+            return False
+    return True
+
+
+def _build_framing_pre_fit(
+    kfs: list[dict[str, Any]],
+    width: int,
+    height: int,
+    image_fit: str,
+    source_width: int,
+    source_height: int,
+) -> tuple[str, bool]:
+    """生成 framing 前的基础画布适配链；返回 ``(fit_chain, crop_baked)``。
+
+    - cover / 默认：先 contain 适配到 W×H 保留完整源画面，再由 zoompan 公式按前端
+      crop+cover 语义取有效区域，支持动态 crop_rect；
+    - contain + 静态 crop_rect：先裁源再 contain 适配（crop_baked=True）；
+    - contain 无裁切：直接 contain 适配（crop_baked=True）。
+    """
+    w = max(2, int(width) // 2 * 2)
+    h = max(2, int(height) // 2 * 2)
+    fit = str(image_fit or "").strip().lower()
+    if fit == "contain":
+        any_crop = any(bool(kf.get("has_crop")) for kf in kfs)
+        if any_crop and _framing_crop_is_constant(kfs):
+            cx, cy, cw, ch = _framing_crop_constant(kfs)
+            return (
+                f"crop=iw*{_framing_num(cw)}:ih*{_framing_num(ch)}:"
+                f"iw*{_framing_num(cx)}:ih*{_framing_num(cy)},"
+                f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+                True,
+            )
+        return (
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+            not any_crop,
+        )
+    # cover / free：保留完整源画面的 contain 底图，交由 zoompan 完成 crop+cover
+    _ = (source_width, source_height)
+    return (
+        f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+        False,
+    )
+
+
+def _framing_padding(
+    kfs: list[dict[str, Any]],
+    w: int,
+    h: int,
+    dur: float,
+    sw: int,
+    sh: int,
+    crop_baked: bool,
+    const_geom: tuple[float, float, float, float] | None,
+) -> tuple[int, int, int, int, int, int]:
+    """采样整个 clip 时段计算左右/上下所需黑边 padding，并取同比例 IW/IH。"""
+    times: set[float] = {0.0, max(0.0, float(dur))}
+    for kf in kfs:
+        t = max(0.0, min(float(dur), float(kf["time_sec"])))
+        times.add(t)
+    marks = sorted(times)
+    samples: list[float] = list(marks)
+    steps = 32
+    for a, b in zip(marks, marks[1:]):
+        if b - a <= 1e-9:
+            continue
+        for j in range(1, steps):
+            samples.append(a + (b - a) * j / steps)
+    left_need = right_need = top_need = bottom_need = 0.0
+    for t in samples:
+        v = _framing_sample_at(kfs, t)
+        s = max(0.01, float(v["scale"]))
+        tx = float(v["translate_x"])
+        ty = float(v["translate_y"])
+        if crop_baked:
+            ex, ey, ew, eh = 0.0, 0.0, float(w), float(h)
+        elif const_geom is not None:
+            ex, ey, ew, eh = const_geom
+        else:
+            ex, ey, ew, eh = _framing_crop_geometry(
+                v["cx"], v["cy"], v["cw"], v["ch"], w, h, sw, sh
+            )
+        left_need = max(left_need, -ex - ew * (0.5 - (0.5 + tx) / s))
+        right_need = max(
+            right_need, ex + ew * (0.5 + (0.5 - tx) / s) - float(w)
+        )
+        top_need = max(top_need, -ey - eh * (0.5 - (0.5 + ty) / s))
+        bottom_need = max(
+            bottom_need, ey + eh * (0.5 + (0.5 - ty) / s) - float(h)
+        )
+    margin = 4.0
+    pad_x = int(math.ceil(max(0.0, left_need) + margin))
+    pad_y = int(math.ceil(max(0.0, top_need) + margin))
+    right_pad = int(math.ceil(max(0.0, right_need) + margin))
+    bottom_pad = int(math.ceil(max(0.0, bottom_need) + margin))
+    req_w = w + pad_x + right_pad
+    req_h = h + pad_y + bottom_pad
+    g = max(1, math.gcd(w, h))
+    gw = max(1, w // g)
+    gh = max(1, h // g)
+    m = max(
+        1,
+        (req_w + gw - 1) // gw,
+        (req_h + gh - 1) // gh,
+    )
+    while (gw * m) % 2 != 0 or (gh * m) % 2 != 0:
+        m += 1
+    iw = gw * m
+    ih = gh * m
+    # 源框本身必须落在 padded 画布内
+    pad_x = min(pad_x, max(0, iw - w))
+    pad_y = min(pad_y, max(0, ih - h))
+    return iw, ih, pad_x, pad_y, right_pad, bottom_pad
+
+
 def _build_framing_filter_chains(
     kfs: list[dict[str, Any]],
     width: int,
@@ -1446,69 +1831,96 @@ def _build_framing_filter_chains(
     fps: float,
     dur: float,
     *,
+    source_width: int = 0,
+    source_height: int = 0,
+    crop_baked: bool = False,
     input_label: str = "segv",
     tag: str = "frm",
 ) -> tuple[list[str], str]:
-    """生成 framing 的 filter_complex 链（zoompan 平滑插值 + 可选圆角 alpha mask）。
+    """生成 framing 的 filter_complex 链（fps 归一化 + 任意 scale/translate 的 zoompan + 圆角）。
 
-    设计要点：
-    - 始终输出固定画布 ``WxH``（避免 ``scale=eval=frame`` 动态改帧尺寸导致
-      下游 encoder/overlay 链接口错乱）；
-    - ``pad`` 整数倍扩展画布，保证 ``zoompan`` 的 zoom 恒 ≥ 1（支持 scale<1
-      的缩小侧移分屏）；
-    - 平移/缩放/裁切/圆角全部按 clip-local 秒逐帧缓动；圆角用 ``geq`` 在
-      画布坐标做圆角矩形 alpha，再 overlay 到黑底，真实改变成片像素；
-    - 单独裁剪缓存键（``framing`` 摘要）保证不同运镜不会复用旧 trim 产物。
+    与前端的对应关系（drawMediaFitWithFraming）：
+    - 输入为底图 B (W×H，contain 适配保留完整源画面或已 baked 的 contain 裁切)；
+    - 先 ``fps=<目标帧率>`` 重采样，修正源 fps 与时间线 fps 不一致时的慢放/快进与 A/V 失步；
+    - 以按整个 clip 关键帧极值计算的黑边 padding 与 ``zoompan`` 均匀缩放/平移实现任意
+      scale>0 / translate 不截断（scale=1 纯平移也成立）；
+    - crop_rect 按前端 cover 语义（不是单轴 min 均匀缩放）得到底图有效框 ex/ey/ew/eh；
+    - 圆角用 ``geq`` 在输出画布坐标做圆角矩形 alpha，再 overlay 到黑底。
     """
     w = max(2, int(width) // 2 * 2)
     h = max(2, int(height) // 2 * 2)
     fps_val = max(1.0, float(fps or 30.0))
     fps_lit = _framing_num(fps_val)
-    min_scale = min((float(kf["scale"]) for kf in kfs), default=1.0)
-    factor = max(1, int(math.ceil(1.0 / max(min_scale, 1e-6) - 1e-9)))
-    pw, ph = w * factor, h * factor
+    fps_arg = _ffmpeg_fps(fps_val)
+    sw = int(source_width or w)
+    sh = int(source_height or h)
     t_var = f"(on/{fps_lit})"
     s_expr = _framing_prop_expr(kfs, "scale", 1.0, t_var)
     tx_expr = _framing_prop_expr(kfs, "translate_x", 0.0, t_var)
     ty_expr = _framing_prop_expr(kfs, "translate_y", 0.0, t_var)
-    any_crop = any(bool(kf.get("has_crop")) for kf in kfs)
-    if any_crop:
-        cx_expr = _framing_prop_expr(kfs, "cx", 0.0, t_var)
-        cy_expr = _framing_prop_expr(kfs, "cy", 0.0, t_var)
-        cw_expr = _framing_prop_expr(kfs, "cw", 1.0, t_var)
-        ch_expr = _framing_prop_expr(kfs, "ch", 1.0, t_var)
-        m_expr = (
-            "1" if cw_expr == "1" and ch_expr == "1"
-            else f"min({cw_expr},{ch_expr})"
+    crop_const = _framing_crop_is_constant(kfs)
+    const_geom: tuple[float, float, float, float] | None = None
+    dynamic_geom_exprs: tuple[str, str, str, str] | None = None
+    if crop_baked:
+        const_geom = (0.0, 0.0, float(w), float(h))
+    elif crop_const:
+        cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
+        const_geom = _framing_crop_geometry(
+            cx0, cy0, cw0, ch0, float(w), float(h), float(sw), float(sh)
         )
     else:
-        cx_expr = cy_expr = "0"
-        cw_expr = ch_expr = "1"
-        m_expr = "1"
-    z_expr = f"max(1,{_framing_num(factor)}*({s_expr})/({m_expr}))"
-    x_expr = (
-        f"max(0,min(iw-iw/zoom,{_framing_num(w * (factor - 1) / 2.0)}+"
-        f"{_framing_num(w)}*(({cx_expr})+({cw_expr})/2-({m_expr})*"
-        f"(0.5+({tx_expr}))/({s_expr}))))"
+        dynamic_geom_exprs = _framing_crop_geometry_exprs(
+            kfs, float(w), float(h), float(sw), float(sh), t_var
+        )
+
+    iw, ih, pad_x, pad_y, _right_pad, _bottom_pad = _framing_padding(
+        kfs, w, h, dur, sw, sh, crop_baked, const_geom
     )
-    y_expr = (
-        f"max(0,min(ih-ih/zoom,{_framing_num(h * (factor - 1) / 2.0)}+"
-        f"{_framing_num(h)}*(({cy_expr})+({ch_expr})/2-({m_expr})*"
-        f"(0.5+({ty_expr}))/({s_expr}))))"
-    )
+    if const_geom is not None:
+        ex0, ey0, ew0, eh0 = const_geom
+        ew0 = max(ew0, 1e-3)
+        eh0 = max(eh0, 1e-3)
+        # x/y 在 padded 底图坐标中求值：zoompan 窗口宽 ew/S，左缘使有效框中心落在
+        # 输出 (W/2 + tx*W, H/2 + ty*H)。
+        x_raw = (
+            f"{_framing_num(pad_x + ex0 + ew0 / 2.0)}-"
+            f"{_framing_num(ew0)}*(0.5+({tx_expr}))/({s_expr})"
+        )
+        y_raw = (
+            f"{_framing_num(pad_y + ey0 + eh0 / 2.0)}-"
+            f"{_framing_num(eh0)}*(0.5+({ty_expr}))/({s_expr})"
+        )
+        z_raw = f"{_framing_num(iw / ew0)}*({s_expr})"
+    else:
+        assert dynamic_geom_exprs is not None
+        ex_e, ey_e, ew_e, eh_e = dynamic_geom_exprs
+        x_raw = (
+            f"{_framing_num(pad_x)}+({ex_e})+0.5*({ew_e})-"
+            f"({ew_e})*(0.5+({tx_expr}))/({s_expr})"
+        )
+        y_raw = (
+            f"{_framing_num(pad_y)}+({ey_e})+0.5*({eh_e})-"
+            f"({eh_e})*(0.5+({ty_expr}))/({s_expr})"
+        )
+        z_raw = f"{_framing_num(iw)}*({s_expr})/({ew_e})"
+    z_expr = f"max(1,{z_raw})"
+    x_expr = f"max(0,min(iw-iw/zoom,({x_raw})))"
+    y_expr = f"max(0,min(ih-ih/zoom,({y_raw})))"
 
     chains: list[str] = []
-    pre = ""
-    if factor > 1:
-        pre += f"pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black,"
-    pre += (
-        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:fps={_ffmpeg_fps(fps)}:"
-        f"s={w}x{h}"
+    # 关键：在 zoompan 之前按时间线目标 fps 重采样输入，保持源时间映射 1:1；
+    # 否则源 25fps→时间线 12fps 时 zoompan d=1 每输入帧只出一帧会变成 0.48x 慢放。
+    pre = (
+        f"fps={fps_arg},setsar=1,"
+        f"pad={iw}:{ih}:{pad_x}:{pad_y}:black,"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:fps={fps_arg}:s={w}x{h}"
     )
     max_br = max((float(kf["border_radius"]) for kf in kfs), default=0.0)
     final_label = f"{tag}_out"
     if max_br > 0.01:
-        # geq 的时间变量是 T（秒）；与 zoompan 输出帧时间戳一致
+        zp_label = f"{tag}_zp"
+        chains.append(f"[{input_label}]{pre}[{zp_label}]")
+        # geq 的时间变量是 T（秒）；zoompan 输出按目标 fps 从 0 起算
         s_t = _framing_prop_expr(kfs, "scale", 1.0, "T")
         tx_t = _framing_prop_expr(kfs, "translate_x", 0.0, "T")
         ty_t = _framing_prop_expr(kfs, "translate_y", 0.0, "T")
@@ -1529,12 +1941,12 @@ def _build_framing_filter_chains(
         cond = f"lte(hypot(X-({qx}),Y-({qy})),({radius})+0.5)"
         mid_label = f"{tag}_mask"
         chains.append(
-            f"[{input_label}]{pre},format=rgba,"
+            f"[{zp_label}]format=rgba,"
             f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*if({cond},1,0)'"
             f"[{mid_label}]"
         )
         chains.append(
-            f"color=c=black:size={w}x{h}:r={_ffmpeg_fps(fps)}:"
+            f"color=c=black:size={w}x{h}:r={fps_arg}:"
             f"d={max(0.1, float(dur) + 1.0):.4f}[{tag}_bg]"
         )
         chains.append(
@@ -2514,10 +2926,23 @@ class RenderService:
             if not _framing_raw:
                 _framing_raw = (seg.get("metadata") or {}).get("framing_keyframes")
             _framing_kfs = _normalize_framing_keyframes(_framing_raw)
+            _framing_src_w, _framing_src_h = (0, 0)
             _framing_digest = ""
             if _framing_kfs:
+                _framing_src_w, _framing_src_h = _probe_video_size(src)
                 _framing_digest = hashlib.sha256(
-                    json.dumps(_framing_kfs, sort_keys=True, default=str).encode()
+                    json.dumps(
+                        {
+                            "kfs": _framing_kfs,
+                            "fps": _ffmpeg_fps(fps),
+                            "w": width,
+                            "h": height,
+                            "fit": image_fit,
+                            "sw": _framing_src_w,
+                            "sh": _framing_src_h,
+                        },
+                        sort_keys=True, default=str,
+                    ).encode()
                 ).hexdigest()[:16]
             cache_key = _trim_cache_key(src, seg.get("source_offset", 0), dur, width, height,
                                         speed, image_fit,
@@ -2565,7 +2990,16 @@ class RenderService:
                 # 轮 85：图片 + kenburns 时先放大 1.3x 供 zoompan 裁切（保证
                 # 推近后仍清晰），输出仍为 WxH
                 _kb = bool(seg.get("kenburns"))
-                if _kb:
+                _framing_crop_baked = False
+                if _framing_kfs:
+                    # M4/B4.6：framing 启用时先构建完整保留源画面的底图画布（cover）
+                    # 或已裁剪的 contain 画布，由 zoompan 公式消费 crop_rect/scale/translate。
+                    _kb = False
+                    fit_scale, _framing_crop_baked = _build_framing_pre_fit(
+                        _framing_kfs, width, height, image_fit,
+                        _framing_src_w, _framing_src_h,
+                    )
+                elif _kb:
                     _kb_w, _kb_h = int(width * 1.3), int(height * 1.3)
                     if image_fit == "contain":
                         fit_scale = (f"scale={_kb_w}:{_kb_h}:force_original_aspect_ratio=decrease,"
@@ -2795,6 +3229,9 @@ class RenderService:
                         # 不新增时间线级重编码 pass（仍 <=2 lossy reencodes）。
                         _f_chains, _f_label = _build_framing_filter_chains(
                             _framing_kfs, width, height, fps, dur,
+                            source_width=_framing_src_w,
+                            source_height=_framing_src_h,
+                            crop_baked=_framing_crop_baked,
                             input_label=final_label, tag="frm",
                         )
                         chains.extend(_f_chains)
