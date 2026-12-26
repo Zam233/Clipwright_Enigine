@@ -287,7 +287,15 @@ class EditInput(BaseModel):
     """剪辑 Agent 的输入。"""
     context: AgentContext
     script_skeleton: dict[str, Any]
-    candidate_clips: list[dict[str, Any]]
+    candidate_clips: list[dict[str, Any]] = Field(default_factory=list)
+    audio_timeline: Optional[Timeline] = Field(
+        default=None,
+        description="audio-first 路径写回黑板的配音/字幕时间线（用于音画锚定）",
+    )
+    captions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="audio-first 路径写回黑板的词级字幕与 dubbing 信息",
+    )
     creative_brief: Optional[dict[str, Any]] = Field(
         default=None, description="用户审阅确认的创作简报"
     )
@@ -362,7 +370,15 @@ class AnimationOutput(AgentOutputBase):
 class AudioInput(BaseModel):
     """音效 Agent 的输入。"""
     context: AgentContext
-    timeline: Timeline
+    timeline: Optional[Timeline] = None
+    script_skeleton: dict[str, Any] = Field(
+        default_factory=dict,
+        description="audio-first 路径：仅凭脚本骨架先行产出 audio_timeline + captions",
+    )
+    creative_blueprint: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="EffectiveCreativeBlueprint 六元合成工艺蓝图",
+    )
     audio_config: dict[str, Any] = Field(default_factory=dict)
     creative_brief: Optional[dict[str, Any]] = Field(
         default=None, description="用户审阅确认的创作简报（BGM 需求）"
@@ -380,6 +396,14 @@ class AudioOutput(AgentOutputBase):
     """音效 Agent 的输出 — 混音后的时间线。"""
     agent_name: str = "audio_agent"
     timeline: Optional[Timeline] = Field(default=None)
+    audio_timeline: Optional[Timeline] = Field(
+        default=None,
+        description="audio-first 产出的音频时间线（写回黑板）",
+    )
+    captions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="含词级时间戳与 dubbing 信息的字幕列表（写回黑板）",
+    )
     audio_notes: list[str] = Field(default_factory=list, description="音频处理记录")
     audio_config_internal: dict[str, Any] = Field(default_factory=dict, exclude=True)
 
