@@ -516,6 +516,40 @@ def _creative_blueprint_digest(task: Any) -> tuple[str, int]:
         if txt.strip():
             lines.append(f"- {label}：{txt.strip()[:280]}")
 
+    # 5.5 子 Agent 软性编排建议（软建议，非强约束，由主 Agent 自主编排）
+    orch_raw = bp.get("stage_orchestration")
+    if hasattr(orch_raw, "model_dump"):
+        orch_raw = orch_raw.model_dump(mode="json")
+    orch = orch_raw if isinstance(orch_raw, dict) else {}
+    order = [
+        str(x).strip() for x in (orch.get("recommended_order") or []) if str(x).strip()
+    ]
+    optional = [
+        str(x).strip() for x in (orch.get("optional_stages") or []) if str(x).strip()
+    ]
+    notes_raw = orch.get("stage_notes") if isinstance(orch.get("stage_notes"), dict) else {}
+    notes = {
+        str(k).strip(): str(v).strip()
+        for k, v in notes_raw.items()
+        if str(k).strip() and str(v).strip()
+    }
+    rationale = str(orch.get("rationale") or "").strip()
+    if order or optional or notes or rationale:
+        lines.append(
+            "- 子 Agent 软性编排建议（软建议，非强约束，"
+            "由主 Agent 结合实际需求自主编排；可跳过可选阶段或按需调整顺序）："
+        )
+        if order:
+            lines.append(f"  - 推荐顺序（仅供参考）：{' → '.join(order)}")
+        if optional:
+            lines.append(f"  - 可选/可跳过阶段：{'、'.join(optional)}")
+        if notes:
+            lines.append("  - 阶段备注：")
+            for stage_name, note in notes.items():
+                lines.append(f"    - {stage_name}：{note}")
+        if rationale:
+            lines.append(f"  - 建议依据：{rationale}")
+
     # 6. Persona 真实范例摘录
     exemplars = bp.get("exemplars") if isinstance(bp.get("exemplars"), list) else []
     if exemplars:
