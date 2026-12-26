@@ -327,13 +327,22 @@ class SubjectDetectorRegistry:
         removed: list[str] = []
         with cls._lock:
             for pid, provider in list(cls._providers.items()):
-                prov_owner = str(
-                    getattr(provider, "_registry_owner", cls._owners.get(pid, "")) or ""
+                # 实例上的归属标记优先于 _owners：测试/恢复流程直接替换 _providers 时
+                # 不会因陈旧 _owners 误删刚恢复的 Provider。
+                prov_owner_attr = getattr(provider, "_registry_owner", None)
+                prov_owner = (
+                    str(prov_owner_attr)
+                    if prov_owner_attr is not None
+                    else str(cls._owners.get(pid, "") or "")
                 )
-                if target and (prov_owner == target or cls._owners.get(pid) == target):
+                if target and prov_owner == target:
                     cls._providers.pop(pid, None)
                     cls._owners.pop(pid, None)
                     removed.append(pid)
+        # 清理不存在于 _providers 的陈旧归属键（例如测试直接 clear() 后）
+        with cls._lock:
+            for pid in [k for k in cls._owners if k not in cls._providers]:
+                cls._owners.pop(pid, None)
         return removed
 
     @classmethod
