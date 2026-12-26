@@ -260,6 +260,11 @@ ANIMATION_SCHEMA_CONTRACT = """## MG Schema 权威契约（字段平铺，禁止
 - `circle` / `ring` / `arc`：必填 `width`、`height`；`ring` 需 `stroke_width > 0` 与 `stroke_color`；`arc` 仅描边须写 `"background":"transparent"`（否则实心填充）；禁 `content`。
 - `image`：必填 `src`、`width`、`height`（数值 `x/y/width/height`）；`src` 仅 `data:image/*` 或媒体白名单本地路径，**禁 `http(s)://`、`alt`、`object_fit`**。
 - `bg`：全幅背景，**默认省略**；仅要求不透明背景时放 `elements[0]`。
+- `svg_path`：SVG 矢量描边路径，`d` 仅用安全路径命令，配合 `stroke_color`、`stroke_width`、`stroke_dashoffset` 关键帧实现生长；禁 HTML/脚本。
+- `counter`：数字递增/递减计数器，用 `from_val`、`to_val`、`decimals`、`prefix`、`suffix` 与数字排版字段，按时间线逐帧插值。
+- `clip_wipe`：局部擦除揭幕容器，`children` 放子元素，`direction` 控制方向，配合 `clip_inset` 关键帧展开。
+- `backdrop_card`：局部半透明卡片/柔和阴影底板，用 `background`、`border_radius`、`box_shadow`（可选 `backdrop_blur`）；不要用全屏遮罩替代局部卡片。
+- `group`：嵌套容器，`children` 放子元素，父级变换/透明度/圆角裁切会传递给子元素。
 
 ### 3. 锚点与 params
 - `x`/`y` 用数字像素或 `center|left|right|top|bottom`；`x_offset`/`y_offset` **仅静态写在元素上**，禁入 `keyframes`。
