@@ -4079,6 +4079,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     default_args[_key] = _ctx[_key]
             default_args["background_required"] = bool(_ctx.get("background_required", False))
             default_args["visual_judge_mode"] = self._visual_judge_mode()
+            default_args["review_only"] = bool(seed_mg is not None)
             if getattr(self, "_ctx_task_id", ""):
                 default_args["task_id"] = str(self._ctx_task_id)
             _root_str = str(getattr(self, "_ws_root", "") or getattr(self, "_workspace_root", "") or "")
