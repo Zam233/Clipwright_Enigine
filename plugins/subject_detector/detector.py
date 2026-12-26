@@ -36,6 +36,7 @@ from clipwright.providers.subject_base import (
     SubjectShotSegment,
 )
 from clipwright.schema.tool import ToolExecResult, ToolStatus
+from clipwright.security import safe_join
 from clipwright.tool.base import BaseTool
 
 from .smoothing import segment_observation_indices, smooth_observations
@@ -485,7 +486,7 @@ def _build_segments(
 
 def _cache_dir(workspace_root: str) -> Path:
     if str(workspace_root or "").strip():
-        return Path(workspace_root) / ".clipwright_cache" / "subject_detector"
+        return safe_join(Path(workspace_root), ".clipwright_cache/subject_detector")
     return Path(tempfile.gettempdir()) / "clipwright_subject_detector_cache"
 
 
@@ -494,7 +495,8 @@ def _cache_path(
     *,
     start_sec: float,
     end_sec: float,
-    candidate_ids: list[str],
+    detector_signature: str,
+    hints: dict[str, Any] | None,
     preferred_id: str,
     max_frames: int,
     workspace_root: str,
@@ -510,15 +512,17 @@ def _cache_path(
             "size": int(stat.st_size),
             "start": round(float(start_sec), 3),
             "end": round(float(end_sec), 3),
-            "providers": list(candidate_ids),
+            "config": detector_signature,
+            "hints": hints or {},
             "preferred": str(preferred_id or ""),
             "max_frames": int(max_frames),
         },
         ensure_ascii=False,
         sort_keys=True,
+        default=str,
     )
     digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
-    return _cache_dir(workspace_root) / f"{digest}.json"
+    return safe_join(_cache_dir(workspace_root), f"{digest}.json")
 
 
 def _read_cache(path: Optional[Path]) -> Optional[dict[str, Any]]:
@@ -536,16 +540,19 @@ def _read_cache(path: Optional[Path]) -> Optional[dict[str, Any]]:
 def _write_cache(path: Optional[Path], payload: dict[str, Any]) -> None:
     if path is None:
         return
+    tmp: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, sort_keys=True),
-            encoding="utf-8",
-        )
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         suffix=".tmp", delete=False) as file:
+            tmp = Path(file.name)
+            json.dump(payload, file, ensure_ascii=False, sort_keys=True)
         os.replace(tmp, path)
-    except Exception as exc:  # noqa: BLE001 — 缓存写失败不影响结果
-        logger.debug("subject_detector 缓存写入失败: %s", exc)
+    except OSError as exc:
+        logger.debug("subject detector cache write failed: %s", exc)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _normalize_provider_output(
@@ -702,8 +709,12 @@ class FrameSubjectDetectTool(BaseTool):
         hints: dict[str, Any] | None,
     ) -> ToolExecResult:
         raw_video = str(video_path or "").strip()
-        preferred_id = self._preferred_id(provider)
-        candidates = SubjectDetectorRegistry.resolve_candidates(preferred_id or None)
+        preferred_id, fallback_id = str(provider or "").strip(), self._preferred_id(None)
+        candidates, effective_preferred, signature = SubjectDetectorRegistry.detection_candidates(
+            preferred_id, fallback_id
+        )
+        if any(value is not None and not math.isfinite(float(value)) for value in (start_sec, end_sec)):
+            raise ValueError("start_sec/end_sec 必须是有限数值")
 
         # 1. 无可用 Provider：不要求视频存在，直接优雅降级（F26_T2_03）
         if not candidates:
@@ -730,8 +741,12 @@ class FrameSubjectDetectTool(BaseTool):
             )
 
         vp = Path(raw_video)
-        if not vp.is_absolute() and workspace_root:
-            vp = (Path(workspace_root) / raw_video).resolve()
+        if vp.is_absolute():
+            vp = vp.resolve()
+        elif workspace_root:
+            vp = safe_join(Path(workspace_root), raw_video)
+        else:
+            raise ValueError("相对素材路径需要已绑定的工作区")
 
         if dry_run:
             win_s = 0.0 if start_sec is None else float(start_sec)
@@ -798,15 +813,16 @@ class FrameSubjectDetectTool(BaseTool):
             except (TypeError, ValueError):
                 max_f = None
         resolved_max_frames = max(1, min(12, int(max_f or DEFAULT_MAX_FRAMES)))
-        candidate_ids = [str(getattr(p, "provider_id", "")) for p in candidates]
+        source_stat = vp.stat()
 
         # 2. 缓存命中：同视频/mtime/时间窗/Provider 直接复用（F26_T1_04）
         cache_file = _cache_path(
             vp,
             start_sec=win_start,
             end_sec=win_end,
-            candidate_ids=candidate_ids,
-            preferred_id=preferred_id,
+            detector_signature=signature,
+            hints=hints,
+            preferred_id=effective_preferred,
             max_frames=resolved_max_frames,
             workspace_root=workspace_root,
         )
@@ -820,7 +836,7 @@ class FrameSubjectDetectTool(BaseTool):
 
         # 3. 抽帧
         if workspace_root:
-            frame_root = Path(workspace_root) / ".clipwright_cache" / "subject_frames"
+            frame_root = safe_join(Path(workspace_root), ".clipwright_cache/subject_frames")
             frame_root.mkdir(parents=True, exist_ok=True)
             out_dir = Path(tempfile.mkdtemp(prefix="run_", dir=str(frame_root)))
         else:
@@ -846,16 +862,15 @@ class FrameSubjectDetectTool(BaseTool):
                 )
 
             base_hints: dict[str, Any] = {
+                **(hints or {}),
                 "video_path": str(vp),
                 "start_sec": round(win_start, 3),
                 "end_sec": round(win_end, 3),
                 "width": width,
                 "height": height,
                 "duration_sec": round(duration, 3),
-                "preferred_id": preferred_id,
+                "preferred_id": effective_preferred,
             }
-            if isinstance(hints, dict):
-                base_hints.update(hints)
 
             # 4. 按优先级依次尝试 Provider，异常/不可用自动回落
             raw_obs: list[FrameSubjectObservation] = []
@@ -917,6 +932,10 @@ class FrameSubjectDetectTool(BaseTool):
                 "reason": "",
                 "provider": used_provider,
                 "video_path": str(vp),
+                "source_mtime_ns": source_stat.st_mtime_ns,
+                "source_size": source_stat.st_size,
+                "detector_signature": signature,
+                "requested_provider": preferred_id,
                 "width": width,
                 "height": height,
                 "duration_sec": round(duration, 3),
@@ -935,7 +954,8 @@ class FrameSubjectDetectTool(BaseTool):
             }
             # JSON 规范化，保证首次返回与缓存回读完全一致
             normalized = json.loads(json.dumps(output, ensure_ascii=False))
-            _write_cache(cache_file, normalized)
+            if len(providers_tried) == 1:
+                _write_cache(cache_file, normalized)
             return ToolExecResult(status=ToolStatus.SUCCESS, tool_name=self.name, output=normalized)
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
