@@ -12,6 +12,7 @@ _SHA_SCOPED_TOOLS = (
     "revise_mg",
     "repair_mg",
     "inspect_frames",
+    "visual_judge",
     "validate_layout",
     "qa_mg",
     "preview_html",
