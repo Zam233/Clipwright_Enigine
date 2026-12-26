@@ -271,7 +271,7 @@ def _trim_cache_set(source_path: str, start_sec: float, duration_sec: float, out
 
 
 def _edit_gate_problems(timeline: Any, *, target_sec: float = 0.0,
-                        has_audio: bool = False) -> list[str]:
+                        has_audio: bool = False, require_video: bool = True) -> list[str]:
     """B17：剪辑交付前的确定性自检（无 LLM、不改时间线）。
 
     固定清单：有视频片段、有可用时长、与配音目标时长偏差、字幕越过结尾。
@@ -285,7 +285,7 @@ def _edit_gate_problems(timeline: Any, *, target_sec: float = 0.0,
         return ["时间线没有任何轨道"]
     video = [c for tr in tracks for c in (getattr(tr, "clips", None) or [])
              if str(getattr(tr, "kind", "")) == "video"]
-    if not video:
+    if require_video and not video:
         problems.append("没有视频片段（video 轨为空）")
     total = float(getattr(timeline, "total_duration_sec", 0) or 0)
     if total <= 0:
@@ -309,6 +309,217 @@ def _edit_gate_problems(timeline: Any, *, target_sec: float = 0.0,
         if problems and problems[-1].startswith("片段"):
             break
     return problems
+
+
+def _kind_value(kind: Any) -> str:
+    return str(getattr(kind, "value", kind) or "")
+
+
+def _caption_bounds(cap: dict[str, Any]) -> tuple[float, float, str]:
+    text = str(cap.get("text") or cap.get("content") or "").strip()
+    try:
+        start = max(0.0, float(cap.get("start_sec", cap.get("start", 0.0)) or 0.0))
+    except (TypeError, ValueError):
+        start = 0.0
+    end_raw = cap.get("end_sec", cap.get("end"))
+    try:
+        dur = float(cap.get("duration_sec") or 0.0 or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if end_raw is not None:
+        try:
+            end = float(end_raw)
+        except (TypeError, ValueError):
+            end = start + dur
+    else:
+        end = start + dur
+    if end <= start:
+        end = start + max(0.2, dur)
+    return start, end, text
+
+
+def _scenes_from_audio_resources(
+    audio_tl: Timeline | None,
+    captions: list[dict[str, Any]],
+    context: AgentContext,
+) -> list[dict[str, Any]]:
+    """audio-first 且 script_skeleton.scenes 为空时，从配音/字幕资源反推场景骨架。"""
+    caps = [c for c in (captions or []) if isinstance(c, dict)]
+    if not caps and audio_tl is not None:
+        for track in audio_tl.tracks:
+            tkind = _kind_value(track.kind)
+            if tkind not in ("caption", "text"):
+                continue
+            for clip in track.clips:
+                meta = getattr(clip, "metadata", {}) or {}
+                ckind = _kind_value(getattr(clip, "kind", ""))
+                if tkind == "text" and ckind != "caption" and meta.get("category") != "caption":
+                    continue
+                text = str(getattr(clip, "text", "") or meta.get("text") or "").strip()
+                if text:
+                    caps.append({
+                        "text": text,
+                        "start_sec": getattr(clip, "start_sec", 0.0),
+                        "duration_sec": getattr(clip, "duration_sec", 0.0),
+                    })
+    scenes: list[dict[str, Any]] = []
+    for idx, cap in enumerate(caps):
+        start, end, text = _caption_bounds(cap)
+        if not text:
+            continue
+        scenes.append({
+            "scene_id": f"s{idx + 1}",
+            "title": text[:24] or f"场景{idx + 1}",
+            "description": text,
+            "voiceover_script": text,
+            "duration_sec": round(max(0.2, end - start), 3),
+            "keywords": [],
+        })
+    if scenes:
+        return scenes
+    if audio_tl is not None:
+        for track in audio_tl.tracks:
+            if _kind_value(track.kind) != "audio":
+                continue
+            for clip in track.clips:
+                meta = getattr(clip, "metadata", {}) or {}
+                if meta.get("bgm"):
+                    continue
+                text = str(getattr(clip, "text", "") or meta.get("text") or "").strip() or f"口播 {len(scenes) + 1}"
+                scenes.append({
+                    "scene_id": f"s{len(scenes) + 1}",
+                    "title": text[:24],
+                    "description": text,
+                    "voiceover_script": text,
+                    "duration_sec": round(max(0.2, float(getattr(clip, "duration_sec", 0) or 1.0)), 3),
+                    "keywords": [],
+                })
+    if not scenes and audio_tl is not None:
+        try:
+            tdur = float(audio_tl.total_duration_sec or audio_tl.duration_sec or 0.0)
+        except Exception:  # noqa: BLE001
+            tdur = 0.0
+        if tdur > 0:
+            scenes.append({
+                "scene_id": "s1",
+                "title": str(getattr(context, "topic", "") or "口播")[:24],
+                "description": str(getattr(context, "topic", "") or ""),
+                "voiceover_script": "",
+                "duration_sec": round(tdur, 3),
+                "keywords": [],
+            })
+    return scenes
+
+
+def _apply_audio_first_resources(
+    timeline: Timeline,
+    *,
+    audio_tl: Timeline | None,
+    captions: list[dict[str, Any]],
+    caption_track: Track,
+    audio_track: Track,
+) -> Timeline:
+    """把黑板 audio_timeline/captions 合入剪辑时间线：严格音画锚定并保留配音轨。"""
+    cap_source = [c for c in (captions or []) if isinstance(c, dict)]
+    if not cap_source and audio_tl is not None:
+        for track in audio_tl.tracks:
+            tkind = _kind_value(track.kind)
+            if tkind not in ("caption", "text"):
+                continue
+            for clip in track.clips:
+                meta = getattr(clip, "metadata", {}) or {}
+                ckind = _kind_value(getattr(clip, "kind", ""))
+                if tkind == "text" and ckind != "caption" and meta.get("category") != "caption":
+                    continue
+                text = str(getattr(clip, "text", "") or meta.get("text") or "").strip()
+                if not text:
+                    continue
+                start = float(getattr(clip, "start_sec", 0.0) or 0.0)
+                dur = float(getattr(clip, "duration_sec", 0.0) or 0.0)
+                cap_source.append({
+                    "text": text,
+                    "start_sec": start,
+                    "end_sec": start + dur,
+                    "duration_sec": dur,
+                    "words": meta.get("words") or [],
+                    "dubbing": meta.get("dubbing"),
+                    "voice_id": meta.get("voice_id", ""),
+                })
+    if cap_source:
+        new_caps: list[Clip] = []
+        for idx, cap in enumerate(cap_source):
+            start, end, text = _caption_bounds(cap)
+            if not text:
+                continue
+            meta_in = cap.get("metadata") if isinstance(cap.get("metadata"), dict) else {}
+            new_caps.append(Clip(
+                id=str(cap.get("id") or f"cc_audio_{idx}"),
+                kind=ClipKind.CAPTION,
+                asset_id="",
+                track_id=caption_track.id,
+                start_sec=round(start, 3),
+                duration_sec=round(max(0.05, end - start), 3),
+                text=text[:200],
+                font="sans-serif",
+                stroke_width=2.0,
+                stroke_color="#000000",
+                shadow_x=1.0,
+                shadow_y=1.0,
+                shadow_color="#80000000",
+                metadata={
+                    **meta_in,
+                    "category": "caption",
+                    "position": "bottom",
+                    "renderer": "ass",
+                    "source": "audio_first",
+                    "words": list(cap.get("words") or meta_in.get("words") or []),
+                    "dubbing": bool(cap.get("dubbing") or meta_in.get("dubbing")),
+                    "voice_id": str(cap.get("voice_id") or meta_in.get("voice_id") or ""),
+                },
+            ))
+        if new_caps:
+            new_caps.sort(key=lambda c: c.start_sec)
+            caption_track.clips = new_caps
+
+    if audio_tl is not None:
+        audio_tracks = [
+            t for t in audio_tl.tracks
+            if _kind_value(t.kind) == "audio"
+            and any(not (getattr(c, "metadata", {}) or {}).get("bgm") for c in t.clips)
+        ]
+        if audio_tracks:
+            non_audio_tracks = [
+                t for t in timeline.tracks
+                if not (_kind_value(t.kind) == "audio" and (t.id == audio_track.id))
+            ]
+            # 若存在双语音占位/旧轨，整体替换为黑板 audio_timeline 的配音轨
+            non_audio_tracks = [t for t in non_audio_tracks if _kind_value(t.kind) != "audio"]
+            copied_tracks: list[Track] = []
+            for src in audio_tracks:
+                copied = src.model_copy(deep=True)
+                for clip in copied.clips:
+                    clip.track_id = copied.id
+                copied_tracks.append(copied)
+            timeline.tracks = non_audio_tracks + copied_tracks
+            for idx, track in enumerate(timeline.tracks):
+                track.index = idx
+
+    try:
+        total = max(
+            float(timeline.total_duration_sec or 0.0),
+            float(timeline.duration_sec or 0.0),
+            float(audio_tl.total_duration_sec or audio_tl.duration_sec or 0.0) if audio_tl is not None else 0.0,
+        )
+    except Exception:  # noqa: BLE001
+        total = float(timeline.duration_sec or 0.0)
+    timeline.duration_sec = round(total, 3)
+    timeline.metadata["narration_anchored"] = True
+    timeline.metadata["no_xfade"] = True
+    if audio_tl is not None:
+        timeline.metadata["audio_first"] = True
+    if cap_source:
+        timeline.metadata["audio_first_captions"] = len(cap_source)
+    return timeline
 
 
 class EditAgent(BaseAgent[EditInput, EditOutput]):
@@ -344,6 +555,25 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             # 1. 解析输入
             scenes = input_data.script_skeleton.get("scenes", [])
             candidate_clips = input_data.candidate_clips or []
+            # M2-B5 软编排：解析黑板 audio_timeline / captions（audio-first 双向支持）
+            audio_tl = input_data.audio_timeline
+            input_captions = [c for c in (input_data.captions or []) if isinstance(c, dict)]
+            _extra = getattr(context, "extra_params", {}) or {}
+            if audio_tl is None and isinstance(_extra.get("audio_timeline"), (Timeline, dict)):
+                try:
+                    audio_tl = (
+                        _extra["audio_timeline"]
+                        if isinstance(_extra["audio_timeline"], Timeline)
+                        else Timeline.model_validate(_extra["audio_timeline"])
+                    )
+                except Exception:  # noqa: BLE001
+                    audio_tl = None
+            if not input_captions and isinstance(_extra.get("captions"), list):
+                input_captions = [c for c in _extra["captions"] if isinstance(c, dict)]
+            _audio_first = audio_tl is not None or bool(input_captions)
+            _full_animation_mode = str(_extra.get("mode") or "").lower() == "full_animation"
+            if not scenes and _audio_first:
+                scenes = _scenes_from_audio_resources(audio_tl, input_captions, context)
             # 全局口播文案（配音驱动字幕的 fallback 源）：extra_params.script_text（requirements 完整文案）
             # → script_skeleton.voiceover → creative_brief 文案 → 场景拼接
             _sk = input_data.script_skeleton or {}
@@ -532,6 +762,15 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 s.get("duration_sec", base_shot_sec) for s in scenes
             )
             audio_dur = context.extra_params.get("audio_duration_sec", 0) or 0
+            if audio_tl is not None:
+                try:
+                    tl_dur = float(audio_tl.total_duration_sec or audio_tl.duration_sec or 0.0 or 0.0)
+                except Exception:  # noqa: BLE001
+                    tl_dur = 0.0
+                audio_dur = max(float(audio_dur or 0.0), tl_dur)
+            if input_captions:
+                cap_end = max((_caption_bounds(c)[1] for c in input_captions), default=0.0)
+                audio_dur = max(float(audio_dur or 0.0), cap_end)
             target_duration = float(audio_dur) if audio_dur > 0 else total_scene_duration
             try:
                 plan = input_data.production_plan or {}
@@ -742,6 +981,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             # 轨道装配在下方按场景顺序串行执行，保证时间线顺序与串行版完全一致。
             scene_concurrency = max(1, int(getattr(settings, "material_concurrency", 6)))
             scene_sem = asyncio.Semaphore(scene_concurrency)
+            _pure_skeleton = _full_animation_mode or (_audio_first and not candidate_clips)
             planned_trims = await self._prefetch_first_trims(
                 scenes, candidate_clips,
                 duration_scale=duration_scale, base_shot_sec=base_shot_sec,
@@ -750,6 +990,15 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             async def _process_one(i: int, scene: dict[str, Any]) -> list[dict[str, Any]]:
                 async with scene_sem:
                     scene_duration = scene.get("duration_sec", base_shot_sec) * duration_scale
+                    if _pure_skeleton:
+                        return [{
+                            "seg_dur": scene_duration,
+                            "processed_path": "",
+                            "asset": None,
+                            "is_pip": False,
+                            "placeholder_note": "",
+                            "skeleton_only": True,
+                        }]
                     try:
                         return await self._process_scene_units(
                             i, scene,
@@ -826,7 +1075,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             # 前移 0.4s/次**（42 个切点 = 16.8s 漂移）：配音和字幕按绝对时间铺，
             # 视频却缩短，渲出来音画不同步、末尾还少 17 秒画面。所以锚定配音时
             # 一律硬切（知识区本来就是"硬切为主"的风格）。
-            _narration_anchored = self._is_narration_anchored(context)
+            _narration_anchored = self._is_narration_anchored(context) or _audio_first
             if _narration_anchored:
                 notes.append("配音锚定：切点一律硬切（避免转场侵蚀造成音画漂移）")
 
@@ -847,6 +1096,10 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 scene_total_dur = sum(u["seg_dur"] for u in units)
                 for ui, unit in enumerate(units):
                     seg_dur = unit["seg_dur"]
+                    if unit.get("skeleton_only"):
+                        # 纯动画/纯口播原片骨架：不生成视频片段（后续由 animation 阶段填充）
+                        current_time += seg_dur
+                        continue
 
                     # 添加视频 clip（注入场景描述供 Animation Agent 检测 【文字动画】/【逻辑动画】 标记）
                     vid_clip = self._make_clip(
@@ -1086,6 +1339,14 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 timeline.metadata["narration_anchored"] = True
                 timeline.metadata["no_xfade"] = True
             timeline.duration_sec = timeline.total_duration_sec
+            if audio_tl is not None or input_captions:
+                timeline = _apply_audio_first_resources(
+                    timeline,
+                    audio_tl=audio_tl,
+                    captions=input_captions,
+                    caption_track=caption_track,
+                    audio_track=audio_track,
+                )
 
             # 轮 83（知识区门槛）：跨镜头色彩统一——按时间线平均亮度把每个
             # 视频片段的 fx_brightness 钳制到 [0.8, 1.25]，消除多源素材拼接
@@ -1155,7 +1416,8 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             _gate_problems = _edit_gate_problems(
                 timeline,
                 target_sec=float(context.extra_params.get("audio_duration_sec", 0) or 0),
-                has_audio=self._is_narration_anchored(context),
+                has_audio=self._is_narration_anchored(context) or _audio_first,
+                require_video=not _pure_skeleton,
             )
             if _gate_problems:
                 from clipwright.services.degradation import note_degradation
