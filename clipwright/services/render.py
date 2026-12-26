@@ -1062,8 +1062,10 @@ def _is_valid_video(path: str | Path, min_bytes: int = 1024,
     """ffmpeg 输出有效性：存在且非空（ffmpeg -y 失败也会留下 0 字节占位文件，
     仅检查 exists() 会把失败误判为成功，导致最终导出空视频）。
 
-    require_streams=True 时再经 ffprobe 校验时长 ≥1s 且含视频流——用于拼接/
-    转场/混音等关键产物，防止单帧残片被回退链判为有效而静默丢内容。
+    require_streams=True 时再经 ffprobe 校验有效时长（拒绝单帧碎片）且含视频流——
+    用于拼接/转场/合成/混音等关键产物，防止单帧残片被回退链判为有效而静默丢内容。
+    注：无损 NUT 中间件会按「帧数-1」报告 format.duration（如 10fps×1.0s → 0.9s），
+    因此阈值不能固定为 1.0s，否则合法短片会被误判为无效并触发递归降级。
     """
     try:
         p = Path(path)
@@ -1074,7 +1076,7 @@ def _is_valid_video(path: str | Path, min_bytes: int = 1024,
     if not require_streams:
         return True
     try:
-        if _get_actual_duration(str(p)) < 1.0:
+        if _get_actual_duration(str(p)) < 0.25:
             return False
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v", "-of", "json",
