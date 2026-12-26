@@ -184,6 +184,27 @@ async def preview_html(mg_def: dict | None = None, params: dict | None = None,
     }
 
 
+def _aligned_backgrounds(items: list, times: list[float]) -> list[str | None]:
+    """Select matching frames in local animation time and retain missing positions."""
+    def path_of(item: Any) -> str | None:
+        path = item.get("path") if isinstance(item, dict) else item
+        return str(path) if path else None
+
+    if not items:
+        return [None] * len(times)
+    if len(items) == 1:
+        return [path_of(items[0])] * len(times)
+    timed = []
+    for item in items:
+        if isinstance(item, dict):
+            local_time = item.get("time_sec", item.get("time"))
+            if isinstance(local_time, (int, float)) and path_of(item):
+                timed.append((float(local_time), path_of(item)))
+    if timed and (len(timed) == len(items) or all(isinstance(item, dict) for item in items)):
+        return [min(timed, key=lambda sample: (abs(sample[0] - t), sample[0]))[1] for t in times]
+    return [path_of(items[index]) if index < len(items) else None for index in range(len(times))]
+
+
 async def capture_preview_frames(html_path: str = "", times: list[float] | None = None,
                                  background: str = "#111111",
                                  duration_sec: float | None = None,
@@ -197,12 +218,23 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
                                  background_frames: list | None = None,
                                  bg_frames: list | None = None,
                                  background_video: str = "",
+                                 background_start_sec: float = 0.0,
+                                 background_end_sec: float | None = None,
+                                 background_required: bool = False,
+                                 fps: float = 30.0,
                                  composite: bool = False,
                                  **_: Any) -> dict[str, Any]:
     import asyncio
+    import math
     import re
-    from clipwright.animation.agentic.frames import capture_frames
+    import tempfile
     from pathlib import Path
+
+    from PIL import Image
+
+    from clipwright.animation.agentic.frames import (
+        capture_frames, composite_overlay_frames, extract_video_frames, times_from_progress,
+    )
 
     hp = Path(html_path) if html_path else None
     if hp is None or not html_path or not hp.is_file():
@@ -238,99 +270,91 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
         mh = re.search(r'data-height=["\'](\d+)["\']', html_text)
         eff_h = int(mh.group(1)) if mh else 1080
 
-    if times is None:
-        resolved_times = [min(dur, round(p * dur, 4)) for p in (0.0, 0.25, 0.5, 0.75, 1.0)]
+    raw_times = []
+    for item in times or []:
+        try:
+            value = float(item)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            raw_times.append(value)
+    if not raw_times:
+        resolved_times = times_from_progress(dur)
+    elif times_are_progress is True or (times_are_progress is None and all(0.0 <= t <= 1.0 for t in raw_times)):
+        resolved_times = times_from_progress(dur, raw_times)
     else:
-        raw_t: list[float] = []
-        for item in times:
-            try:
-                raw_t.append(float(item))
-            except (TypeError, ValueError):
-                continue
-        if not raw_t:
-            resolved_times = [min(dur, round(p * dur, 4)) for p in (0.0, 0.25, 0.5, 0.75, 1.0)]
-        else:
-            is_prog = (
-                times_are_progress is True
-                or (times_are_progress is None and all(0.0 <= t <= 1.0 for t in raw_t))
-            )
-            if is_prog:
-                resolved_times = [min(dur, max(0.0, round(t * dur, 4))) for t in raw_t]
-            else:
-                resolved_times = [min(dur, max(0.0, t)) for t in raw_t]
+        resolved_times = [min(dur, max(0.0, t)) for t in raw_times]
 
-    frames = await asyncio.to_thread(
-        capture_frames,
-        hp,
-        resolved_times,
-        Path(out_dir) if out_dir else None,
-        background,
-        width=eff_w,
-        height=eff_h,
+    base = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="frames-", dir=hp.parent))
+    geometry: list[dict[str, Any]] = []
+    try:
+        frames = await asyncio.to_thread(
+            capture_frames, hp, resolved_times, base, None, width=eff_w, height=eff_h, evidence=geometry,
+        )
+    except Exception as exc:
+        return {"success": False, "frames": [], "evidence_status": "unavailable", "error": str(exc)[:500]}
+    if len(frames) != len(resolved_times):
+        return {"success": False, "frames": [], "evidence_status": "unavailable", "error": "抽帧数量不足"}
+
+    raw_bg = background_paths if background_paths is not None else (
+        background_frames if background_frames is not None else bg_frames
     )
-    result: dict[str, Any] = {
-        "success": True,
-        "frames": [str(f) for f in frames],
+    bg_video = background_video or (str((mg_def or {}).get("background_video") or "") if composite else "")
+    if raw_bg:
+        background_slots = _aligned_backgrounds(list(raw_bg), resolved_times)
+    elif bg_video:
+        # The source video window is half-open. At animation 100%, sample its last displayable frame.
+        bg_start = float(background_start_sec)
+        bg_end = float(background_end_sec) if background_end_sec is not None else bg_start + dur
+        last = max(bg_start, bg_end - 1 / max(1.0, float(fps or 30.0)))
+        source_times = [min(last, bg_start + t) for t in resolved_times]
+        extracted = await asyncio.to_thread(
+            extract_video_frames, bg_video, source_times, base / "source", keep_slots=True,
+        )
+        background_slots = [str(path) if path is not None else None for path in extracted]
+    else:
+        background_slots = [None] * len(resolved_times)
+
+    def usable(path: str | None) -> bool:
+        if not path:
+            return False
+        try:
+            with Image.open(path) as img:
+                img.verify()
+        except (OSError, SyntaxError, ValueError):
+            return False
+        return True
+
+    matte = base / "review_matte.png"
+    try:
+        Image.new("RGBA", (eff_w, eff_h), background).save(matte)
+    except ValueError:
+        Image.new("RGBA", (eff_w, eff_h), "#111111").save(matte)
+    background_slots = [path if usable(path) else None for path in background_slots]
+    aligned = [path or str(matte) for path in background_slots]
+    display = await asyncio.to_thread(composite_overlay_frames, aligned, frames, base / "composited",
+                                      width=eff_w, height=eff_h)
+    backing = [str(path) for path in display]
+    if geometry and any(item["backing_path"] != str(frame) for item, frame in zip(geometry, frames)):
+        backing = [str(path) for path in await asyncio.to_thread(
+            composite_overlay_frames, aligned, [item["backing_path"] for item in geometry], base / "backing",
+            width=eff_w, height=eff_h,
+        )]
+    missing_background = (background_required or bool(raw_bg) or bool(bg_video)) and not all(background_slots)
+    return {
+        "success": len(display) == len(frames),
+        "frames": [str(path) for path in display],
+        "raw_frames": [str(path) for path in frames],
+        "background_frames": background_slots,
+        "backing_frames": backing,
+        "geometry": geometry,
+        "composited": any(background_slots),
+        "evidence_status": "incomplete_background" if missing_background else "complete",
         "times": resolved_times,
         "width": eff_w,
         "height": eff_h,
         "duration_sec": dur,
     }
-    # 真实背景合成：背景帧列表（优先按 time 对齐）或背景视频按 0/25/50/75/100% 抽帧后 alpha 合成
-    if frames:
-        raw_bg = (
-            background_paths
-            if background_paths is not None
-            else (background_frames if background_frames is not None else bg_frames)
-        )
-        bg_list: list[str] = []
-        if raw_bg:
-            items = list(raw_bg) if isinstance(raw_bg, (list, tuple)) else [raw_bg]
-            dict_items = [
-                it for it in items
-                if isinstance(it, dict) and isinstance(it.get("time"), (int, float))
-            ]
-            for idx, t in enumerate(resolved_times):
-                if len(items) == 1:
-                    pick = items[0]
-                elif len(dict_items) == len(items):
-                    pick = min(dict_items, key=lambda it: abs(float(it["time"]) - float(t)))
-                else:
-                    pick = items[min(idx, len(items) - 1)]
-                p = pick.get("path") if isinstance(pick, dict) else pick
-                if p:
-                    bg_list.append(str(p))
-        elif background_video or (composite and str((mg_def or {}).get("background_video") or "")):
-            import tempfile
-            from clipwright.animation.agentic.frames import extract_video_frames
-
-            bg_video = background_video or str((mg_def or {}).get("background_video") or "")
-            bg_dir = Path(tempfile.mkdtemp(prefix="cw_capture_bg_"))
-            extracted = await asyncio.to_thread(
-                extract_video_frames, bg_video, resolved_times, bg_dir
-            )
-            bg_list = [str(p) for p in extracted]
-        if bg_list:
-            from clipwright.animation.agentic.frames import composite_overlay_frames
-
-            comp_dir = (
-                Path(out_dir) / "composited"
-                if out_dir
-                else Path(frames[0]).parent / "composited"
-            )
-            comp_paths = await asyncio.to_thread(
-                composite_overlay_frames,
-                bg_list,
-                frames,
-                comp_dir,
-                width=eff_w,
-                height=eff_h,
-            )
-            if comp_paths:
-                result["raw_frames"] = [str(f) for f in frames]
-                result["frames"] = [str(p) for p in comp_paths]
-                result["composited"] = True
-    return result
 
 
 async def inspect_frames(frames: list[str] | None = None, brief: str = "", **_: Any) -> dict[str, Any]:
