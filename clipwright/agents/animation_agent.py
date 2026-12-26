@@ -2061,6 +2061,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         logger.info("AnimationAgent 开始 pipeline=%s", context.pipeline_id[:12])
         self._pid = context.pipeline_id
         self._composition_context = {}
+        self._active_timeline = None
         self._background_context = dict(getattr(input_data, "background_context", {}) or {})
         self._retry_clip_ids = {str(x) for x in (getattr(input_data, "retry_clip_ids", None) or [])}
         _extra_ctx = dict(getattr(context, "extra_params", None) or {})
@@ -2133,6 +2134,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             self._tl_width = getattr(timeline, "width", 0) or 1920
             self._tl_height = getattr(timeline, "height", 0) or 1080
             self._tl_fps = getattr(timeline, "fps", 0) or 30.0
+            self._active_timeline = timeline
             self._timeline_meta = dict(getattr(timeline, "metadata", None) or {})
             self._no_xfade = self._compute_no_xfade(timeline, context)
             # M4/B4.7：口播节拍 + 字幕带 + 人物安全区上下文（纯动画/口播共用）
@@ -4082,6 +4084,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             default_args["review_only"] = bool(seed_mg is not None)
             if getattr(self, "_ctx_task_id", ""):
                 default_args["task_id"] = str(self._ctx_task_id)
+            if getattr(self, "_active_timeline", None) is not None:
+                default_args["timeline"] = self._active_timeline
             _root_str = str(getattr(self, "_ws_root", "") or getattr(self, "_workspace_root", "") or "")
             _preview_base = (
                 Path(_root_str) / ".clipwright_cache" / "animation_preview"
