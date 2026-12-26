@@ -67,6 +67,181 @@ def _scenes_table(plan_md: str, limit: int) -> str:
     return plan_md[:limit]
 
 
+def _latest_subject_cache(root: Path | None) -> dict[str, Any] | None:
+    """读取工作区最近一次 frame_subject_detect 缓存（若有），供 Harness 上下文复用。"""
+    if root is None:
+        return None
+    cache_dir = root / ".clipwright_cache" / "subject_detector"
+    if not cache_dir.is_dir():
+        return None
+    try:
+        files = sorted(
+            (p for p in cache_dir.glob("*.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    for path in files[:8]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict) and "subject_anchor" in data:
+            return data
+    return None
+
+
+def _composition_context_digest(
+    task: Any, root: Path | None
+) -> tuple[str, dict[str, Any] | None]:
+    """M4：把口播节拍 / 字幕带 / 人物安全区注入 Harness 主 Agent 上下文。"""
+    try:
+        request = getattr(task, "request", task)
+        extra = dict(getattr(request, "extra", {}) or {})
+    except Exception:  # noqa: BLE001
+        return "", None
+
+    timeline: Any = None
+    subject: dict[str, Any] | None = None
+    try:
+        from clipwright.services import task_blackboard as bb
+
+        board = bb.get(str(getattr(task, "id", "") or ""))
+        if isinstance(board, dict):
+            timeline = board.get("final_timeline") or board.get("timeline")
+            subject = (
+                board.get("composition_context")
+                or board.get("subject_detection")
+                or board.get("frame_subject_detect")
+                or board.get("subject_detect")
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    if timeline is None and isinstance(extra.get("timeline"), dict):
+        timeline = extra.get("timeline")
+    if subject is None:
+        subject = (
+            extra.get("composition_context")
+            or extra.get("subject_detection")
+            or extra.get("frame_subject_detect")
+            or extra.get("subject_detect")
+            or extra.get("speech_context")
+        )
+    if not isinstance(subject, dict):
+        subject = None
+
+    # timeline.metadata.composition_context 也可以携带上一次 AnimationAgent 的装配结果
+    if timeline is not None and subject is None:
+        meta = getattr(timeline, "metadata", None)
+        if isinstance(meta, dict):
+            cand = meta.get("composition_context") or meta.get("subject_detection")
+            if isinstance(cand, dict):
+                subject = cand
+
+    speech: dict[str, Any] = {}
+    if timeline is not None:
+        try:
+            from clipwright.animation.speech_beats import extract_speech_context
+
+            speech = extract_speech_context(timeline)
+        except Exception as exc:  # noqa: BLE001 — 上下文辅助失败不阻断装载
+            logger.debug("context_loader: speech context 提取失败: %s", exc)
+            speech = {}
+    if not subject:
+        subject = _latest_subject_cache(root)
+    if not speech and isinstance(subject, dict) and isinstance(subject.get("speech_beats"), list):
+        band = subject.get("caption_band") if isinstance(subject.get("caption_band"), dict) else {}
+        beats = list(subject.get("speech_beats") or [])
+        speech = {
+            "beats": beats,
+            "caption_band": band,
+            "speech_beat_count": len(beats),
+            "emphasis_beat_count": sum(1 for b in beats if isinstance(b, dict) and b.get("emphasis")),
+            "beats_per_sec": 0.0,
+        }
+    band = speech.get("caption_band") if isinstance(speech.get("caption_band"), dict) else {}
+    beats = list(speech.get("beats") or speech.get("triggers") or [])
+    subject_dict = subject if isinstance(subject, dict) else {}
+    subject_core = (
+        subject_dict.get("subject_detection")
+        if isinstance(subject_dict.get("subject_detection"), dict)
+        else subject_dict
+    )
+    anchor = str(
+        subject_core.get("subject_anchor")
+        or subject_dict.get("subject_anchor")
+        or "none"
+    )
+    avoid = (
+        subject_dict.get("recommended_avoid_boxes")
+        or subject_core.get("recommended_avoid_boxes")
+        or []
+    )
+    safe_zones = (
+        subject_dict.get("safe_zones")
+        or subject_core.get("safe_zones")
+        or {}
+    )
+    has_caption = bool(band.get("present") or band.get("height_px"))
+    has_subject = bool(
+        avoid
+        or (isinstance(subject_core, dict) and subject_core.get("available"))
+        or anchor not in ("", "none")
+        or (isinstance(safe_zones, dict) and bool(safe_zones))
+    )
+    if not beats and not has_caption and not has_subject:
+        return "", None
+
+    lines: list[str] = []
+    if has_caption:
+        lines.append(
+            f"- 动态字幕带 caption_band: y={band.get('y')}, height={band.get('height')}, "
+            f"height_px={band.get('height_px')}（所有动画与人物构图不得遮挡）"
+        )
+    else:
+        lines.append("- 动态字幕带 caption_band: 当前无字幕轨（如后续生成需预留底部安全区）")
+    lines.append(
+        f"- 口播词级节拍 speech_beats: 共 {len(beats)} 个（强调 {speech.get('emphasis_beat_count', 0)} 个，"
+        f"密度 {speech.get('beats_per_sec', 0.0)}/s）"
+    )
+    for beat in beats[:12]:
+        if not isinstance(beat, dict):
+            continue
+        mark = "强调" if beat.get("emphasis") else "常规"
+        at = beat.get("trigger_sec", beat.get("time_sec", 0.0))
+        lines.append(f"  - [{at}s] ({mark}) {str(beat.get('text') or '')[:40]}")
+    if has_subject:
+        lines.append(
+            f"- 人物位置/锚点 subject_anchor={anchor}；"
+            f"推荐避让框 recommended_avoid_boxes={json.dumps(avoid[:8], ensure_ascii=False)[:500]}"
+        )
+        if safe_zones:
+            lines.append(
+                "- 安全区 safe_zones=" + json.dumps(safe_zones, ensure_ascii=False)[:350]
+            )
+    else:
+        lines.append(
+            "- 人物位置/安全区：尚未检测；口播/实拍构图前可按需调用语义能力 "
+            "`frame_subject_detect` 获取 subject_anchor、safe_zones 与 recommended_avoid_boxes"
+        )
+    lines.append(
+        "- 自主构图（禁止写死分屏条件）：综合人物位置 + 口播要点密度 + 视觉风格，"
+        "自主决定侧栏伴随、人物平滑侧移分屏（set_clip_framing 设置平滑 framing_keyframes）、"
+        "肩部轻量浮窗或短时全屏动画切出；必须避让人物安全区与底部字幕带。"
+    )
+    text = "\n".join(lines)[:2400]
+    src = {
+        "name": "composition_context",
+        "bytes": len(text),
+        "missing": False,
+        "speech_beats": len(beats),
+        "caption_band": has_caption,
+        "subject_available": has_subject,
+    }
+    return text, src
+
+
 def load(task: Any, *, failure: dict[str, Any] | None = None,
          budget_note: str = "") -> dict[str, Any]:
     """装载上下文；返回 `{text, sources, trimmed, bytes}`。"""
@@ -150,6 +325,13 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
             "count": bp_skills_count,
             "missing": False,
         })
+
+    # ①0a2d M4：口播词级节拍 / 动态字幕带 / frame_subject_detect 安全区（自主构图依据）
+    comp_txt, comp_src = _composition_context_digest(task, root)
+    if comp_txt:
+        parts.append(("composition", "## 口播节拍与自主构图上下文（M4）\n" + comp_txt, 2))
+        if comp_src:
+            sources.append(comp_src)
 
     # ①0b 会话对话 + 上一轮执行轨迹（工具 / 技能 / 子 agent）
     conv_txt, run_txt, sess_sources = _session_digest(task)
