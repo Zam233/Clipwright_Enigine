@@ -377,7 +377,7 @@ class HyperframesRenderer:
         timeout: float = 20.0,
         run_cmd=None,
     ) -> bytes | None:
-        """单帧 PNG：Hyperframes snapshot（与成片同渲染器，供精确抽帧核对）。
+        """单帧 PNG：优先复用常驻 Chromium 池，失败回退 Hyperframes snapshot。
 
         不执行模型 mg_html；调用方只传已由 MGRenderer 生成的 HTML。
         """
@@ -388,8 +388,33 @@ class HyperframesRenderer:
             return None
         work = _Path(out_dir) / f"mg_png_{_uuid.uuid4().hex[:8]}"
         work.mkdir(parents=True, exist_ok=True)
-        (work / "index.html").write_text(html, encoding="utf-8")
+        html_file = work / "index.html"
+        html_file.write_text(html, encoding="utf-8")
         png_dir = work / "snapshots"
+        png_dir.mkdir(parents=True, exist_ok=True)
+
+        # 常驻浏览器池优先：同一 Chromium 进程复用，避免每次 snapshot 冷启动。
+        if run_cmd is None and not HyperframesRenderer._pool_disabled():
+            try:
+                from clipwright.animation.browser_pool import BrowserRenderPool
+
+                if BrowserRenderPool.is_available():
+                    meta = HyperframesRenderer._parse_html_render_meta(html)
+                    pool = HyperframesRenderer.get_browser_pool()
+                    frames = await pool.capture_frames(
+                        html_file,
+                        [max(0.0, float(time_sec))],
+                        width=int(meta.get("width") or 1920),
+                        height=int(meta.get("height") or 1080),
+                        out_dir=png_dir,
+                        transparent=True,
+                        timeout=float(timeout or 20.0),
+                    )
+                    if frames and _Path(frames[0]).is_file():
+                        return _Path(frames[0]).read_bytes()
+            except Exception as exc:  # noqa: BLE001 — 池失败回退既有 CLI 路径
+                logger.debug("HyperframesRenderer: 常驻池单帧失败，回退 snapshot: %s", exc)
+
         cmd = HyperframesRenderer._cli_cmd(
             "snapshot", str(work),
             "--at", f"{max(0.0, float(time_sec)):.3f}",
@@ -424,6 +449,143 @@ class HyperframesRenderer:
             _shutil.rmtree(work, ignore_errors=True)
 
     @staticmethod
+    def _pool_disabled() -> bool:
+        return (os.environ.get("CLIPWRIGHT_HF_DISABLE_POOL") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+
+    @staticmethod
+    def _parse_html_render_meta(html: str) -> dict[str, Any]:
+        """从合成 HTML 的 data-width/height/fps/duration 属性解析渲染元数据。"""
+        meta: dict[str, Any] = {}
+        if not html:
+            return meta
+        for key, pat in (
+            ("width", r'data-width\s*=\s*["\'](\d+(?:\.\d+)?)["\']'),
+            ("height", r'data-height\s*=\s*["\'](\d+(?:\.\d+)?)["\']'),
+        ):
+            m = re.search(pat, html, re.IGNORECASE)
+            if m:
+                try:
+                    meta[key] = int(round(float(m.group(1))))
+                except (TypeError, ValueError):
+                    pass
+        m = re.search(r'data-fps\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
+        if m:
+            raw = m.group(1).strip()
+            try:
+                if "/" in raw:
+                    num, den = raw.split("/", 1)
+                    meta["fps"] = float(num) / max(1e-9, float(den))
+                else:
+                    meta["fps"] = float(raw)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        m = re.search(r'data-duration\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
+        if m:
+            try:
+                dur = float(m.group(1))
+                if dur > 0:
+                    meta["duration"] = dur
+            except (TypeError, ValueError):
+                pass
+        return meta
+
+    @staticmethod
+    def get_browser_pool():
+        """返回进程级常驻 Chromium 池（懒创建，供 MG/overlay 渲染复用）。"""
+        from clipwright.animation.browser_pool import get_shared_pool
+
+        return get_shared_pool()
+
+    @staticmethod
+    def _get_browser_pool():
+        return HyperframesRenderer.get_browser_pool()
+
+    @staticmethod
+    async def render_with_pool(
+        html: str,
+        out_dir: str | Path,
+        mov_path: str | Path,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        fps: float | None = None,
+        duration_sec: float | None = None,
+        timeout: float = 120.0,
+        transparent: bool = True,
+        pool: Any | None = None,
+        validate=None,
+        codec: str = "",
+    ) -> str | None:
+        """用常驻 Chromium 池逐帧截图并编码带 alpha 的 MOV（失败返回 None 供回退 CLI）。"""
+        import uuid as _uuid
+        from pathlib import Path as _Path
+
+        if not html:
+            return None
+        if pool is None:
+            pool = HyperframesRenderer.get_browser_pool()
+        if pool is None:
+            return None
+        try:
+            avail = getattr(pool, "is_available", None)
+            if callable(avail) and not avail():
+                return None
+        except Exception:
+            return None
+
+        meta = HyperframesRenderer._parse_html_render_meta(html)
+        eff_w = int(width if width is not None else (meta.get("width") or 1920))
+        eff_h = int(height if height is not None else (meta.get("height") or 1080))
+        eff_fps = float(fps if fps is not None else (meta.get("fps") or 30.0))
+        if eff_fps <= 0:
+            eff_fps = 30.0
+        eff_dur = duration_sec if duration_sec is not None else meta.get("duration")
+        if eff_dur is None or float(eff_dur) <= 0:
+            eff_dur = 3.0
+        eff_dur = float(eff_dur)
+        n_frames = max(1, int(round(eff_dur * eff_fps)))
+        times = [i / eff_fps for i in range(n_frames)]
+
+        work = _Path(out_dir) / f"_pool_{_uuid.uuid4().hex[:8]}"
+        frames_dir = work / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            html_file = work / "index.html"
+            html_file.write_text(html, encoding="utf-8")
+            frames = await pool.capture_frames(
+                html_file,
+                times,
+                width=eff_w,
+                height=eff_h,
+                out_dir=frames_dir,
+                transparent=transparent,
+                timeout=float(timeout or 120.0),
+            )
+            if not frames:
+                return None
+            from clipwright.animation.mg_fastpath import encode_frames
+
+            encoded = encode_frames(
+                frames, mov_path, eff_fps, codec=codec,
+                timeout=min(float(timeout or 120.0) * 2.0, 600.0),
+            )
+            if not encoded:
+                return None
+            ok = validate(str(mov_path)) if validate is not None else _Path(mov_path).is_file()
+            return str(mov_path) if ok else None
+        except Exception as exc:  # noqa: BLE001 — 池渲染失败可回退 CLI
+            logger.warning("HyperframesRenderer: 常驻池渲染失败: %s", exc)
+            return None
+        finally:
+            try:
+                import shutil as _shutil
+                _shutil.rmtree(work, ignore_errors=True)
+            except Exception:
+                pass
+
+    @staticmethod
     async def render_mg_html_to_mov(
         html: str,
         out_dir: str,
@@ -435,6 +597,7 @@ class HyperframesRenderer:
         quality: str | None = None,
         lint_gate: bool = False,
         variables: dict | None = None,
+        use_pool: bool | None = None,
     ) -> str | None:
         """P1-01: 单个 MG HTML → 独立目录 index.html → npx hyperframes render → MOV。
 
@@ -469,6 +632,36 @@ class HyperframesRenderer:
                     "HyperframesRenderer: MG HTML 未通过 lint 门禁: %s", " | ".join(findings[:5])
                 )
                 return None
+
+        # 优先复用常驻 Chromium 池（默认仅在没有外部 run_cmd 注入且无 variables 时启用，
+        # 以保持既有 run_cmd / --variables / 追踪注入语义完全不变）。
+        pool_ok = use_pool is True or (
+            use_pool is None
+            and run_cmd is None
+            and not variables
+            and not HyperframesRenderer._pool_disabled()
+        )
+        if pool_ok:
+            try:
+                from clipwright.animation.browser_pool import BrowserRenderPool
+
+                if BrowserRenderPool.is_available():
+                    meta = HyperframesRenderer._parse_html_render_meta(html)
+                    out = await HyperframesRenderer.render_with_pool(
+                        html,
+                        out_dir,
+                        mov_path,
+                        width=meta.get("width"),
+                        height=meta.get("height"),
+                        fps=float(fps or meta.get("fps") or 30.0),
+                        duration_sec=meta.get("duration"),
+                        timeout=min(float(timeout or 120.0), 300.0),
+                        validate=validate,
+                    )
+                    if out:
+                        return out
+            except Exception as exc:  # noqa: BLE001 — 池失败回退 CLI
+                logger.debug("HyperframesRenderer: 常驻池 MG 渲染失败，回退 CLI: %s", exc)
 
         cmd = HyperframesRenderer._cli_cmd(
             "render", str(mg_dir), "-o", mov_path, "--format", "mov",
@@ -545,9 +738,6 @@ class HyperframesRenderer:
         """将所有 overlay 渲染为透明 MOV。"""
         if not overlays:
             return None
-        if not await HyperframesRenderer.ais_available():
-            logger.warning("HyperframesRenderer: Hyperframes 不可用")
-            return None
 
         html = HyperframesRenderer._build_html(overlays, width, height, fps)
         work_dir = Path(tempfile.mkdtemp(prefix="hf_"))
@@ -555,6 +745,38 @@ class HyperframesRenderer:
             (work_dir / "index.html").write_text(html, encoding="utf-8")
             out = Path(output_path)
             out.parent.mkdir(parents=True, exist_ok=True)
+
+            # 常驻池优先：同一 Chromium 进程复用，避免每个 overlay 批次的冷启动。
+            pool_available = False
+            if not HyperframesRenderer._pool_disabled():
+                try:
+                    from clipwright.animation.browser_pool import BrowserRenderPool
+
+                    pool_available = BrowserRenderPool.is_available()
+                except Exception:
+                    pool_available = False
+            if pool_available:
+                total_dur = max(
+                    (float(o.get("start_sec", 0) or 0) + float(o.get("duration_sec", 3) or 3)
+                     for o in overlays),
+                    default=1.0,
+                )
+                pooled = await HyperframesRenderer.render_with_pool(
+                    html, work_dir, str(out),
+                    width=int(width), height=int(height), fps=float(fps),
+                    duration_sec=max(0.0, total_dur), transparent=True,
+                    timeout=min(300.0, max(30.0, total_dur * 2.0)),
+                )
+                if pooled and out.exists():
+                    logger.info(
+                        "HyperframesRenderer: 常驻池完成 (%s, %.0fKB)",
+                        output_path, out.stat().st_size / 1024,
+                    )
+                    return str(out)
+
+            if not await HyperframesRenderer.ais_available():
+                logger.warning("HyperframesRenderer: Hyperframes 不可用")
+                return None
 
             cmd = HyperframesRenderer._cli_cmd(
                 "render", str(work_dir), "-o", str(out),
