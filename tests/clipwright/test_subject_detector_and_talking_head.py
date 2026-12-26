@@ -1968,13 +1968,14 @@ def test_speech_beats_word_triggers_caption_band_and_empty_tracks() -> None:
     assert band["y"] > 0.5 and band["height"] > 0.0
     assert band["y"] + band["height"] <= 1.0 + 1e-6
     assert band["font_size"] == pytest.approx(44.0)
-    assert band["height_px"] > 44.0
+    expected_scaled_font_px = 44.0 * min(640, 360) / 1080.0
+    assert band["height_px"] > expected_scaled_font_px
 
     speech_ctx = extract_speech_context(tl)
     assert speech_ctx["speech_beat_count"] == len(beats)
     assert speech_ctx["emphasis_beat_count"] >= 1
     assert speech_ctx["caption_band"]["present"] is True
-    assert speech_ctx["caption_height_px"] > 44.0
+    assert speech_ctx["caption_height_px"] > expected_scaled_font_px
 
     tl_anim_words = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=4.0)
     anim_clip = tl_anim_words.tracks[1].clips[0]
@@ -2271,6 +2272,8 @@ async def test_animation_agent_execute_injects_composition_context_into_generati
     monkeypatch.setattr(AnimationAgent, "_prefetch_mg_dynamic", _noop)
     monkeypatch.setattr(AnimationAgent, "_prefetch_typed_mg", _noop)
     monkeypatch.delenv("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", raising=False)
+    # This case asserts context injection; visual review has a dedicated regression test.
+    monkeypatch.setenv("CLIPWRIGHT_ANIMATION_VISUAL_GATE", "0")
     monkeypatch.setattr("clipwright.services.vision.VisionService", _BoomVision)
     monkeypatch.setattr("clipwright.animation.mg.MGGenerator", lambda *a, **k: fake_mg)
 
