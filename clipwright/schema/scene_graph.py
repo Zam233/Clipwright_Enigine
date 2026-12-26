@@ -42,6 +42,25 @@ class BeatTrigger(Spec):
     exit_sec: float | None = Field(default=None, ge=0)
     role: str = ''
     action: str = ''
+    # Compatibility aliases emitted by clipwright.animation.beats.beats_for_duration
+    at_sec: float | None = Field(default=None, ge=0)
+    time_sec: float | None = Field(default=None, ge=0)
+    event: str = ''
+
+    @model_validator(mode='before')
+    @classmethod
+    def _normalize_legacy_beat(cls, data):
+        if isinstance(data, dict):
+            d = dict(data)
+            if d.get('trigger_sec') is None:
+                for key in ('time_sec', 'at_sec'):
+                    if d.get(key) is not None:
+                        d['trigger_sec'] = d[key]
+                        break
+            if not d.get('role') and d.get('event'):
+                d['role'] = str(d['event'])
+            return d
+        return data
 
 
 class MotionPreset(Spec):
