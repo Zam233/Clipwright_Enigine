@@ -689,6 +689,7 @@ class FrameContextSampleTool(BaseTool):
             )
             out_root.mkdir(parents=True, exist_ok=True)
             frames = [vp]
+            frame_times = [0.0]
         else:
             out_root = (
                 Path(out_dir)
@@ -698,11 +699,13 @@ class FrameContextSampleTool(BaseTool):
             frame_dir = out_root / "frames"
             frame_dir.mkdir(parents=True, exist_ok=True)
             frames = []
+            frame_times = []
             for idx, t in enumerate(sample_times):
                 target = frame_dir / f"frame_{idx:02d}_{int(round(t * 1000)):06d}ms.png"
                 ok, err = await asyncio.to_thread(_extract_single_frame, vp, t, target)
                 if ok:
                     frames.append(target)
+                    frame_times.append(float(t))
                 else:
                     diagnostics.append(f"抽帧失败 t={t:.3f}s: {err}")
 
@@ -732,7 +735,7 @@ class FrameContextSampleTool(BaseTool):
             details.append(
                 {
                     "path": str(fp),
-                    "time_sec": sample_times[idx] if idx < len(sample_times) else 0.0,
+                    "time_sec": frame_times[idx] if idx < len(frame_times) else 0.0,
                     "width": info["width"],
                     "height": info["height"],
                     "luminance": info["luminance"],
