@@ -31,6 +31,40 @@ from clipwright.animation.hf_timeline import timeline_script
 from clipwright.config import logger
 
 
+# The registered CSS property follows the same WAAPI easing and seek as opacity.
+# Only formatted text needs a DOM write after sampling the paused animations.
+_COUNTER_JS = """(function(){
+  const timeline = window.__timelines.main;
+  const counters = Array.from(document.querySelectorAll('[data-counter]'), el =>
+    [el, JSON.parse(el.dataset.counter)]);
+  if (!counters.length) return;
+  const seek = timeline.seek;
+  timeline.seek = function(t){
+    seek(t);
+    for (const [el, spec] of counters) {
+      const p = Math.max(0, Math.min(1, Number(getComputedStyle(el).getPropertyValue('--mg-progress'))));
+      const value = (1-p)*spec.from_val + p*spec.to_val;
+      el.textContent = spec.prefix + value.toFixed(spec.decimals) + spec.suffix;
+    }
+  };
+  timeline.seek(0);
+})();"""
+
+
+def _camera_group(camera, elements, width, height, duration):
+    frames = camera.get('keyframes') or [
+        dict(time=0, zoom=camera.get('zoom_from', 1), easing=camera.get('easing', 'linear')),
+        dict(time=duration, zoom=camera.get('zoom_to', 1), pan_x=camera.get('pan_x', 0), pan_y=camera.get('pan_y', 0)),
+    ]
+    stops = []
+    pose = dict(zoom=1, pan_x=0, pan_y=0)
+    for frame in frames:
+        pose.update(frame)
+        stops.append(dict(time=frame['time'], scale=pose['zoom'], translate_x=pose['pan_x'],
+                          translate_y=pose['pan_y'], easing=frame.get('easing', 'linear')))
+    return dict(type='group', x=0, y=0, width=width, height=height, keyframes=stops, children=elements)
+
+
 class MGRenderer:
     """MG 动画渲染器 — MG JSON → HTML 字符串。"""
 
@@ -354,7 +388,18 @@ class MGRenderer:
         css_animations = []
         js_code = []
 
-        for i, elem in enumerate(mg_def.get("elements", [])):
+        from clipwright.animation.mg.validator import is_v2, validate_mg_json
+
+        elements = mg_def.get('elements', [])
+        v2 = is_v2(mg_def)
+        if v2:
+            valid, errors = validate_mg_json(mg_def)
+            if not valid:
+                raise ValueError('; '.join(errors[:4]))
+            css_animations.append('@property --mg-progress {syntax:"<number>";inherits:false;initial-value:0;}')
+            if mg_def.get('camera'):
+                elements = [_camera_group(mg_def['camera'], elements, w, h, dur)]
+        for i, elem in enumerate(elements):
             result = MGRenderer._render_element(
                 elem, params, i, dur, bound_ids=bound_ids, canvas_w=int(w or 1920), base_dir=base_dir,
             )
@@ -368,7 +413,7 @@ class MGRenderer:
         # 审计 HFR-2：注册真实 RuntimeTimelineLike（替代旧的 {{paused:true}} 空对象桩）。
         # 上游 init.ts 明确允许「部分实现」（duration/seek 即可），渲染路径只 seek 不 pause；
         # 注册后 producer 不再等 timeline 就绪轮询（实测每次渲染省 45s+）。
-        timeline_js = timeline_script()
+        timeline_js = timeline_script() + ("\n" + _COUNTER_JS if v2 else "")
 
         return f"""<!DOCTYPE html>
 <html data-fps="{fps:g}" data-width="{w}" data-height="{h}"
@@ -396,7 +441,7 @@ const dur=parseFloat(root.dataset.duration);
 
     @staticmethod
     def _render_element(
-        elem: dict, params: dict, idx: int, total_dur: float,
+        elem: dict, params: dict, idx: int | str, total_dur: float,
         bound_ids: set[str] | None = None,
         canvas_w: int = 1920,
         base_dir: str | Path | None = None,
@@ -412,7 +457,7 @@ const dur=parseFloat(root.dataset.duration);
         kfs = elem.get("keyframes", [])
         if not kfs:
             # 审计 P2 修复：静默丢弃改 warning，便于线上排查残缺动画
-            logger.warning("MG 元素 #%d (%s) 无关键帧，已跳过", idx, elem.get("type", "text"))
+            logger.warning("MG 元素 #%s (%s) 无关键帧，已跳过", idx, elem.get("type", "text"))
             return None
 
         eid = f"mg-e{idx}"
@@ -516,7 +561,7 @@ const dur=parseFloat(root.dataset.duration);
             normalized_kfs.append((kf_t, _unpack_kf(raw_kf)))
 
         if not normalized_kfs:
-            logger.warning("MG 元素 #%d (%s) 无有效关键帧，已跳过", idx, elem.get("type", "text"))
+            logger.warning("MG 元素 #%s (%s) 无有效关键帧，已跳过", idx, elem.get("type", "text"))
             return None
 
         normalized_kfs.sort(key=lambda item: item[0])
@@ -538,9 +583,36 @@ const dur=parseFloat(root.dataset.duration);
 
         # 构建 CSS keyframes
         css_parts = [f"@keyframes {anim_name}{{"]
+        explicit_progress = any('progress' in props for _, props in normalized_kfs)
+        offsets = [abs(p['stroke_dashoffset']) for _, p in normalized_kfs if 'stroke_dashoffset' in p]
+        dash = elem.get('stroke_dasharray') or max(offsets, default=0) or 1
         for kf_time, raw_props in normalized_kfs:
             pct = (kf_time / dur_safe) * 100
             props = dict(raw_props)
+            for key in ('translate_x', 'translate_y', 'scale', 'scale_x', 'scale_y', 'rotate'):
+                if key in elem:
+                    props.setdefault(key, elem[key])
+            progress = props.pop('progress', None)
+            if elem_type == 'counter':
+                if not explicit_progress:
+                    progress = kf_time / dur_safe
+                if progress is not None:
+                    props['--mg-progress'] = progress
+            elif elem_type == 'clip_wipe' and 'clip_inset' not in props:
+                if not explicit_progress:
+                    progress = kf_time / dur_safe
+                if progress is not None:
+                    side = {'left_to_right': 1, 'right_to_left': 3, 'top_to_bottom': 2, 'bottom_to_top': 0}
+                    inset = [0]*4
+                    inset[side[elem.get('direction', 'left_to_right')]] = 100*(1-progress)
+                    props['clip_inset'] = inset
+            elif elem_type == 'svg_path':
+                if not offsets and not explicit_progress:
+                    progress = kf_time / dur_safe
+                if progress is not None:
+                    props['stroke_dashoffset'] = dash*(1-progress)
+                if 'stroke_dashoffset' in props:
+                    props['stroke-dashoffset'] = props.pop('stroke_dashoffset')
             transforms = []
             style_attrs = []
 
@@ -578,6 +650,8 @@ const dur=parseFloat(root.dataset.duration);
             if "clip_inset" in props:
                 ci = props.pop("clip_inset")
                 if isinstance(ci, (list, tuple)) and len(ci) == 4:
+                    if elem_type == 'clip_wipe':
+                        ci = [f'{v}%' if isinstance(v, (float, int)) else v for v in ci]
                     style_attrs.append(
                         "clip-path:inset(" + " ".join(MGRenderer._css_px(fill(v)) for v in ci) + ");")
             if "mask" in props:
@@ -603,7 +677,7 @@ const dur=parseFloat(root.dataset.duration);
             timing = f"animation-timing-function:{MGRenderer._css_timing(easing)};" if easing else ""
 
             tf = f"{anchor_transform} {' '.join(transforms)}".strip()
-            stop = f"  {pct:.1f}%{{"
+            stop = f"  {pct:.1f}%{{" if pct == round(pct, 1) else f"  {pct:.7f}%{{"
             if tf:
                 stop += f"transform:{tf};"
             for k, v in props.items():
@@ -653,7 +727,44 @@ const dur=parseFloat(root.dataset.duration);
                     val_out = MGRenderer._css_px(val_out)
                 static_style += f"{css_key}:{val_out};"
 
-        if elem_type == "text":
+        extra_js = ''
+        if elem_type in ('svg_path', 'counter', 'clip_wipe', 'backdrop_card', 'group'):
+            size = ''.join(f'{key}:{MGRenderer._css_px(elem[key])};' for key in ('width', 'height') if key in elem)
+            attrs = f'id="{eid}" class="mg-el mg-{elem_type} clip" data-start="0" data-duration="{total_dur}" data-track-index="1"'
+            style = base_css + size + static_style
+            if elem_type == 'svg_path':
+                # Normalize browser path length to authored offset units (or 0..1).
+                stroke = elem.get('stroke_color', '#ffffff')
+                sw = elem.get('stroke_width', 2)
+                color = elem.get('fill_color', 'none')
+                html = (f'<svg {attrs} style="{style}overflow:visible;stroke-dasharray:{dash};">'
+                        f'<path d="{elem["d"]}" pathLength="{dash}" fill="{color}" stroke="{stroke}" '
+                        f'stroke-width="{sw}" stroke-linecap="round"/></svg>')
+            elif elem_type == 'counter':
+                spec = dict(from_val=elem['from_val'], to_val=elem['to_val'], decimals=elem.get('decimals', 0),
+                            prefix=elem.get('prefix', ''), suffix=elem.get('suffix', ''))
+                style += (f'font-size:{MGRenderer._css_px(elem.get("font_size", 48))};'
+                          f'color:{elem.get("font_color", "white")};font-weight:{elem.get("font_weight", 400)};'
+                          'font-variant-numeric:tabular-nums;white-space:pre;line-height:1.3;')
+                html = f'<div {attrs} style="{style}" data-counter="{MGRenderer._json_attr(spec)}"></div>'
+            else:
+                if elem_type == 'backdrop_card':
+                    style += f'backdrop-filter:blur({elem.get("backdrop_blur", 12)}px);'
+                    if 'box_shadow' not in elem:
+                        style += 'box-shadow:0 6px 18px rgba(0,0,0,.22);'
+                default_bg = 'rgba(15,23,42,.72)' if elem_type == 'backdrop_card' else 'transparent'
+                style += f'background:{elem.get("background", default_bg)};'
+                style += f'border-radius:{MGRenderer._css_px(elem.get("border_radius", 0))};'
+                children = []
+                for j, child in enumerate(elem.get('children', [])):
+                    result = MGRenderer._render_element(child, params, f'{idx}_{j}', total_dur,
+                                                        bound_ids, canvas_w, base_dir)
+                    if result:
+                        children.append(result['html'])
+                        css += '\n' + result['css']
+                        extra_js += '\n' + result['js']
+                html = f'<div {attrs} style="{style}">{"".join(children)}</div>'
+        elif elem_type == "text":
             font_size_css = MGRenderer._css_px(fill(elem.get("font_size", 48)))
             font_color = bindable(elem.get("font_color", "#ffffff"))
             font_weight = fill(elem.get("font_weight", "normal"))
@@ -784,7 +895,7 @@ const dur=parseFloat(root.dataset.duration);
             src = MGRenderer._safe_image_src(str(fill(elem.get("src", ""))), base_dir=base_dir)
             if not src:
                 logger.warning(
-                    "MG 元素 #%d 图片 src 被拒绝（D12：http(s)/越权路径/穿越路径）", idx
+                    "MG 元素 #%s 图片 src 被拒绝（D12：http(s)/越权路径/穿越路径）", idx
                 )
                 return None
             # P1-5：src 整体是占位符时绑定为变量（保留解析后的 src 作兜底，
@@ -811,7 +922,7 @@ const dur=parseFloat(root.dataset.duration);
             )
         else:
             # 审计 P2 修复：未知元素类型静默丢弃改 warning
-            logger.warning("MG 元素 #%d 类型 %r 不受支持，已跳过", idx, elem_type)
+            logger.warning("MG 元素 #%s 类型 %r 不受支持，已跳过", idx, elem_type)
             return None
 
         # JS 控制（使用 CSS 动画 + animation-fill-mode: both）
@@ -821,7 +932,7 @@ const dur=parseFloat(root.dataset.duration);
             f"el.style.animationDelay='0s';"
         )
 
-        return {"html": html, "css": css, "js": js}
+        return {"html": html, "css": css, "js": js + extra_js}
 
     @staticmethod
     def _esc(text: str) -> str:
