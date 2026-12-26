@@ -193,6 +193,11 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
                                  mg_def: dict | None = None,
                                  out_dir: str | None = None,
                                  times_are_progress: bool | None = None,
+                                 background_paths: list | None = None,
+                                 background_frames: list | None = None,
+                                 bg_frames: list | None = None,
+                                 background_video: str = "",
+                                 composite: bool = False,
                                  **_: Any) -> dict[str, Any]:
     import asyncio
     import re
@@ -263,7 +268,7 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
         width=eff_w,
         height=eff_h,
     )
-    return {
+    result: dict[str, Any] = {
         "success": True,
         "frames": [str(f) for f in frames],
         "times": resolved_times,
@@ -271,6 +276,61 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
         "height": eff_h,
         "duration_sec": dur,
     }
+    # 真实背景合成：背景帧列表（优先按 time 对齐）或背景视频按 0/25/50/75/100% 抽帧后 alpha 合成
+    if frames:
+        raw_bg = (
+            background_paths
+            if background_paths is not None
+            else (background_frames if background_frames is not None else bg_frames)
+        )
+        bg_list: list[str] = []
+        if raw_bg:
+            items = list(raw_bg) if isinstance(raw_bg, (list, tuple)) else [raw_bg]
+            dict_items = [
+                it for it in items
+                if isinstance(it, dict) and isinstance(it.get("time"), (int, float))
+            ]
+            for idx, t in enumerate(resolved_times):
+                if len(items) == 1:
+                    pick = items[0]
+                elif len(dict_items) == len(items):
+                    pick = min(dict_items, key=lambda it: abs(float(it["time"]) - float(t)))
+                else:
+                    pick = items[min(idx, len(items) - 1)]
+                p = pick.get("path") if isinstance(pick, dict) else pick
+                if p:
+                    bg_list.append(str(p))
+        elif background_video or (composite and str((mg_def or {}).get("background_video") or "")):
+            import tempfile
+            from clipwright.animation.agentic.frames import extract_video_frames
+
+            bg_video = background_video or str((mg_def or {}).get("background_video") or "")
+            bg_dir = Path(tempfile.mkdtemp(prefix="cw_capture_bg_"))
+            extracted = await asyncio.to_thread(
+                extract_video_frames, bg_video, resolved_times, bg_dir
+            )
+            bg_list = [str(p) for p in extracted]
+        if bg_list:
+            from clipwright.animation.agentic.frames import composite_overlay_frames
+
+            comp_dir = (
+                Path(out_dir) / "composited"
+                if out_dir
+                else Path(frames[0]).parent / "composited"
+            )
+            comp_paths = await asyncio.to_thread(
+                composite_overlay_frames,
+                bg_list,
+                frames,
+                comp_dir,
+                width=eff_w,
+                height=eff_h,
+            )
+            if comp_paths:
+                result["raw_frames"] = [str(f) for f in frames]
+                result["frames"] = [str(p) for p in comp_paths]
+                result["composited"] = True
+    return result
 
 
 async def inspect_frames(frames: list[str] | None = None, brief: str = "", **_: Any) -> dict[str, Any]:
@@ -301,6 +361,18 @@ async def revise_mg(mg_def: dict | None = None, findings: list[dict] | None = No
     from clipwright.animation.mg_renderer import MGRenderer
     from clipwright.services.llm import LLMService
 
+    norm_findings: list[dict[str, Any]] = []
+    for item in findings or []:
+        if isinstance(item, dict):
+            entry = dict(item)
+        elif item is not None:
+            entry = {"observation": str(item)}
+        else:
+            continue
+        if not entry.get("observation") and entry.get("message"):
+            entry["observation"] = str(entry["message"])
+        norm_findings.append(entry)
+    findings = norm_findings
     base_mg = dict(mg_def or {})
     system = ("你是 MG 动画修复器。根据视觉质检 findings 修改完整 mg_def。"
               "只输出完整合法 JSON；必须保留 animation_id/duration/elements/params/style。"
@@ -384,6 +456,71 @@ async def read_file(root: str = ".", path: str = "", mode: str = "text", **_: An
     from clipwright.animation.agentic.workspace_tools import read_file as _read
     return _read(root, path, mode)
 
+async def visual_judge(
+    mg_def: dict | None = None,
+    texts: list[str] | None = None,
+    frame_paths: list[str] | None = None,
+    mode: str | None = None,
+    allow_opaque_background: bool | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """M2 B2.2：对当前 mg_def / 抽帧执行确定性硬检 + 可选 VLM 视觉体检。"""
+    try:
+        from plugins.visual_judge.judge import VisualJudgeTool
+
+        res = await VisualJudgeTool().execute(
+            mg_def=mg_def,
+            texts=texts,
+            frame_paths=frame_paths,
+            mode=mode,
+            allow_opaque_background=allow_opaque_background,
+            **kwargs,
+        )
+        verdict = dict(res.output or {})
+    except Exception as exc:  # noqa: BLE001 — 插件缺失/异常时如实失败，不伪造通过
+        return {
+            "success": False,
+            "passed": False,
+            "issues": [{
+                "failure_id": "VISUAL_JUDGE_UNAVAILABLE",
+                "code": "visual_judge_unavailable",
+                "dimension": "aesthetic_harmony",
+                "severity": "error",
+                "message": f"visual_judge 不可用: {exc}",
+                "suggested_fix": "检查 plugins/visual_judge 插件与依赖",
+            }],
+            "findings": [{
+                "severity": "blocking",
+                "category": "visual",
+                "observation": f"visual_judge 不可用: {exc}",
+            }],
+            "qa_errors": [],
+        }
+    issues = [it for it in (verdict.get("issues") or []) if isinstance(it, dict)]
+    blocking = [
+        it for it in issues
+        if str(it.get("severity") or "error").strip().lower()
+        in ("error", "blocking", "fatal", "critical")
+    ]
+    passed = bool(verdict.get("passed")) and not blocking
+    verdict["passed"] = passed
+    verdict["success"] = passed
+    verdict["findings"] = [
+        {
+            "severity": "blocking",
+            "category": str(it.get("dimension") or it.get("category") or "visual"),
+            "observation": str(it.get("message") or it.get("code") or ""),
+            "failure_id": str(it.get("failure_id") or it.get("code") or ""),
+            "code": str(it.get("code") or ""),
+            "suggested_fix": str(it.get("suggested_fix") or ""),
+        }
+        for it in blocking
+    ]
+    # qa_errors 保持空：结构化 issues 已由 adapters.failures_from_result 转成 Failure，避免重复记账
+    verdict["qa_errors"] = []
+    return verdict
+
+
 def install_animation_tool_handlers() -> None:
     for name, handler in {
         "build_animation_brief": build_animation_brief,
@@ -399,6 +536,7 @@ def install_animation_tool_handlers() -> None:
         "preview_html": preview_html,
         "capture_preview_frames": capture_preview_frames,
         "inspect_frames": inspect_frames,
+        "visual_judge": visual_judge,
         "revise_mg": revise_mg,
         "workspace_tree": workspace_tree,
         "read_file": read_file,
