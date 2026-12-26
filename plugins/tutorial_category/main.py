@@ -80,6 +80,27 @@ class TutorialCategoryPlugin(BaseCategoryPlugin):
         """新契约（P1 迁移）：类型插件把自身作为「视频类型」贡献出去。"""
         return [Contribution(ContributionKind.CATEGORY, self.plugin_id, self)]
 
+    def get_creative_bundle(self):
+        """六元蓝图：继承官方预设的软性编排建议（预设缺失时兜底）。"""
+        bundle = super().get_creative_bundle()
+        if not bundle.stage_orchestration.recommended_order:
+            from clipwright.schema.creative_bundle import StageOrchestrationHint
+
+            bundle.stage_orchestration = StageOrchestrationHint(
+                recommended_order=[
+                    "structure", "audio", "material", "edit", "animation", "quality",
+                ],
+                optional_stages=["material"],
+                stage_notes={
+                    "audio": "先确定分步讲解旁白与提示词时间点",
+                    "material": "收集对应步骤的 IDE / 录屏素材",
+                    "edit": "按步骤节奏保留关键操作停留",
+                    "animation": "用步骤编号与快捷键高亮聚焦关键点击区",
+                },
+                rationale="实操教程先理清步骤口播节奏，再匹配录屏与聚焦动画确保可复现性",
+            ).normalized()
+        return bundle.normalized()
+
     def shutdown(self) -> None:
         pass
 
