@@ -2000,6 +2000,7 @@ def test_speech_beats_word_triggers_caption_band_and_empty_tracks() -> None:
     )
     cap_top = _caption_clip(tl_top)
     cap_top.metadata = {**(cap_top.metadata or {}), "position": "top", "font_size": 36}
+    tl_top.subtitle_config = tl_top.subtitle_config.model_copy(update={"position": "top"})
     top_band = caption_band_from_timeline(tl_top)
     assert top_band["position"] == "top" and top_band["y"] < 0.5
 
