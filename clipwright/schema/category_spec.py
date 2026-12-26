@@ -495,3 +495,12 @@ def set_path(data: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
         cur = nxt
     cur[parts[-1]] = value
     return data
+
+
+def __getattr__(name: str) -> Any:
+    """兼容从 category_spec 导入软编排契约（真实定义在 creative_bundle）。"""
+    if name == "StageOrchestrationHint":
+        from clipwright.schema.creative_bundle import StageOrchestrationHint
+
+        return StageOrchestrationHint
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
