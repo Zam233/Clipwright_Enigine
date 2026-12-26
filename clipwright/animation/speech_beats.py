@@ -406,7 +406,7 @@ def caption_band_from_timeline(timeline: Any) -> dict[str, Any]:
             )
             if use_subtitle_config:
                 scale = min(width, height) / 1080.0
-                cfg_font = _num(_get(sub_cfg, "font_size", None)) or font_size or 60.0
+                cfg_font = font_size or _num(_get(sub_cfg, "font_size", None)) or 60.0
                 font_size = cfg_font
                 font_px = max(1.0, font_size * scale)
                 max_chars = int(_num(_get(sub_cfg, "max_chars_per_line", None)) or 18)
