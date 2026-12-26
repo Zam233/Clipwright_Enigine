@@ -123,6 +123,21 @@ def _merge_timeline_tracks(
         copy.deepcopy(t) for t in (merged_base.get("tracks") or []) if isinstance(t, dict)
     ]
     inc_tracks = [t for t in (inc.get("tracks") or []) if isinstance(t, dict)]
+
+    def _is_storyboard_anchor(track: dict[str, Any]) -> bool:
+        meta = track.get("metadata") if isinstance(track.get("metadata"), dict) else {}
+        if meta.get("storyboard_anchor"):
+            return True
+        clips = track.get("clips") if isinstance(track.get("clips"), list) else []
+        return bool(clips) and all(
+            isinstance(c, dict)
+            and isinstance(c.get("metadata"), dict)
+            and c["metadata"].get("storyboard_anchor")
+            for c in clips
+        )
+
+    prev_tracks = [t for t in prev_tracks if not _is_storyboard_anchor(t)]
+    inc_tracks = [t for t in inc_tracks if not _is_storyboard_anchor(t)]
     stage_owns = STAGE_TRACK_KINDS.get(str(stage or ""), frozenset())
 
     def _find_match(track: dict[str, Any]) -> int:
@@ -148,6 +163,26 @@ def _merge_timeline_tracks(
                 prev_tracks[match_idx] = track
             elif not _has_clips(ex) and _has_clips(track):
                 prev_tracks[match_idx] = track
+            elif str(stage) == "animation" and kind == "video":
+                # Animation may update framing without replacing the edit-owned source clip.
+                by_id = {
+                    str(c.get("id") or ""): c for c in (ex.get("clips") or [])
+                    if isinstance(c, dict) and c.get("id")
+                }
+                for incoming_clip in track.get("clips") or []:
+                    if not isinstance(incoming_clip, dict):
+                        continue
+                    target_clip = by_id.get(str(incoming_clip.get("id") or ""))
+                    if target_clip is None:
+                        continue
+                    incoming_framing = incoming_clip.get("framing_keyframes")
+                    incoming_meta = incoming_clip.get("metadata") if isinstance(incoming_clip.get("metadata"), dict) else {}
+                    if incoming_framing:
+                        target_clip["framing_keyframes"] = copy.deepcopy(incoming_framing)
+                    if incoming_meta.get("framing_keyframes"):
+                        target_meta = dict(target_clip.get("metadata") or {})
+                        target_meta["framing_keyframes"] = copy.deepcopy(incoming_meta["framing_keyframes"])
+                        target_clip["metadata"] = target_meta
             continue
         if owned:
             same_kind_existing = [
