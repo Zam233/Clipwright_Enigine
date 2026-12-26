@@ -589,6 +589,25 @@ async def visual_judge(
     return verdict
 
 
+async def set_clip_framing(clip_id: str = "", framing_keyframes: list | None = None,
+                          timeline: Any = None, task_id: str = "", dry_run: bool = False,
+                          **_: Any) -> dict[str, Any]:
+    from clipwright.tool.clip_framing_tool import SetClipFramingTool
+
+    # An in-memory active timeline is the authoritative animation working copy.
+    effective_task_id = "" if timeline is not None else str(task_id or "")
+    res = await SetClipFramingTool().execute(
+        clip_id=clip_id, framing_keyframes=framing_keyframes,
+        timeline=timeline, task_id=effective_task_id, dry_run=bool(dry_run),
+    )
+    out = dict(res.output or {})
+    ok = str(getattr(res, "status", "") or "").rsplit(".", 1)[-1].lower() in ("success", "ok")
+    out["success"] = ok
+    if not ok:
+        out["error"] = str(res.error or out.get("error") or "set_clip_framing failed")
+    return out
+
+
 def install_animation_tool_handlers() -> None:
     for name, handler in {
         "build_animation_brief": build_animation_brief,
@@ -606,6 +625,7 @@ def install_animation_tool_handlers() -> None:
         "inspect_frames": inspect_frames,
         "visual_judge": visual_judge,
         "revise_mg": revise_mg,
+        "set_clip_framing": set_clip_framing,
         "workspace_tree": workspace_tree,
         "read_file": read_file,
     }.items():
