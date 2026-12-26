@@ -407,11 +407,36 @@ def _contrast(fg: str | None, bg: str | None) -> float:
 
 
 def _safe_contrast_text(bg: str) -> str:
-    """根据背景亮度返回高对比深/浅文字色（刻意避开 #111111 旧默认）。"""
+    """根据背景实际对比度返回满足 WCAG AA (>=4.5) 的文字色。
+
+    中间亮度背景不能仅按亮度阈值选浅/深色，必须实算对比度并在黑/白之间兜底，
+    保证任意合法背景色都至少有一个达标候选。
+    """
     lum = relative_luminance(bg)
-    if lum is not None and lum >= 0.5:
+    if lum is None:
+        return "#ffffff"
+    if _contrast("#1e293b", bg) >= 4.5:
         return "#1e293b"
-    return "#f8fafc"
+    if _contrast("#f8fafc", bg) >= 4.5:
+        return "#f8fafc"
+    black = _contrast("#000000", bg)
+    white = _contrast("#ffffff", bg)
+    return "#000000" if black >= white else "#ffffff"
+
+
+def _mix_hex(base: str, other: str, ratio: float = 0.08) -> str | None:
+    """Linear RGB mix for deriving a matching gradient tone from a custom bg."""
+    a = parse_color(base)
+    b = parse_color(other)
+    if not a or not b:
+        return None
+    t = max(0.0, min(1.0, float(ratio)))
+    rgb = (
+        int(round(a[0] * (1.0 - t) + b[0] * t)),
+        int(round(a[1] * (1.0 - t) + b[1] * t)),
+        int(round(a[2] * (1.0 - t) + b[2] * t)),
+    )
+    return rgb_to_hex(rgb)
 
 
 def _parse_palette_input(raw: Any) -> dict[str, str]:
@@ -941,19 +966,30 @@ class StyleBible(BaseModel):
                 visual_cfg.get("background_pattern") or bp.get("background_pattern"),
                 background_raw.get("pattern", "solid"),
             )
-        background_raw["color"] = palette["background"]
-        grad = background_raw.get("gradient")
-        if isinstance(grad, list):
-            norm_grad = [c for c in (_normalize_hex(g) for g in grad) if c]
-            background_raw["gradient"] = norm_grad or [
-                palette["background"],
-                palette.get("surface", palette["background"]),
-            ]
+        bg_now = palette["background"]
+        spec_palette = dict(spec.get("palette") or {})
+        spec_bg = _normalize_hex(spec_palette.get("background"))
+        raw_grad = background_raw.get("gradient")
+        norm_grad = (
+            [c for c in (_normalize_hex(g) for g in raw_grad) if c]
+            if isinstance(raw_grad, (list, tuple)) else []
+        )
+        if bg_now != spec_bg:
+            # 自定义/Persona 背景色变化后不得沿用旧主题 gradient。
+            if norm_grad and norm_grad[0] == bg_now:
+                new_grad = norm_grad
+            elif "surface" in explicit_palette:
+                new_grad = [bg_now, palette.get("surface") or bg_now]
+            else:
+                lum = relative_luminance(bg_now) or 0.0
+                tone = "#ffffff" if lum < 0.5 else "#000000"
+                new_grad = [bg_now, _mix_hex(bg_now, tone, 0.08) or bg_now]
+        elif norm_grad and norm_grad[0] == bg_now:
+            new_grad = norm_grad
         else:
-            background_raw["gradient"] = [
-                palette["background"],
-                palette.get("surface", palette["background"]),
-            ]
+            new_grad = [bg_now, palette.get("surface") or bg_now]
+        background_raw["color"] = bg_now
+        background_raw["gradient"] = new_grad
         background = BackgroundSpec(**background_raw)
 
         # ── 4. 动效性格与转场语法 ────────────────────────────────
@@ -1092,6 +1128,47 @@ def _category_theme(category_plugin_id: str) -> str:
     return ""
 
 
+def _color_overrides_from(src: Any) -> dict[str, str]:
+    """Extract palette colors (nested palette + single color aliases) from one source."""
+    out: dict[str, str] = {}
+    if not isinstance(src, dict):
+        return out
+    for key in ("palette", "color_palette"):
+        raw = src.get(key)
+        if isinstance(raw, (dict, list, tuple)):
+            out.update(_parse_palette_input(raw))
+    alias = {
+        "background_color": "background",
+        "bg_color": "background",
+        "text_color": "text",
+        "foreground_color": "text",
+        "font_color": "text",
+        "primary_color": "primary",
+        "secondary_color": "secondary",
+        "accent_color": "accent",
+    }
+    for key, target in alias.items():
+        val = _normalize_hex(src.get(key))
+        if val:
+            out[target] = val
+    return out
+
+
+def _theme_id_of_source(src: Any) -> str:
+    if not isinstance(src, dict):
+        return ""
+    raw = src.get("visual_theme_id") or src.get("theme_id")
+    if not raw:
+        vt = src.get("visual_theme")
+        if isinstance(vt, str):
+            raw = vt
+        elif isinstance(vt, BaseModel):
+            raw = getattr(vt, "id", "") or getattr(vt, "visual_theme_id", "")
+        elif isinstance(vt, dict):
+            raw = vt.get("id") or vt.get("visual_theme_id") or vt.get("theme_id")
+    return str(raw or "").strip().lower()
+
+
 def resolve_style_bible(
     *,
     context: Any = None,
@@ -1102,66 +1179,103 @@ def resolve_style_bible(
     persona_id: str = "",
     scene_count: int | None = None,
 ) -> StyleBible:
-    """合并 Context / Blueprint / 既有 metadata 生成权威 Style Bible。
+    """合并 Context / Blueprint / Persona / 既有 metadata 生成权威 Style Bible。
 
     优先级（高 → 低）：
-    1. 显式 ``creative_blueprint`` / ``visual_config`` / ``existing`` 中已锁定的色板；
-    2. ``context.extra_params`` 的视觉主题/色板；
-    3. 视频类型默认主题（如 ``explainer_animation → warm_paper_handdrawn``）；
-    4. 内置默认主题 ``editorial_dark_gold``。
+    1. 显式 ``creative_blueprint`` palette / 用户 extra_params 色板；
+    2. Persona/visual_config 的 palette 或单色别名（覆盖既有基线）；
+    3. 同一主题下既有 timeline StyleBible（保持已锁定且未被覆盖的色/字体）；
+    4. 视频类型默认主题 → 内置默认主题。
+
+    当显式 blueprint/extra 指定了与既有不同的主题时，丢弃旧主题的视觉字段，
+    防止旧 palette/background/motion 压过新主题规格。
     """
     extra = dict(getattr(context, "extra_params", None) or {}) if context is not None else {}
     cbp = _as_blueprint_dict(creative_blueprint)
+    cbp_explicit = bool(cbp)
     if not cbp and isinstance(extra.get("creative_blueprint"), (dict, BaseModel)):
         cbp = _as_blueprint_dict(extra["creative_blueprint"])
+        cbp_explicit = bool(cbp)
     if not cbp and isinstance(extra.get("style_bible"), (dict, BaseModel)):
         cbp = _as_blueprint_dict(extra["style_bible"])
+        cbp_explicit = False
 
     existing_dict = _as_blueprint_dict(existing)
     if not existing_dict and isinstance(extra.get("style_bible"), (dict, BaseModel)):
         existing_dict = _as_blueprint_dict(extra["style_bible"])
 
-    merged: dict[str, Any] = dict(existing_dict)
+    incoming_theme = (
+        _theme_id_of_source(cbp) if cbp_explicit else ""
+    ) or _theme_id_of_source(extra)
+    existing_theme = _theme_id_of_source(existing_dict)
+    same_theme = (
+        not incoming_theme
+        or not existing_theme
+        or incoming_theme == existing_theme
+    )
+    merged: dict[str, Any] = dict(existing_dict) if (existing_dict and same_theme) else {}
+    if existing_dict and not same_theme:
+        for preserve in ("scene_count", "persona_id", "persona_name"):
+            if preserve in existing_dict:
+                merged[preserve] = existing_dict[preserve]
 
-    # 显式 blueprint 覆盖主题/风格；已有 palette 锁定时保留（除非 blueprint 显式给出 palette）
-    if cbp:
+    # Resolve visual_config (explicit arg > blueprint visual_config > extra visual_config)
+    if isinstance(visual_config, dict):
+        vcfg: dict[str, Any] = dict(visual_config)
+    elif isinstance(cbp.get("visual_config"), dict):
+        vcfg = dict(cbp["visual_config"])
+    elif isinstance(extra.get("visual_config"), dict):
+        vcfg = dict(extra["visual_config"])
+    else:
+        vcfg = {}
+
+    # Explicit visual/theme keys: blueprint wins, then per-call extra_params.
+    if cbp_explicit and cbp:
         for key in ("visual_theme_id", "theme_id", "visual_theme", "animation_style",
-                    "typography", "background", "motion", "motion_tone", "scene_count"):
+                    "typography", "background", "motion", "motion_tone",
+                    "transition_grammar", "scene_count"):
             if cbp.get(key) not in (None, "", {}):
                 merged[key] = cbp[key]
-        if cbp.get("palette"):
-            existing_palette = _parse_palette_input(merged.get("palette"))
-            incoming_palette = _parse_palette_input(cbp.get("palette"))
-            if incoming_palette:
-                existing_palette.update(incoming_palette)
-                merged["palette"] = existing_palette
         if cbp.get("tokens"):
             merged["tokens"] = cbp["tokens"]
-
-    # extra_params 直接覆盖（用户本轮风格选择优先于类型默认，但不盖掉已有明确 palette 背景）
-    for key in ("visual_theme_id", "theme_id", "animation_style", "motion",
-                "typography", "background"):
+    for key in ("visual_theme_id", "theme_id", "visual_theme", "animation_style",
+                "motion", "typography", "background", "motion_tone",
+                "transition_grammar"):
         if extra.get(key) not in (None, "", {}):
             merged[key] = extra[key]
+    if isinstance(extra.get("tokens"), dict):
+        merged["tokens"] = extra["tokens"]
+    if isinstance(cbp.get("palette"), (dict, list, tuple)):
+        merged["palette"] = None  # rebuilt below with strict priority
     if isinstance(extra.get("palette"), (dict, list, tuple)):
-        pal = _parse_palette_input(merged.get("palette"))
-        pal.update(_parse_palette_input(extra["palette"]))
-        merged["palette"] = pal
-
-    # visual_config（Persona 视觉配置）作为补充来源
-    vcfg = visual_config if isinstance(visual_config, dict) else (
-        extra.get("visual_config") if isinstance(extra.get("visual_config"), dict) else {}
-    )
+        merged["palette"] = None
     if vcfg:
-        if vcfg.get("palette") or vcfg.get("primary_color") or vcfg.get("background_color"):
-            merged["visual_config"] = vcfg
+        merged["visual_config"] = vcfg
         if vcfg.get("animation_style") or vcfg.get("genre"):
-            merged.setdefault("animation_style", {})
-            if isinstance(merged["animation_style"], dict):
-                merged["animation_style"] = {
-                    **vcfg.get("animation_style", {}),
-                    "genre": vcfg.get("genre") or vcfg.get("animation_style", {}).get("genre", ""),
-                }
+            anim_base = merged.get("animation_style")
+            anim_dict = dict(anim_base) if isinstance(anim_base, dict) else (
+                anim_base.model_dump(mode="json") if isinstance(anim_base, BaseModel) else {}
+            )
+            anim_cfg = vcfg.get("animation_style") if isinstance(vcfg.get("animation_style"), dict) else {}
+            anim_dict.update(anim_cfg)
+            genre = vcfg.get("genre") or anim_cfg.get("genre")
+            if genre:
+                anim_dict["genre"] = genre
+            merged["animation_style"] = anim_dict
+
+    # Rebuild palette with explicit deterministic priority.
+    existing_palette = (
+        _parse_palette_input(existing_dict.get("palette"))
+        if (existing_dict and same_theme) else {}
+    )
+    palette_merged = dict(existing_palette)
+    palette_merged.update(_color_overrides_from(vcfg))
+    palette_merged.update(_color_overrides_from(extra))
+    if cbp_explicit:
+        palette_merged.update(_color_overrides_from(cbp))
+    merged.pop("palette", None)
+    if palette_merged:
+        merged["palette"] = palette_merged
 
     resolved_category = str(
         category_plugin_id or getattr(context, "category_plugin_id", "") or ""
