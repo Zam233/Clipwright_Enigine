@@ -628,19 +628,25 @@ def test_cv_provider_lazy_availability_and_degradation(
 ) -> None:
     from plugins.subject_provider_cv.main import CvSubjectDetectorProvider
 
+    cv2_mod = None
+    try:
+        cv2_mod = importlib.import_module("cv2")
+    except Exception:  # noqa: BLE001 — 环境未装 OpenCV 时仅验证降级分支
+        cv2_mod = None
     prov = CvSubjectDetectorProvider()
-    if importlib.util.find_spec("mediapipe") is None:
+    if importlib.util.find_spec("mediapipe") is None and cv2_mod is not None:
         assert prov.is_available() is True  # cv2 fallback active
 
     monkeypatch.setitem(sys.modules, "cv2", None)
     monkeypatch.setitem(sys.modules, "mediapipe", None)
     assert prov.is_available() is False
 
-    monkeypatch.setitem(sys.modules, "cv2", importlib.import_module("cv2"))
-    monkeypatch.setitem(sys.modules, "mediapipe", None)
-    assert CvSubjectDetectorProvider(backend="auto").is_available() is True
-    assert CvSubjectDetectorProvider(backend="opencv").is_available() is True
-    assert CvSubjectDetectorProvider(backend="mediapipe").is_available() is False
+    if cv2_mod is not None:
+        monkeypatch.setitem(sys.modules, "cv2", cv2_mod)
+        monkeypatch.setitem(sys.modules, "mediapipe", None)
+        assert CvSubjectDetectorProvider(backend="auto").is_available() is True
+        assert CvSubjectDetectorProvider(backend="opencv").is_available() is True
+        assert CvSubjectDetectorProvider(backend="mediapipe").is_available() is False
 
 
 async def test_cv_provider_detects_talking_head_and_ignores_landscape(
