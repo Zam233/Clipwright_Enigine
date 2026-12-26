@@ -19,6 +19,32 @@ _DATA_H_RE = re.compile(r'data-height=["\'](\d+)["\']')
 _BODY_WH_RE = re.compile(r"body\s*\{[^}]*?width\s*:\s*(\d+)px[^}]*?height\s*:\s*(\d+)px", re.IGNORECASE)
 
 
+# Read the browser's transformed glyph/image extents and computed visibility after each seek.
+_GEOMETRY_JS = """() => Array.from(document.querySelectorAll('#root .mg-el'), el => {
+    const css = getComputedStyle(el);
+    const image = el instanceof HTMLImageElement ? el : el.querySelector(':scope > img');
+    const text = [...el.childNodes].filter(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+    if (!image && !text.length) return null;
+    const rects = image ? [image.getBoundingClientRect()] : text.flatMap(node => {
+        const range = document.createRange();
+        range.selectNode(node);
+        return [...range.getClientRects()];
+    }).filter(rect => rect.width && rect.height);
+    if (!rects.length) return null;
+    let opacity = 1;
+    for (let node = el; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (style.visibility !== 'visible' || style.display === 'none') return null;
+        opacity *= Number(style.opacity);
+    }
+    return {id: el.id, kind: image ? 'image' : 'text', opacity,
+        bbox: [Math.min(...rects.map(r => r.left)), Math.min(...rects.map(r => r.top)),
+               Math.max(...rects.map(r => r.right)), Math.max(...rects.map(r => r.bottom))],
+        color: css.color, has_outline: css.textShadow !== 'none' || parseFloat(css.webkitTextStrokeWidth) > 0,
+        loaded: !image || (image.complete && image.naturalWidth > 0)};
+}).filter(Boolean)"""
+
+
 def _infer_viewport(html_path: Path, width: int | None, height: int | None) -> tuple[int, int]:
     w = int(width) if width and int(width) > 0 else 0
     h = int(height) if height and int(height) > 0 else 0
@@ -73,9 +99,11 @@ def capture_frames(
     html_path: Path,
     times: list[float],
     out_dir: Path | None = None,
-    background: str = "#111111",
+    background: str | None = "#111111",
     width: int | None = None,
     height: int | None = None,
+    *,
+    evidence: list[dict[str, Any]] | None = None,
 ) -> list[Path]:
     from playwright.sync_api import sync_playwright
 
@@ -88,15 +116,34 @@ def capture_frames(
         try:
             page = browser.new_page(viewport={"width": eff_w, "height": eff_h}, device_scale_factor=1)
             page.goto(html_path.resolve().as_uri())
-            # 透明 MG 的预览需要受控底色，否则白底会把浅色文字误判为不可见。
-            page.add_style_tag(content=f"html,body{{background:{background} !important;}}")
+            if background is not None:
+                # A matte sits below the authored body so opaque backgrounds stay intact.
+                page.evaluate("(bg) => document.documentElement.style.backgroundColor = bg", background)
             page.wait_for_function("window.__timelines && window.__timelines.main", timeout=30_000)
-            for t in times:
+            page.evaluate("() => document.fonts.ready")
+            for index, t in enumerate(times):
                 page.evaluate("(t) => window.__timelines.main.seek(t)", float(t))
-                page.wait_for_timeout(120)
-                path = out_dir / f"frame_{int(round(float(t) * 1000)):05d}.png"
-                page.screenshot(path=str(path))
+                path = out_dir / f"frame_{index:02d}_{int(round(float(t) * 1000)):06d}ms.png"
+                page.screenshot(path=str(path), omit_background=True)
                 frames.append(path)
+                if evidence is None:
+                    continue
+                elements = page.evaluate(_GEOMETRY_JS)
+                visible_text = [el["id"] for el in elements if el["kind"] == "text" and el["opacity"] >= 0.1]
+                backing = path
+                if visible_text:
+                    # Suppress glyphs while preserving their layout and the authored backdrop.
+                    selector = ",".join(f"#{element_id}" for element_id in visible_text)
+                    style = page.add_style_tag(content=(
+                        f"{selector}{{-webkit-text-fill-color:transparent!important;"
+                        "-webkit-text-stroke-color:transparent!important;text-shadow:none!important}"
+                    ))
+                    backing = out_dir / f"backing_{index:02d}.png"
+                    try:
+                        page.screenshot(path=str(backing), omit_background=True)
+                    finally:
+                        style.evaluate("element => element.remove()")
+                evidence.append({"time_sec": float(t), "elements": elements, "backing_path": str(backing)})
         finally:
             browser.close()
     return frames
@@ -225,7 +272,9 @@ def extract_video_frames(
     video_path: Path | str,
     times: Sequence[float],
     out_dir: Path | str | None = None,
-) -> list[Path]:
+    *,
+    keep_slots: bool = False,
+) -> list[Path | None]:
     """用 ffmpeg 从真实视频按给定时间点抽帧到隔离目录（供背景合成/上下文对齐）。"""
     import subprocess
 
@@ -237,14 +286,16 @@ def extract_video_frames(
         ffmpeg = "ffmpeg"
     vp = Path(video_path)
     if not vp.is_file():
-        return []
+        return [None] * len(times) if keep_slots else []
     base = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="cw_bg_frames_"))
     base.mkdir(parents=True, exist_ok=True)
-    out: list[Path] = []
+    out: list[Path | None] = []
     for idx, t in enumerate(times):
         try:
             sec = max(0.0, float(t))
         except (TypeError, ValueError):
+            if keep_slots:
+                out.append(None)
             continue
         target = base / f"bg_{idx:02d}_{int(round(sec * 1000)):06d}ms.png"
         cmd = [
@@ -259,14 +310,20 @@ def extract_video_frames(
             "-frames:v",
             "1",
             "-hide_banner",
+            "-threads",
+            "1",
             str(target),
         ]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        except Exception:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError):
+            if keep_slots:
+                out.append(None)
             continue
         if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
             out.append(target)
+        elif keep_slots:
+            out.append(None)
     return out
 
 
