@@ -443,6 +443,22 @@ def _representative_boxes(
     return rep
 
 
+def _shot_stability(subset: list[FrameSubjectObservation]) -> float:
+    centers: list[tuple[float, float]] = []
+    for obs in subset:
+        box = obs.primary_box()
+        if box is not None:
+            centers.append((float(box.center_x), float(box.center_y)))
+    if not centers:
+        return 0.0
+    if len(centers) < 2:
+        return 1.0
+    movement = sum(
+        abs(b[0] - a[0]) + abs(b[1] - a[1]) for a, b in zip(centers, centers[1:])
+    ) / max(1, len(centers) - 1)
+    return round(max(0.0, 1.0 - min(1.0, movement * 4.0)), 3)
+
+
 def _build_segments(
     observations: list[FrameSubjectObservation],
     *,
@@ -467,14 +483,19 @@ def _build_segments(
         avoid = _collect_avoid_boxes(subset)
         zones = _compute_safe_zones(avoid)
         notes = " ".join(o.notes for o in subset if o.notes).strip()[:300]
+        persons = _representative_boxes(subset, "persons")
+        faces = _representative_boxes(subset, "faces")
         segments.append(
             SubjectShotSegment(
                 index=si,
                 start_sec=round(start_t, 3),
                 end_sec=round(end_t, 3),
                 subject_anchor=anchor,
-                persons=_representative_boxes(subset, "persons"),
-                faces=_representative_boxes(subset, "faces"),
+                stability_score=_shot_stability(subset),
+                person_bbox=persons[0] if persons else None,
+                face_bbox=faces[0] if faces else None,
+                persons=persons,
+                faces=faces,
                 salient_regions=_representative_boxes(subset, "salient_regions"),
                 recommended_avoid_boxes=avoid,
                 safe_zones=zones,
@@ -743,6 +764,16 @@ class FrameSubjectDetectTool(BaseTool):
         vp = Path(raw_video)
         if vp.is_absolute():
             vp = vp.resolve()
+            if workspace_root:
+                root = Path(workspace_root).resolve()
+                if not vp.is_relative_to(root):
+                    return ToolExecResult(
+                        status=ToolStatus.ERROR,
+                        tool_name=self.name,
+                        error="video_path 超出当前任务工作区范围",
+                        output={"success": False, "available": False,
+                                "diagnostics": ["video_path 超出当前任务工作区范围"]},
+                    )
         elif workspace_root:
             vp = safe_join(Path(workspace_root), raw_video)
         else:
@@ -876,6 +907,7 @@ class FrameSubjectDetectTool(BaseTool):
             raw_obs: list[FrameSubjectObservation] = []
             hint_anchor = ""
             used_provider = ""
+            used_model = ""
             providers_tried: list[str] = []
             for cand in candidates:
                 pid = str(getattr(cand, "provider_id", "") or "")
@@ -887,6 +919,7 @@ class FrameSubjectDetectTool(BaseTool):
                     hint_anchor = cand_hint
                     diagnostics.extend(cand_diags)
                     used_provider = pid
+                    used_model = str(getattr(cand, "model", "") or type(cand).__name__)
                     break
                 except Exception as exc:  # noqa: BLE001 — 单 Provider 失败回落下一候选
                     msg = f"provider {pid} 失败: {type(exc).__name__}: {exc}"
@@ -931,6 +964,9 @@ class FrameSubjectDetectTool(BaseTool):
                 "available": True,
                 "reason": "",
                 "provider": used_provider,
+                "provider_id": used_provider,
+                "model": used_model,
+                "clip_id": str((hints or {}).get("clip_id") or ""),
                 "video_path": str(vp),
                 "source_mtime_ns": source_stat.st_mtime_ns,
                 "source_size": source_stat.st_size,
