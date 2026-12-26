@@ -4,10 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from clipwright.animation.mg_renderer import MGRenderer
+
+# 统一 5 点进度抽帧默认值（0 / 25 / 50 / 75 / 100%）
+DEFAULT_PROGRESS_POINTS: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _DATA_W_RE = re.compile(r'data-width=["\'](\d+)["\']')
@@ -96,6 +100,174 @@ def capture_frames(
         finally:
             browser.close()
     return frames
+
+
+def times_from_progress(
+    duration_sec: float,
+    progress_points: Sequence[float] | None = None,
+    *,
+    clamp: bool = True,
+) -> list[float]:
+    """把 0..1 进度点换算为秒（默认 0/25/50/75/100% 五点）。"""
+    try:
+        dur = max(0.0, float(duration_sec or 0.0))
+    except (TypeError, ValueError):
+        dur = 0.0
+    pts = list(progress_points) if progress_points is not None else list(DEFAULT_PROGRESS_POINTS)
+    out: list[float] = []
+    for p in pts:
+        try:
+            val = float(p)
+        except (TypeError, ValueError):
+            continue
+        t = val * dur
+        if clamp:
+            t = max(0.0, min(dur, t))
+        out.append(round(t, 4))
+    return out
+
+
+def _as_path_list(value: Any) -> list[Path]:
+    if value is None:
+        return []
+    if isinstance(value, (str, Path)):
+        return [Path(value)]
+    if isinstance(value, dict):
+        raw = value.get("path") or value.get("file") or value.get("src")
+        return [Path(raw)] if raw else []
+    items: list[Path] = []
+    try:
+        seq = list(value)
+    except TypeError:
+        return items
+    for item in seq:
+        if isinstance(item, dict):
+            raw = item.get("path") or item.get("file") or item.get("src")
+        else:
+            raw = item
+        if raw:
+            items.append(Path(raw))
+    return items
+
+
+def composite_overlay_frames(
+    bg_paths: Any,
+    fg_paths: Any,
+    out_dir: Path | str | None = None,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    times: Sequence[float] | None = None,
+) -> list[Path]:
+    """把透明动画帧按真实分辨率 alpha 合成到背景帧上，返回合成帧路径列表。
+
+    - `bg_paths` / `fg_paths` 支持单个路径或路径列表（可为 str / Path / 含 `path` 的 dict）；
+    - 以背景帧真实分辨率为准（显式传入 `width`/`height` 时以指定尺寸为准），
+      前景帧自动缩放对齐后与背景做 `Image.alpha_composite`；
+    - 任一侧为空或长度不等时，短边最后一个元素广播/循环对齐；
+    - `times` 仅随路径可选保留（供调用方对齐时间点），不影响合成逻辑。
+    """
+    bgs = _as_path_list(bg_paths)
+    fgs = _as_path_list(fg_paths)
+    if not bgs and not fgs:
+        return []
+    count = max(len(bgs), len(fgs))
+    target_w = int(width) if width and int(width) > 0 else None
+    target_h = int(height) if height and int(height) > 0 else None
+
+    base = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="cw_composite_"))
+    base.mkdir(parents=True, exist_ok=True)
+
+    from PIL import Image
+
+    out_paths: list[Path] = []
+    for idx in range(count):
+        bg_p = bgs[min(idx, len(bgs) - 1)] if bgs else None
+        fg_p = fgs[min(idx, len(fgs) - 1)] if fgs else None
+        bg_img = None
+        fg_img = None
+        if bg_p is not None and bg_p.is_file():
+            try:
+                with Image.open(bg_p) as im:
+                    bg_img = im.convert("RGBA")
+            except Exception:  # noqa: BLE001 — 单帧损坏不阻断其余帧
+                bg_img = None
+        if fg_p is not None and fg_p.is_file():
+            try:
+                with Image.open(fg_p) as im:
+                    fg_img = im.convert("RGBA")
+            except Exception:  # noqa: BLE001
+                fg_img = None
+        if bg_img is None and fg_img is None:
+            continue
+        if target_w and target_h:
+            size = (target_w, target_h)
+        elif bg_img is not None:
+            size = bg_img.size
+        else:
+            size = fg_img.size  # type: ignore[union-attr]
+        if bg_img is None:
+            bg_canvas = Image.new("RGBA", size, (0, 0, 0, 0))
+        else:
+            bg_canvas = bg_img if bg_img.size == size else bg_img.resize(size, Image.Resampling.LANCZOS)
+        if fg_img is None:
+            composited = bg_canvas.copy()
+        else:
+            fg_aligned = fg_img if fg_img.size == size else fg_img.resize(size, Image.Resampling.LANCZOS)
+            composited = Image.alpha_composite(bg_canvas, fg_aligned)
+        out_path = base / f"composited_{idx:02d}.png"
+        composited.save(out_path)
+        out_paths.append(out_path)
+    return out_paths
+
+
+def extract_video_frames(
+    video_path: Path | str,
+    times: Sequence[float],
+    out_dir: Path | str | None = None,
+) -> list[Path]:
+    """用 ffmpeg 从真实视频按给定时间点抽帧到隔离目录（供背景合成/上下文对齐）。"""
+    import subprocess
+
+    try:
+        from clipwright.tool.video import resolve_ffmpeg
+
+        ffmpeg = resolve_ffmpeg()
+    except Exception:  # noqa: BLE001
+        ffmpeg = "ffmpeg"
+    vp = Path(video_path)
+    if not vp.is_file():
+        return []
+    base = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="cw_bg_frames_"))
+    base.mkdir(parents=True, exist_ok=True)
+    out: list[Path] = []
+    for idx, t in enumerate(times):
+        try:
+            sec = max(0.0, float(t))
+        except (TypeError, ValueError):
+            continue
+        target = base / f"bg_{idx:02d}_{int(round(sec * 1000)):06d}ms.png"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{sec:.3f}",
+            "-i",
+            str(vp),
+            "-frames:v",
+            "1",
+            "-hide_banner",
+            str(target),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except Exception:  # noqa: BLE001
+            continue
+        if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+            out.append(target)
+    return out
 
 
 async def inspect_frames(frames: list[Path], brief: str = "") -> dict[str, Any]:
