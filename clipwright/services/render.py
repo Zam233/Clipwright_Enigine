@@ -272,6 +272,7 @@ def _nvenc_runtime_probe() -> bool:
     """
     probe_out = _CLIPWRIGHT_TEMP / "nvenc_probe.mp4"
     try:
+        probe_out.parent.mkdir(parents=True, exist_ok=True)
         r = subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
              "-i", "color=c=black:s=320x240:d=0.2",
