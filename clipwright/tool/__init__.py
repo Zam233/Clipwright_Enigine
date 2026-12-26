@@ -21,6 +21,7 @@ from clipwright.tool.audio import (
 )
 from clipwright.tool.base import BaseTool
 from clipwright.tool.chroma_key import ChromaKeyTool
+from clipwright.tool.clip_framing_tool import SetClipFramingTool
 from clipwright.tool.color import ColorCorrectTool, ColorMatchTool, LutApplyTool
 from clipwright.tool.content_query import ContentQueryTool
 from clipwright.tool.event_spot import EventSpotTool
@@ -231,6 +232,8 @@ def register_builtin_tools() -> None:
         RecognizeAssetTool(),
         ReadAssetRecognitionTool(),
         SetAudioStrategyTool(),
+        # —— 口播自主构图运镜（M4 B4.6）——
+        SetClipFramingTool(),
     ]
     for tool in tools:
         ToolRegistry.register(tool)
@@ -290,6 +293,7 @@ __all__ = [
     "WhisperTranscribeTool",
     "SpeechActivityTool",
     "TimelineViewTool",
+    "SetClipFramingTool",
     "ProjectMemoryTool",
     "EventSpotTool",
     "ContentQueryTool",
