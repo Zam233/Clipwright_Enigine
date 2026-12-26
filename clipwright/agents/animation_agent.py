@@ -111,22 +111,15 @@ def _pure_easing(value: Any, default: str = "ease-out") -> str:
 
 
 def _pure_mid_time(dur: float, ratio: float = 0.34) -> float:
-    dur_f = float(dur)
-    t = round(dur_f * ratio, 3)
-    t = max(0.02, min(max(0.02, dur_f - 0.02), t))
-    if t >= dur_f:
-        t = round(max(0.02, dur_f / 2.0), 3)
-    if t <= 0:
-        t = round(max(0.01, dur_f / 2.0), 3)
-    return t
+    return max(0.001, min(round(dur - 0.001, 3), round(dur * ratio, 3)))
 
 
-def _pure_safe_font(bible: Any, fallback: str = "sans-serif") -> str:
+def _pure_safe_font(bible: Any, fallback: str = "sans-serif", *, role: str = "body") -> str:
     fam = fallback
     try:
         typo = getattr(bible, "typography", None)
         fam = str(
-            getattr(typo, "body_family", "")
+            getattr(typo, f"{role}_family", "")
             or getattr(typo, "font_family", "")
             or fallback
         ).strip() or fallback
@@ -142,336 +135,293 @@ def _pure_safe_font(bible: Any, fallback: str = "sans-serif") -> str:
     return fallback
 
 
+def _pure_rect(
+    element_id: str, color: str, box: tuple[int, int, int, int],
+    *, radius: int = 0, keyframes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    x, y, w, h = box
+    return {
+        "type": "shape", "shape": "rect", "id": element_id,
+        "x": x, "y": y, "width": w, "height": h,
+        "background": color, "border_radius": radius,
+        **({"keyframes": keyframes} if keyframes else {}),
+    }
+
+
+def _pure_mg(layer: str, idx: int, width: int, height: int, dur: float,
+             elements: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "animation_id": f"sb_{layer}_{idx}", "width": width, "height": height,
+        "duration_sec": dur, "style": {"background": "transparent"}, "elements": elements,
+    }
+
+
+def _pure_intent(scene: dict[str, Any], key: str) -> dict[str, Any]:
+    value = scene.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def _pure_build_bg_mg(
     bible: Any, scene: dict[str, Any], idx: int, width: int, height: int, dur: float
 ) -> dict[str, Any]:
-    """构造 bg_anim：允许不透明背景（底色来自 StyleBible）+ 轻量动态底纹。"""
-    palette = dict(getattr(bible, "palette", {}) or {})
-    bg = str(palette.get("background") or palette.get("bg") or "#0f1115")
-    border = str(palette.get("border") or bg)
-    accent = str(palette.get("accent") or palette.get("primary") or "#38bdf8")
-    pattern = str(
-        getattr(getattr(bible, "background", None), "pattern", "solid") or "solid"
-    ).strip().lower()
-    dur_r = round(float(dur), 3)
-    mid = _pure_mid_time(dur_r, 0.45)
-    elements: list[dict[str, Any]] = [
-        {
-            "type": "bg",
-            "id": f"sb_bg_{idx}",
-            "name": "StyleBible 背景色",
-            "background": bg,
-            "keyframes": [
-                {"time": 0.0, "opacity": 1.0, "easing": "linear"},
-                {"time": dur_r, "opacity": 1.0},
-            ],
-        }
-    ]
-    # 安全区内低调移动底纹带（避免覆盖中心主体与字幕带）
-    band_h = max(3, int(height * 0.045))
-    band_w = max(16, int(width * 0.26))
-    band_x = max(0, int(width * 0.06))
-    band_y = max(2, min(height - band_h - 2, int(height * 0.72)))
-    elements.append({
-        "type": "shape",
-        "id": f"sb_tex_band_{idx}",
-        "name": "动态底纹带",
-        "shape": "rect",
-        "x": band_x,
-        "y": band_y,
-        "width": band_w,
-        "height": band_h,
-        "background": border,
-        "border_radius": band_h,
-        "keyframes": [
-            {"time": 0.0, "opacity": 0.28, "translate_x": -10, "easing": "ease-in-out"},
-            {"time": mid, "opacity": 0.52, "translate_x": 0, "easing": "ease-in-out"},
-            {"time": dur_r, "opacity": 0.28, "translate_x": 10},
-        ],
-    })
-    if pattern == "grid":
-        line_w = max(2, int(width * 0.006))
-        line_h = max(16, int(height * 0.56))
-        line_x = max(3, int(width * 0.18))
-        line_y = max(3, int(height * 0.10))
-        elements.append({
-            "type": "shape",
-            "id": f"sb_grid_line_{idx}",
-            "name": "网格纹理",
-            "shape": "rect",
-            "x": line_x,
-            "y": line_y,
-            "width": line_w,
-            "height": line_h,
-            "background": border,
-            "border_radius": line_w,
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.22, "translate_y": -6, "easing": "ease-in-out"},
-                {"time": mid, "opacity": 0.40, "translate_y": 0, "easing": "ease-in-out"},
-                {"time": dur_r, "opacity": 0.22, "translate_y": 6},
-            ],
-        })
+    from random import Random
+
+    bg = bible.background
+    intent = _pure_intent(scene, "background_intent")
+    # The storyboard directs density and motion, while the Bible owns the available inks.
+    aliases = {"paper": "paper_grain", "grain": "paper_grain", "flat": "solid"}
+    pattern = str(intent.get("pattern") or intent.get("mode") or "").lower().replace("-", "_")
+    pattern = aliases.get(pattern, pattern)
+    if intent.get("locked_by_style_bible") or pattern not in {"solid", "gradient", "grid", "paper_grain"}:
+        pattern = bg.pattern
+    density = {"sparse": 0.65, "dense": 1.35}.get(str(intent.get("density")), 1.0)
+    animated = intent.get("motion") not in (False, "still", "static")
+    alpha = max(0.0, min(0.28, bg.texture_opacity * density))
+    mid = _pure_mid_time(dur, 0.5)
+    elements: list[dict[str, Any]] = [{"type": "bg", "id": f"sb_bg_{idx}", "background": bg.color}]
+
+    def pulse(opacity: float, dx: int = 0, dy: int = 0) -> list[dict[str, Any]]:
+        if not animated:
+            return [{"time": 0.0, "opacity": opacity}, {"time": dur, "opacity": opacity}]
+        return [
+            {"time": 0.0, "opacity": opacity * 0.45, "translate_x": 0, "translate_y": 0},
+            {"time": mid, "opacity": opacity, "translate_x": dx, "translate_y": dy, "easing": "ease-in-out"},
+            {"time": dur, "opacity": opacity * 0.45, "translate_x": 0, "translate_y": 0},
+        ]
+
+    if pattern == "gradient":
+        stops = bg.gradient if len(bg.gradient) > 1 else [bg.color, bible.palette["surface"]]
+        gradient = f"linear-gradient({bg.gradient_angle}deg, {', '.join(stops)})"
+        elements.append(_pure_rect("gradient_field", gradient, (0, 0, width, height),
+                                   keyframes=pulse(0.95)))
+    elif pattern == "grid":
+        count = round(8 * density)
+        ink = bible.palette["text"]
+        for i in range(1, count):
+            x, y = width * i // count, height * i // count
+            elements.extend([
+                _pure_rect(f"grid_col_{i}", ink, (x, 0, max(1, width // 480), height),
+                           keyframes=pulse(alpha, dx=max(2, width // 180))),
+                _pure_rect(f"grid_row_{i}", ink, (0, y, width, max(1, height // 300)),
+                           keyframes=pulse(alpha, dy=max(2, height // 180))),
+            ])
     elif pattern == "paper_grain":
-        dot = max(4, int(min(width, height) * 0.014))
-        dot_x = max(4, width - dot - int(width * 0.10))
-        dot_y = max(4, int(height * 0.16))
-        elements.append({
-            "type": "shape",
-            "id": f"sb_grain_dot_{idx}",
-            "name": "纸纹颗粒",
-            "shape": "rect",
-            "x": dot_x,
-            "y": dot_y,
-            "width": dot,
-            "height": dot,
-            "background": accent,
-            "border_radius": max(2, dot // 2),
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.10, "easing": "ease-in-out"},
-                {"time": mid, "opacity": 0.24, "easing": "ease-in-out"},
-                {"time": dur_r, "opacity": 0.10},
-            ],
-        })
-    return {
-        "animation_id": f"sb_bg_{idx}",
-        "width": int(width),
-        "height": int(height),
-        "duration_sec": dur_r,
-        "style": {"background": "transparent"},
-        "elements": elements,
-    }
+        # Stable stratified placement avoids visible clusters and temporal noise.
+        random = Random(811)
+        columns, rows = round(7 * density), 5
+        short_edge = min(width, height)
+        for i in range(columns * rows):
+            x = round(width * (i % columns + random.uniform(0.14, 0.78)) / columns)
+            y = round(height * (i // columns + random.uniform(0.14, 0.78)) / rows)
+            w = min(width - x, max(2, round(short_edge * random.uniform(0.008, 0.024))))
+            h = min(height - y, max(1, round(short_edge * random.uniform(0.003, 0.008))))
+            elements.append(_pure_rect(
+                f"paper_fiber_{i}", bible.palette["text"], (x, y, w, h), radius=h,
+                keyframes=pulse(alpha * random.uniform(0.55, 1.0), dx=max(1, width // 250)),
+            ))
+    return _pure_mg("bg", idx, width, height, dur, elements)
+
+
+def _pure_transition(scene: dict[str, Any], motion: Any, idx: int, dur: float) -> tuple[str, float, str]:
+    intent = _pure_intent(scene, "transition_intent")
+    style_default = "fade_in" if idx == 0 else motion.transition
+    transition = style_default if intent.get("locked_by_style_bible") else intent.get("type") or style_default
+    value = str(transition).strip().lower().replace("-", "_")
+    kind, _, suffix = value.partition("_")
+    kind = {"slide": "push", "dissolve": "fade", "crossfade": "fade", "none": "cut",
+            "hard": "cut", "mask": "wipe", "pull": "push"}.get(kind, kind)
+    if kind not in {"cut", "fade", "push", "wipe"}:
+        kind = "fade"
+    direction = str(intent.get("direction") or suffix or ("left" if idx % 2 else "right"))
+    if direction not in {"left", "right", "up", "down"}:
+        direction = "left"
+    try:
+        seconds = float(intent.get("duration_sec", motion.transition_duration_sec))
+    except (TypeError, ValueError):
+        seconds = motion.transition_duration_sec
+    if intent.get("locked_by_style_bible"):
+        seconds = motion.transition_duration_sec
+    return kind, round(min(max(0.04, seconds), dur * 0.40), 3), direction
 
 
 def _pure_build_main_mg(
-    bible: Any,
-    scene: dict[str, Any],
-    idx: int,
-    width: int,
-    height: int,
-    dur: float,
-    *,
-    image_src: str = "",
+    bible: Any, scene: dict[str, Any], idx: int, width: int, height: int, dur: float,
+    *, image_src: str = "",
 ) -> dict[str, Any]:
-    """构造 main_anim：透明主体卡片 + 标题/副标题（不透明背景禁止）。"""
-    palette = dict(getattr(bible, "palette", {}) or {})
-    text_color = str(palette.get("text") or palette.get("foreground") or "#f8fafc")
-    surface = str(palette.get("surface") or palette.get("background") or "#0f1115")
-    accent = str(palette.get("accent") or palette.get("primary") or "#38bdf8")
-    font = _pure_safe_font(bible)
-    ease = _pure_easing(getattr(getattr(bible, "motion", None), "curve", "ease-out"))
-    dur_r = round(float(dur), 3)
-    mid = _pure_mid_time(dur_r, 0.34)
-    late = _pure_mid_time(dur_r, 0.48)
-
-    margin_x = max(10, int(width * 0.08))
-    card_w = max(40, width - 2 * margin_x)
-    card_x = margin_x
-    card_y = max(8, int(height * 0.15))
-    card_max_h = max(36, int(height * 0.70) - card_y)
-    card_h = max(36, min(int(height * 0.56), card_max_h))
-    title_size = max(20, min(72, int(card_h * 0.27)))
-    sub_size = max(18, min(40, int(title_size * 0.5)))
-    if sub_size > max(18, title_size - 4):
-        sub_size = max(18, title_size - 4)
-
-    title_max_chars = max(6, min(22, int((card_w - 20) / max(title_size, 12))))
-    title_src = (
-        scene.get("title")
-        or scene.get("visual_metaphor")
-        or scene.get("metaphor")
-        or f"第{idx + 1}幕"
+    palette, typography = bible.palette, bible.typography
+    body = _pure_safe_font(bible)
+    heading = _pure_safe_font(bible, role="heading")
+    ease = _pure_easing(bible.motion.easing)
+    kind, seconds, direction = _pure_transition(scene, bible.motion, idx, dur)
+    settle = seconds if kind != "cut" else _pure_mid_time(dur, 0.24)
+    camera = str(scene.get("camera_type") or scene.get("camera") or "").lower().replace("-", "_")
+    composition = str(scene.get("composition") or "").lower().replace("-", "_")
+    focus = {"left": 0.42, "right": 0.58, "left_focus": 0.42, "right_focus": 0.58}.get(composition, 0.50)
+    cx = round(width * focus)
+    zone = round(width * (0.70 if focus != 0.50 else 0.80))
+    edge = cx - zone // 2
+    scene_title = _pure_clean_text(scene.get("title"), 40) or f"第{idx + 1}幕"
+    metaphor = str(scene.get("visual_metaphor") or scene.get("metaphor") or "")
+    diagram = _pure_intent(scene, "diagram")
+    description = str(scene.get("description") or "")
+    # A written metaphor can override an older automatic marker in the description.
+    subject = f"{diagram.get('type', '')} {metaphor}".lower()
+    formats = (
+        ("compare", ("compare", "comparison", "对照", "对比", "左右")),
+        ("process", ("process", "flow", "流程", "步骤", "因果", "链")),
+        ("data", ("bar_chart", "trend", "柱状", "趋势", "数据")),
+        ("orbit", ("orbit", "cycle", "循环", "轨道", "环绕")),
     )
-    title = _pure_clean_text(title_src, title_max_chars) or f"第{idx + 1}幕"
-    sub_max_chars = max(8, min(40, int((card_w - 24) / max(sub_size, 12))))
-    subtitle = ""
-    for cand in (
-        scene.get("narration"),
-        scene.get("voiceover_script"),
-        scene.get("description"),
-        scene.get("visual_metaphor"),
-        scene.get("metaphor"),
-    ):
-        cleaned = _pure_clean_text(cand, sub_max_chars)
-        if cleaned and cleaned.lower() != title.lower():
-            subtitle = cleaned
-            break
-    if not subtitle:
-        alt = _pure_clean_text(
-            scene.get("visual_metaphor") or scene.get("metaphor") or "分步图解", sub_max_chars
-        )
-        subtitle = alt if alt and alt.lower() != title.lower() else "动态图解"
+    layout = next((name for name, terms in formats if any(term in subject for term in terms)), "")
+    if not layout:
+        layout = next((name for name, terms in formats if any(term in description.lower() for term in terms)), "concept")
+    if composition == "split_compare" and layout == "concept":
+        layout = "compare"
+    scale_basis = min(height, round(width * 0.8))
+    title_size = max(18, round(scale_basis * (0.083 if composition == "headline_hero" else 0.066)))
+    small = max(18, round(scale_basis * 0.042))
+    top = round(height * (0.10 if composition == "diagram_focus" else 0.16))
+    diagram_top = round(height * 0.34)
+    diagram_h = round(height * 0.22)
+    mid_y = diagram_top + diagram_h // 2
+    elements: list[dict[str, Any]] = []
 
-    accent_y = card_y + max(8, int(card_h * 0.10))
-    accent_h = max(4, int(card_h * 0.022))
-    accent_w = max(28, int(card_w * 0.16))
-    accent_x = card_x + max(12, int(card_w * 0.05))
-    title_y = card_y + int(card_h * 0.24)
-    sub_y = card_y + int(card_h * 0.58)
+    def shape(name: str, color: str, x: int, y: int, w: int, h: int, radius: int = 0) -> None:
+        elements.append(_pure_rect(name, color, (x, y, max(1, w), max(1, h)), radius=radius))
 
-    elements: list[dict[str, Any]] = [
-        {
-            "type": "shape",
-            "id": f"sb_card_{idx}",
-            "name": "主体卡片",
-            "shape": "rect",
-            "x": card_x,
-            "y": card_y,
-            "width": card_w,
-            "height": card_h,
-            "background": surface,
-            "border_radius": max(8, int(min(width, height) * 0.03)),
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.0, "translate_y": 14, "easing": ease},
-                {"time": mid, "opacity": 1.0, "translate_y": 0, "easing": ease},
-                {"time": dur_r, "opacity": 1.0, "translate_y": 0},
-            ],
-        },
-        {
-            "type": "shape",
-            "id": f"sb_accent_chip_{idx}",
-            "name": "强调条",
-            "shape": "rect",
-            "x": accent_x,
-            "y": accent_y,
-            "width": accent_w,
-            "height": accent_h,
-            "background": accent,
-            "border_radius": accent_h,
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.0, "translate_x": -12, "easing": ease},
-                {"time": mid, "opacity": 1.0, "translate_x": 0, "easing": ease},
-                {"time": dur_r, "opacity": 1.0, "translate_x": 4},
-            ],
-        },
-        {
-            "type": "text",
-            "id": f"sb_title_{idx}",
-            "name": "主体标题",
-            "content": title,
-            "x": "center",
-            "y": title_y,
-            "font_size": title_size,
-            "font_color": text_color,
-            "font_family": font,
-            "font_weight": "bold",
-            "text_align": "center",
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.0, "translate_y": 18, "easing": ease},
-                {"time": mid, "opacity": 1.0, "translate_y": 0, "easing": ease},
-                {"time": dur_r, "opacity": 1.0, "translate_y": 0},
-            ],
-        },
-    ]
-    if subtitle:
-        elements.append({
-            "type": "text",
-            "id": f"sb_subtitle_{idx}",
-            "name": "主体副标题",
-            "content": subtitle,
-            "x": "center",
-            "y": sub_y,
-            "font_size": sub_size,
-            "font_color": text_color,
-            "font_family": font,
-            "text_align": "center",
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.0, "translate_y": 14, "easing": ease},
-                {"time": late, "opacity": 1.0, "translate_y": 0, "easing": ease},
-                {"time": dur_r, "opacity": 1.0, "translate_y": 0},
-            ],
-        })
+    def text(name: str, content: str, x: int, y: int, w: int, size: int, *, title: bool = False) -> str:
+        value = _pure_clean_text(content, max(2, w // size))
+        if value and all(e.get("content") != value for e in elements):
+            elements.append({
+                "type": "text", "id": name, "content": value, "font_color": palette["text"],
+                "x": x, "y": y, "width": w, "text_align": "center", "font_size": size,
+                "font_family": heading if title else body,
+                "font_weight": str(typography.weight if title else typography.body_weight),
+            })
+        return value
+
+    surface, accent, secondary = (palette[k] for k in ("surface", "accent", "secondary"))
+    text("scene_title", scene_title, edge, top, zone, title_size, title=True)
+    items = diagram.get("items") if isinstance(diagram.get("items"), list) else []
+    labels = [str(item.get("label") or "") if isinstance(item, dict) else str(item) for item in items[:5]]
+    step = max(3, round(scale_basis * 0.013))
+    ornament = min(zone // 7, diagram_h // 2)
     if image_src:
-        img_w = max(36, int(card_w * 0.22))
-        img_h = max(26, int(img_w * 0.62))
-        ix = max(0, card_x + card_w - img_w - 12)
-        iy = max(0, card_y + 12)
-        elements.append({
-            "type": "image",
-            "id": f"sb_image_{idx}",
-            "name": "可选生成插画",
-            "src": image_src,
-            "x": ix,
-            "y": iy,
-            "width": img_w,
-            "height": img_h,
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.0, "easing": ease},
-                {"time": mid, "opacity": 1.0, "easing": ease},
-                {"time": dur_r, "opacity": 1.0},
-            ],
-        })
-    return {
-        "animation_id": f"sb_main_{idx}",
-        "width": int(width),
-        "height": int(height),
-        "duration_sec": dur_r,
-        "style": {"background": "transparent", "font_family": font},
-        "elements": elements,
-    }
+        elements.append({"type": "image", "id": f"sb_image_{idx}", "src": image_src,
+                         "x": cx - zone // 4, "y": diagram_top,
+                         "width": zone // 2, "height": diagram_h})
+    elif layout == "compare":
+        gap = max(8, zone // 18)
+        card = (zone - gap) // 2
+        for i, color in enumerate((secondary, accent)):
+            x = edge + i * (card + gap)
+            shape(f"compare_panel_{i}", surface, x, diagram_top, card, diagram_h, step * 2)
+            shape(f"compare_ink_{i}", color, x + card // 4, mid_y - step // 2, card // 2, step, step)
+            if i < len(labels):
+                text(f"compare_label_{i}", labels[i], x, mid_y + 2 * step, card, small)
+    elif layout == "process":
+        nodes = max(3, len(labels))
+        col = zone // nodes
+        shape("process_path", secondary, edge + col // 2, mid_y, col * (nodes - 1), step // 2, step)
+        for i in range(nodes):
+            x = edge + i * col
+            shape(f"process_node_{i}", accent if i == nodes - 1 else surface,
+                  x + (col - ornament) // 2, mid_y - ornament // 2, ornament, ornament, ornament // 2)
+            if i < len(labels):
+                text(f"process_label_{i}", labels[i], x, mid_y + ornament // 2 + step, col, small)
+    elif layout == "data" and items and all(
+        isinstance(item, dict) and isinstance(item.get("value"), (int, float))
+        and 0 <= item["value"] < float("inf") for item in items[:5]
+    ):
+        bars = items[:5]
+        peak = max((item["value"] for item in bars), default=1) or 1
+        col = zone // len(bars)
+        shape("chart_axis", secondary, edge, diagram_top + diagram_h, zone, step // 2)
+        for i, item in enumerate(bars):
+            x = edge + i * col
+            bar = max(1, round(diagram_h * item["value"] / peak))
+            shape(f"chart_bar_{i}", accent, x + col // 4, diagram_top + diagram_h - bar, col // 2, bar, step)
+            text(f"chart_label_{i}", labels[i], x, diagram_top + diagram_h + step, col, small)
+    elif layout == "data":
+        # Without numbers from the storyboard, visualize the idea of a metric without inventing values.
+        shape("metric_axis_x", secondary, cx - 2 * ornament, diagram_top + diagram_h, 4 * ornament, step)
+        shape("metric_axis_y", secondary, cx - 2 * ornament, diagram_top, step, diagram_h)
+        shape("metric_focus", accent, cx - ornament // 2, mid_y - ornament // 2,
+              ornament, ornament, ornament // 2)
+    else:
+        shape("concept_field", surface, cx - diagram_h, diagram_top, 2 * diagram_h, diagram_h, diagram_h // 2)
+        shape("concept_core", accent, cx - ornament // 2, mid_y - ornament // 2,
+              ornament, ornament, ornament // 2)
+        if layout == "orbit":
+            for i, x in enumerate((cx - ornament, cx + ornament)):
+                shape(f"orbit_satellite_{i}", secondary, x - step, mid_y - step,
+                      step * 2, step * 2, step)
+
+    caption = str(scene.get("narration") or scene.get("voiceover_script") or metaphor or "")
+    if caption:
+        text("scene_context", caption, edge, round(height * 0.68), zone, small)
+
+    distance = round(width * 0.045)
+    pan = {
+        "pan_left": -distance, "pan_right": distance, "pan_follow": distance,
+        "pan": distance, "parallax_pan": distance,
+    }.get(camera, 0)
+    zoom = {"push_in": 1.10, "zoom_focus": 1.12, "zoom_in": 1.12,
+            "pull_out": 0.92, "zoom_out": 0.92}.get(camera, 1.0)
+    shifts = {"left": (width, 0), "right": (-width, 0), "up": (0, height), "down": (0, -height)}
+    dx, dy = shifts[direction] if kind == "push" else (0, 0)
+    for element in elements:
+        x, y = element["x"], element["y"]
+        mx = x + element.get("width", 0) / 2
+        my = y + element.get("height", element.get("font_size", 0)) / 2
+        drift = pan if element["type"] != "text" or camera != "parallax_pan" else pan // 3
+        element["keyframes"] = [
+            {"time": 0.0, "translate_x": dx, "translate_y": dy,
+             "opacity": 1.0 if kind in {"cut", "wipe", "push"} else 0.0, "easing": ease},
+            {"time": settle, "translate_x": 0, "translate_y": 0, "opacity": 1.0, "scale": 1.0, "easing": ease},
+            {"time": dur, "translate_x": round(drift + (mx - cx) * (zoom - 1)),
+             "translate_y": round((my - height * 0.42) * (zoom - 1)), "opacity": 1.0, "scale": zoom},
+        ]
+    return _pure_mg("main", idx, width, height, dur, elements)
 
 
 def _pure_build_accent_mg(
     bible: Any, scene: dict[str, Any], idx: int, width: int, height: int, dur: float
 ) -> dict[str, Any]:
-    """构造 accent_anim：透明强调条/角标，承担幕间推拉与强调动效。"""
-    palette = dict(getattr(bible, "palette", {}) or {})
-    accent = str(palette.get("accent") or palette.get("primary") or "#38bdf8")
-    secondary = str(palette.get("secondary") or palette.get("text") or accent)
-    ease = _pure_easing(getattr(getattr(bible, "motion", None), "curve", "ease-out"))
-    dur_r = round(float(dur), 3)
-    mid = _pure_mid_time(dur_r, 0.30)
-    bar_w = max(24, int(width * 0.18))
-    bar_h = max(4, int(height * 0.018))
-    bar_x = max(4, int(width * 0.08))
-    bar_y = max(4, int(height * 0.08))
-    corner_w = max(8, int(width * 0.025))
-    corner_h = max(8, int(height * 0.045))
-    corner_x = max(4, width - corner_w - int(width * 0.07))
-    corner_y = max(4, int(height * 0.08))
-    elements: list[dict[str, Any]] = [
-        {
-            "type": "shape",
-            "id": f"sb_accent_bar_{idx}",
-            "name": "强调滑入条",
-            "shape": "rect",
-            "x": bar_x,
-            "y": bar_y,
-            "width": bar_w,
-            "height": bar_h,
-            "background": accent,
-            "border_radius": bar_h,
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.0, "translate_x": -18, "easing": ease},
-                {"time": mid, "opacity": 1.0, "translate_x": 0, "easing": ease},
-                {"time": dur_r, "opacity": 0.75, "translate_x": 6},
-            ],
-        },
-        {
-            "type": "shape",
-            "id": f"sb_accent_corner_{idx}",
-            "name": "幕间强调角标",
-            "shape": "rect",
-            "x": corner_x,
-            "y": corner_y,
-            "width": corner_w,
-            "height": corner_h,
-            "background": secondary,
-            "border_radius": max(2, int(corner_w * 0.2)),
-            "keyframes": [
-                {"time": 0.0, "opacity": 0.32, "translate_y": 0, "easing": "ease-in-out"},
-                {"time": mid, "opacity": 0.92, "translate_y": 4, "easing": "ease-in-out"},
-                {"time": dur_r, "opacity": 0.32, "translate_y": 0},
-            ],
-        },
-    ]
-    return {
-        "animation_id": f"sb_accent_{idx}",
-        "width": int(width),
-        "height": int(height),
-        "duration_sec": dur_r,
-        "style": {"background": "transparent"},
-        "elements": elements,
-    }
+    kind, seconds, direction = _pure_transition(scene, bible.motion, idx, dur)
+    color = bible.palette["accent"]
+    ease = _pure_easing(bible.motion.easing)
+    # The rule also marks the scene entrance on hard cuts and stays above the story diagram.
+    rule = _pure_rect("scene_rule", color, (width // 12, height // 18, width // 8, max(2, height // 110)),
+                      keyframes=[{"time": 0.0, "scale_x": 0.2, "easing": ease},
+                                 {"time": seconds, "scale_x": 1.0}, {"time": dur, "scale_x": 1.0}])
+    elements = [rule]
+    if kind == "wipe":
+        axis = "translate_y" if direction in {"up", "down"} else "translate_x"
+        distance = height if axis == "translate_y" else width
+        offset = -distance if direction in {"left", "up"} else distance
+        elements.append(_pure_rect("wipe_mask", bible.background_color, (0, 0, width, height), keyframes=[
+            {"time": 0.0, axis: 0, "opacity": 1.0, "easing": ease},
+            {"time": seconds, axis: offset, "opacity": 1.0},
+            {"time": dur, axis: offset, "opacity": 0.0},
+        ]))
+    elif kind == "fade":
+        elements.append(_pure_rect("fade_mask", bible.background_color, (0, 0, width, height), keyframes=[
+            {"time": 0.0, "opacity": 0.82, "easing": ease},
+            {"time": seconds, "opacity": 0.0}, {"time": dur, "opacity": 0.0},
+        ]))
+    elif kind == "push":
+        axis = "translate_y" if direction in {"up", "down"} else "translate_x"
+        offset = height if axis == "translate_y" else width
+        if direction in {"left", "up"}:
+            offset = -offset
+        box = (0, 0, width, max(2, height // 24)) if axis == "translate_y" else (0, 0, max(2, width // 24), height)
+        elements.append(_pure_rect("push_edge", color, box, keyframes=[
+            {"time": 0.0, axis: 0, "opacity": 0.9, "easing": ease},
+            {"time": seconds, axis: offset, "opacity": 0.0},
+            {"time": dur, axis: offset, "opacity": 0.0},
+        ]))
+    return _pure_mg("accent", idx, width, height, dur, elements)
 
 
 class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
@@ -1256,8 +1206,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             layer = str((getattr(tr, "metadata", None) or {}).get("layer") or "").strip()
             if layer not in ("bg_anim", "main_anim", "accent_anim") or layer in layers:
                 continue
+            clips = list(getattr(tr, "clips", None) or [])
             valid = []
-            for cl in getattr(tr, "clips", None) or []:
+            for cl in clips:
                 if getattr(cl, "enabled", True) is False:
                     continue
                 mg = (getattr(cl, "metadata", None) or {}).get("mg_def")
@@ -1268,7 +1219,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     if not ok:
                         continue
                 valid.append(cl)
-            if valid:
+            if valid and len(valid) == len(clips):
                 layers[layer] = tr
         return layers
 
@@ -1315,6 +1266,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     "narration": str(cm.get("narration") or cm.get("voiceover_script") or ""),
                     "voiceover_script": str(cm.get("voiceover_script") or cm.get("narration") or ""),
                     "keywords": list(cm.get("keywords") or []),
+                    "diagram": dict(cm["diagram"]) if isinstance(cm.get("diagram"), dict) else {},
                     "visual_metaphor": str(cm.get("visual_metaphor") or ""),
                     "camera_type": str(cm.get("camera_type") or ""),
                     "composition": str(cm.get("composition") or ""),
@@ -1430,7 +1382,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             except (TypeError, ValueError):
                 du = 1.0
             st = round(max(0.0, st), 3)
-            du = round(max(0.2, du), 3)
+            du = round(max(0.01, du), 3)
             out = dict(sc)
             out["scene_index"] = i
             out["scene_id"] = str(out.get("scene_id") or f"s{i + 1}")
@@ -1615,75 +1567,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             self._record_pure_image_info(timeline, info)
             return info, ""
 
-    def _append_generated_image_to_main_layer(
-        self,
-        timeline: Any,
-        image_src: str,
-        width: int,
-        height: int,
-    ) -> bool:
-        if not image_src:
-            return False
-        try:
-            from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
-        except Exception:  # noqa: BLE001
-            return False
-        for tr in getattr(timeline, "tracks", None) or []:
-            if str(getattr(tr, "kind", "") or "") != "animation":
-                continue
-            layer = str((getattr(tr, "metadata", None) or {}).get("layer") or "")
-            if layer != "main_anim":
-                continue
-            for cl in getattr(tr, "clips", None) or []:
-                meta = dict(getattr(cl, "metadata", None) or {})
-                if meta.get("_generated_image_attached"):
-                    return True
-                mg = copy.deepcopy(meta.get("mg_def"))
-                if not isinstance(mg, dict) or not isinstance(mg.get("elements"), list):
-                    continue
-                w = int(mg.get("width") or width)
-                h = int(mg.get("height") or height)
-                iw = max(32, int(w * 0.18))
-                ih = max(24, int(iw * 0.62))
-                ix = max(0, w - iw - max(8, int(w * 0.06)))
-                iy = max(4, int(h * 0.06))
-                dur = float(mg.get("duration_sec") or getattr(cl, "duration_sec", 1.0) or 1.0)
-                dur_r = round(max(0.2, dur), 3)
-                mid = _pure_mid_time(dur_r, 0.3)
-                mg["elements"].append({
-                    "type": "image",
-                    "id": "sb_generated_image",
-                    "name": "可选生成插画",
-                    "src": image_src,
-                    "x": ix,
-                    "y": iy,
-                    "width": iw,
-                    "height": ih,
-                    "keyframes": [
-                        {"time": 0.0, "opacity": 0.0, "easing": "ease-out"},
-                        {"time": mid, "opacity": 1.0, "easing": "ease-out"},
-                        {"time": dur_r, "opacity": 1.0},
-                    ],
-                })
-                ok, _ = validate_mg_json(mg, strict_endpoints=True)
-                if not ok:
-                    mg, _ = repair_mg_json(mg)
-                    ok, _ = validate_mg_json(mg, strict_endpoints=True)
-                if not ok:
-                    return False
-                try:
-                    from clipwright.animation.mg_renderer import MGRenderer
-
-                    new_html = MGRenderer.render(mg, {}, width=w, height=h)
-                except Exception:  # noqa: BLE001
-                    new_html = meta.get("mg_html", "")
-                meta["mg_def"] = mg
-                meta["mg_html"] = new_html
-                meta["_generated_image_attached"] = True
-                cl.metadata = meta
-                return True
-        return False
-
     async def _ensure_pure_animation_layers(
         self,
         timeline: Any,
@@ -1758,29 +1641,49 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         meta["mode"] = "full_animation"
         meta["pure_animation"] = True
 
-        img_info, image_src = await self._attempt_pure_image_generate(
-            timeline, scenes, bible, context, input_data
-        )
-
+        build_inputs = {
+            "version": 2,
+            "scene_style": bible.scene_style(0),
+            "scenes": scenes,
+            "canvas": [width, height, fps],
+            "image_forbidden": self._ai_image_forbidden(input_data, context),
+        }
+        build_key = hashlib.sha256(json.dumps(
+            build_inputs, sort_keys=True, ensure_ascii=False, default=str,
+        ).encode("utf-8")).hexdigest()
         existing_layers = self._find_existing_pure_layers(timeline)
-        if len(existing_layers) == 3:
-            if image_src:
-                self._append_generated_image_to_main_layer(timeline, image_src, width, height)
+        expected_anchors = sorted((sc["scene_id"], sc["start_sec"], sc["duration_sec"]) for sc in scenes)
+        if len(existing_layers) == 3 and all(
+            track.metadata.get("pure_build_key") == build_key
+            and sorted((clip.scene_id or "", clip.start_sec, clip.duration_sec) for clip in track.clips)
+            == expected_anchors
+            for track in existing_layers.values()
+        ):
             info = {
                 "scene_count": len(scenes),
                 "layers": ["bg_anim", "main_anim", "accent_anim"],
                 "reused_layers": True,
                 "style_bible_theme": bible.visual_theme_id,
                 "background_color": bible.background_color,
-                "image_generate": img_info.get("status", ""),
+                "image_generate": (meta.get("pure_animation_image_generate") or {}).get("status", ""),
+                "clip_count": sum(len(tr.clips) for tr in existing_layers.values()),
             }
             meta["pure_animation_build"] = info
             return info
 
-        # 无完整三层：丢弃 marker/半成品动画轨，按 StyleBible 逐幕重建三层画布
+        for key in ("generated_image_url", "generated_image_path", "generated_image_consumed"):
+            meta.pop(key, None)
+        img_info, image_src = await self._attempt_pure_image_generate(
+            timeline, scenes, bible, context, input_data
+        )
+
+        # Rebuild the managed canvas layers and keep independent timeline tracks.
         timeline.tracks = [
-            t for t in (getattr(timeline, "tracks", None) or [])
-            if str(getattr(t, "kind", "") or "") != "animation"
+            t for t in timeline.tracks
+            if str(t.kind) != "animation" or not (
+                t.metadata.get("storyboard_markers") or t.metadata.get("pure_animation")
+                or t.metadata.get("layer") in {layer for layer, _ in _PURE_ANIM_LAYER_SPECS}
+            )
         ]
         max_idx = max(
             (int(getattr(t, "index", 0) or 0) for t in timeline.tracks), default=-1
@@ -1796,6 +1699,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     "layer": layer,
                     "pure_animation": True,
                     "style_bible_theme": bible.visual_theme_id,
+                    "pure_build_key": build_key,
                 },
             )
             timeline.tracks.append(tr)
@@ -1811,7 +1715,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         for idx, sc in enumerate(scenes):
             st = round(float(sc.get("start_sec", 0) or 0), 3)
-            dur = round(max(0.2, float(sc.get("duration_sec", 1.0) or 1.0)), 3)
+            dur = sc["duration_sec"]
             img_for_scene = image_src if idx == 0 else ""
             defs = {
                 "bg_anim": _pure_build_bg_mg(bible, sc, idx, width, height, dur),
