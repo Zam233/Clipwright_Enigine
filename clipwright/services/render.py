@@ -701,6 +701,106 @@ def _fmt_sec(v: float) -> str:
     return f"{v:g}"
 
 
+# ── 多图层 z-order 与纯动画画布辅助 ──────────────────────────
+
+_OVERLAY_LAYER_RANK = {
+    "bg_anim": 0,
+    "main_anim": 1,
+    "accent_anim": 2,
+    "text_mg": 3,
+    "text": 3,
+    "caption": 3,
+}
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_RGB_COLOR_RE = re.compile(
+    r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[0-9.]+)?\s*\)$"
+)
+
+
+def _is_valid_mg_def(mg_def: Any) -> bool:
+    """轻量结构校验：带非空 elements 列表的 dict 才视为可渲染 MGDef。"""
+    return (
+        isinstance(mg_def, dict)
+        and isinstance(mg_def.get("elements"), list)
+        and len(mg_def["elements"]) > 0
+    )
+
+
+def _overlay_layer_rank(layer: Any, default: int = 1) -> int:
+    if not layer:
+        return default
+    return _OVERLAY_LAYER_RANK.get(str(layer).strip().lower(), default)
+
+
+def _resolve_overlay_layer(track: Any, clip: Any = None, default: str = "main_anim") -> str:
+    cmeta = getattr(clip, "metadata", None) or {}
+    tmeta = getattr(track, "metadata", None) or {}
+    for raw in (cmeta.get("layer"), tmeta.get("layer")):
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    for raw in (getattr(track, "name", ""), getattr(track, "id", "")):
+        key = str(raw or "").strip().lower()
+        if key in _OVERLAY_LAYER_RANK:
+            return key
+    return default
+
+
+def _overlay_track_hidden(track: Any) -> bool:
+    if bool(getattr(track, "muted", False)):
+        return True
+    meta = getattr(track, "metadata", None) or {}
+    return (
+        meta.get("visible") is False
+        or meta.get("hidden") is True
+        or meta.get("invisible") is True
+    )
+
+
+def _normalize_ffmpeg_color(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    m = _HEX_COLOR_RE.match(s)
+    if m:
+        h = m.group(1).lower()
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        elif len(h) == 8:
+            h = h[:6]
+        return f"0x{h}"
+    if re.fullmatch(r"0x[0-9a-fA-F]{6}", s):
+        return "0x" + s[2:].lower()
+    m = _RGB_COLOR_RE.match(s)
+    if m:
+        r, g, b = (max(0, min(255, int(m.group(i)))) for i in (1, 2, 3))
+        return f"0x{r:02x}{g:02x}{b:02x}"
+    if re.fullmatch(r"[a-zA-Z]{3,20}", s):
+        return s.lower()
+    return None
+
+
+def _mg_def_background_color(mg_def: Any) -> str | None:
+    if not isinstance(mg_def, dict):
+        return None
+    for elem in mg_def.get("elements") or []:
+        if not isinstance(elem, dict):
+            continue
+        if str(elem.get("type") or "").strip().lower() not in ("bg", "background"):
+            continue
+        for key in ("background", "background_color", "color", "fill"):
+            color = _normalize_ffmpeg_color(elem.get(key))
+            if color:
+                return color
+    style = mg_def.get("style")
+    if isinstance(style, dict):
+        color = _normalize_ffmpeg_color(style.get("background"))
+        if color:
+            return color
+    return None
+
+
 # ── 转场漂移校正（O1：在整数 tick 上算） ────────────────────
 #
 # xfade 每处转场让成片缩短 transition_duration，下游字幕/MG/PIP/音频必须按
@@ -1486,6 +1586,32 @@ class RenderService:
         trimmed = await self._trim_segments_parallel(video_segments, width, height, fps, bitrate,
                                                      encoder, preset, progress_callback)
 
+        # 纯动画时间线（无实拍视频片段）：用 FFmpeg lavfi color 生成底层画布流，
+        # 使 MG 多图层动画 / 文本字幕 / 音频仍可按原合成链路正常出片。
+        if not video_segments and (hf_ov_local or text_overlays or overlay_segments):
+            _canvas_dur = self._resolve_pure_animation_duration(timeline)
+            if _canvas_dur > 0:
+                _bg_color = self._resolve_pure_animation_bg_color(timeline, hf_ov_local)
+                _canvas = self._generate_fallback(
+                    _canvas_dur, width, height, fps, "canvas", color=_bg_color,
+                )
+                if _canvas and _is_valid_video(_canvas):
+                    trimmed = [_canvas]
+                    video_segments = [{
+                        "asset_id": "",
+                        "source_path": "",
+                        "start_sec": 0.0,
+                        "duration_sec": _canvas_dur,
+                        "source_offset": 0.0,
+                        "speed": 1.0,
+                        "volume": 0.0,
+                        "metadata": {},
+                        "keyframes": [],
+                    }]
+                    self._final_ffmpeg_log.append(
+                        f"pure_animation: 无实拍视频，生成 {_canvas_dur:.2f}s 纯色画布 ({_bg_color})"
+                    )
+
         if self._fallback_count and self._fallback_count >= len(video_segments):
             raise ValueError("所有视频素材均无法渲染，请检查源文件和解码日志")
 
@@ -1669,17 +1795,30 @@ class RenderService:
     # ── 分段提取 ──────────────────────────────────
 
     def _extract_segments(self, timeline):
-        """按 kind 收集片段（内置分支 + 插件类型显式失败，见下）。"""
+        """按 kind 收集片段（内置分支 + 插件类型显式失败，见下）。
+
+        多图层动画/文字按 z-order（bg_anim < main_anim < accent_anim < caption/
+        text_mg）排序进入 ``hf_ov_local`` / ``text_overlays``；静音或不可见的
+        动画/文字轨跳过。动画 clip 只要带合法 ``mg_def`` 即进入 MG 渲染链路
+        （``mg_html`` 缺失时置空，由渲染阶段安全生成），不再被静默丢弃。
+        """
         video_segments, overlay_segments, text_overlays, audio_segments = [], [], [], []
-        hf_ov_local = []
+        hf_items: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        text_order: list[tuple[tuple[Any, ...], int]] = []
+        order_seq = 0
 
         for track in timeline.tracks:
             is_overlay = track.index > 0 and str(track.kind) in ("video", "image")
             for clip in (track.clips or []):
+                order_seq += 1
                 # 跳过禁用的片段
                 if getattr(clip, 'enabled', True) is False:
                     continue
                 k = str(clip.kind) if clip.kind else str(track.kind)
+                # 动画/文字轨静音或不可见 → 整轨不进入画面合成
+                # （视频轨 muted 只影响音频，不跳过视频画面，保持既有语义）
+                if k in ("animation", "text", "caption") and _overlay_track_hidden(track):
+                    continue
                 entry = dict(asset_id=clip.asset_id, start_sec=clip.start_sec,
                              duration_sec=clip.duration_sec, source_offset=clip.source_offset_sec,
                              speed=clip.speed, volume=clip.volume, opacity=clip.opacity,
@@ -1749,6 +1888,12 @@ class RenderService:
                     audio_segments.append(entry)
                 elif k in ("text", "caption"):
                     meta = clip.metadata or {}
+                    if meta.get("visible") is False or meta.get("invisible") is True:
+                        continue
+                    layer = _resolve_overlay_layer(
+                        track, clip,
+                        default="caption" if (k == "caption" or meta.get("category") == "caption") else "text",
+                    )
                     _provider = str(meta.get("text_provider_id") or "")
                     if _provider and _provider != "motion_spec":
                         from clipwright.animation.text_engine import TextMotionRegistry
@@ -1765,41 +1910,84 @@ class RenderService:
                                 f"TEXT_MG_HTML_MISSING: 文字 clip {clip.id} renderer=mg_hyperframes "
                                 "但没有 mg_html；拒绝回退 ASS/白字"
                             )
-                        hf_ov_local.append(dict(
-                            mg_html=self._ensure_mg_placeholders_filled(meta, clip.text or ""),
-                            start_sec=clip.start_sec,
-                            duration_sec=clip.duration_sec,
-                            _track_idx=track.index,
-                            mg_def=meta.get("mg_def"),
-                            mg_params=meta.get("mg_params") or {},
-                            anim_type=meta.get("anim_type") or "",
-                            category="text_mg",
+                        hf_items.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            dict(
+                                mg_html=self._ensure_mg_placeholders_filled(meta, clip.text or ""),
+                                start_sec=clip.start_sec,
+                                duration_sec=clip.duration_sec,
+                                _track_idx=track.index,
+                                mg_def=meta.get("mg_def"),
+                                mg_params=meta.get("mg_params") or {},
+                                anim_type=meta.get("anim_type") or "",
+                                layer=layer,
+                                category="text_mg",
+                            ),
                         ))
                     else:
                         # 旧时间线只读兼容：无 mg_html 的旧 clip 仍走 ASS
                         ov = self._extract_text_overlay(clip, track.index, text_overlays)
+                        text_order.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            len(text_overlays),
+                        ))
                         text_overlays.append(ov)
                 elif k == "animation":
                     meta = clip.metadata or {}
-                    if meta.get("renderer") == "mg_hyperframes" and meta.get("mg_html"):
-                        mg_html = self._ensure_mg_placeholders_filled(meta, clip.text or "")
+                    if meta.get("visible") is False or meta.get("invisible") is True:
+                        continue
+                    mg_def = meta.get("mg_def")
+                    has_hf_html = meta.get("renderer") == "mg_hyperframes" and bool(meta.get("mg_html"))
+                    has_valid_mg_def = _is_valid_mg_def(mg_def)
+                    if has_hf_html or has_valid_mg_def:
+                        raw_html = meta.get("mg_html") or ""
+                        mg_html = (
+                            self._ensure_mg_placeholders_filled(meta, clip.text or "")
+                            if raw_html else ""
+                        )
+                        layer = _resolve_overlay_layer(track, clip, default="main_anim")
                         # V3：把 mg_def/mg_params 一起带上——PIL 快路径需要结构化定义
                         # （按白名单判定是否可绕开 Chrome），只看 HTML 是判不出来的。
-                        hf_ov_local.append(dict(
-                            mg_html=mg_html, start_sec=clip.start_sec,
-                            duration_sec=clip.duration_sec, _track_idx=track.index,
-                            mg_def=meta.get("mg_def"),
-                            mg_params=meta.get("mg_params"),
-                            anim_type=meta.get("anim_type") or "",
+                        hf_items.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            dict(
+                                mg_html=mg_html, start_sec=clip.start_sec,
+                                duration_sec=clip.duration_sec, _track_idx=track.index,
+                                mg_def=mg_def if isinstance(mg_def, dict) else None,
+                                mg_params=(
+                                    meta.get("mg_params")
+                                    if isinstance(meta.get("mg_params"), dict) else {}
+                                ),
+                                anim_type=meta.get("anim_type") or "",
+                                layer=layer,
+                                category=str(meta.get("category") or "animation"),
+                            ),
                         ))
                     else:
-                        text_overlays.append(self._extract_animation_overlay(clip, track.index))
+                        layer = _resolve_overlay_layer(track, clip, default="main_anim")
+                        ov = self._extract_animation_overlay(clip, track.index)
+                        text_order.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            len(text_overlays),
+                        ))
+                        text_overlays.append(ov)
                 elif is_plugin_clip_kind(k):
                     # M4：插件类型必须由插件渲染回调产出媒体（M5 接入）。
                     # 这里显式失败，不允许像未知 kind 一样被静默丢弃。
                     raise RuntimeError(
                         f"片段类型 {k!r} 由插件提供，渲染回调尚未接入（M5）"
                     )
+
+        # 统一按 z-order（layer 优先级 + 原始 track.index + 时间起点）重排
+        hf_items.sort(key=lambda pair: pair[0])
+        hf_ov_local = [entry for _, entry in hf_items]
+        if text_order:
+            ordered_indices = [idx for _, idx in sorted(text_order, key=lambda pair: pair[0])]
+            text_overlays = [text_overlays[i] for i in ordered_indices]
         return video_segments, overlay_segments, text_overlays, audio_segments, hf_ov_local
 
     @staticmethod
@@ -2550,15 +2738,74 @@ class RenderService:
         except Exception:
             return False
 
-    def _generate_fallback(self, dur, width, height, fps, idx):
+    @staticmethod
+    def _resolve_pure_animation_duration(timeline: Any) -> float:
+        """纯动画时间线的画布时长：取 timeline.duration_sec 与可见片段最大结束值的较大者。"""
+        try:
+            tl_dur = float(getattr(timeline, "duration_sec", 0) or 0)
+        except (TypeError, ValueError):
+            tl_dur = 0.0
+        max_end = 0.0
+        for tr in getattr(timeline, "tracks", []) or []:
+            tkind = str(getattr(tr, "kind", "") or "")
+            if tkind == "audio":
+                continue
+            if tkind in ("animation", "text", "caption") and _overlay_track_hidden(tr):
+                continue
+            for cl in getattr(tr, "clips", []) or []:
+                if getattr(cl, "enabled", True) is False:
+                    continue
+                ckind = str(getattr(cl, "kind", "") or tkind)
+                if ckind == "audio":
+                    continue
+                try:
+                    end = (
+                        float(getattr(cl, "start_sec", 0) or 0)
+                        + float(getattr(cl, "duration_sec", 0) or 0)
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if end > max_end:
+                    max_end = end
+        if tl_dur > 0 and max_end > 0:
+            return max(tl_dur, max_end)
+        return tl_dur if tl_dur > 0 else max_end
+
+    @staticmethod
+    def _resolve_pure_animation_bg_color(
+        timeline: Any, hf_ov_local: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """纯动画底层画布颜色：style_bible.palette.background → bg_anim mg_def → 安全默认色。"""
+        meta = getattr(timeline, "metadata", None) or {}
+        if isinstance(meta, dict):
+            style_bible = meta.get("style_bible")
+            if isinstance(style_bible, dict):
+                palette = style_bible.get("palette")
+                if isinstance(palette, dict):
+                    color = _normalize_ffmpeg_color(palette.get("background"))
+                    if color:
+                        return color
+        for entry in hf_ov_local or []:
+            if not isinstance(entry, dict):
+                continue
+            layer = str(entry.get("layer") or "").strip().lower()
+            if layer != "bg_anim":
+                continue
+            color = _mg_def_background_color(entry.get("mg_def"))
+            if color:
+                return color
+        return "0x1a1a2e"
+
+    def _generate_fallback(self, dur, width, height, fps, idx, color: str | None = None):
         out = str(self._work_dir / f"fallback_{idx}.{_current_ext()}")
         encoder = _current_encoder()
         preset = _current_preset()
+        col = _normalize_ffmpeg_color(color) or "0x1a1a2e"
         try:
             # 超时按时长缩放：长片段（如 113s）色块编码超过固定 30s 会被误杀
             timeout = 60 + int(dur) * 6
             self._run_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                           f"color=c=0x1a1a2e:s={width}x{height}:r={_ffmpeg_fps(fps)}:d={dur}",
+                           f"color=c={col}:s={width}x{height}:r={_ffmpeg_fps(fps)}:d={_fmt_sec(float(dur))}",
                            *_encoder_stage_args(encoder, preset),
                            *video_rate_args(encoder, _current_bitrate()),
                            *_delivery_extra_args(encoder),
@@ -3308,6 +3555,27 @@ class RenderService:
         overlays = [o for o in (text_overlays or [])
                     if o.get("renderer") == "hyperframes" or o.get("diagram_params")]
 
+        # 多图层叠加链严格执行 z-order（bg_anim < main_anim < accent_anim < 文字/字幕），
+        # 同层多 clip 保持时间起点与输入顺序稳定；即便调用方传入乱序列表也能归一。
+        if hf_ov_local:
+            def _hf_order_key(item: tuple[int, dict[str, Any]]) -> tuple[Any, ...]:
+                idx, ov = item
+                layer = ov.get("layer")
+                rank = _overlay_layer_rank(layer) if layer else 1
+                try:
+                    t_idx = int(ov.get("_track_idx", 0) or 0)
+                except (TypeError, ValueError):
+                    t_idx = 0
+                try:
+                    start = float(ov.get("start_sec", 0) or 0)
+                except (TypeError, ValueError):
+                    start = 0.0
+                return (rank, t_idx, start, idx)
+
+            hf_ov_local = [
+                ov for _, ov in sorted(enumerate(hf_ov_local), key=_hf_order_key)
+            ]
+
         # MG HTML → MOV 并行渲染 (Phase 1: 有界信号量并发)
         if hf_ov_local:
             total = max(len(hf_ov_local), 1)
@@ -3432,7 +3700,7 @@ class RenderService:
         return video
 
     async def _render_mg_mov(self, mg_ov: dict, width: int, height: int, fps: float) -> str | None:
-        """(a)+(b) 单个 MG → 独立工作目录 → MOV（**先试 PIL 快路径，再回退 Chrome**）。
+        """(a)+(b) 单个 MG → 独立工作目录 → MOV（**先试 PIL 快路径，再回退常驻池/Chrome**）。
 
         P1-01: 核心逻辑抽到 HyperframesRenderer.render_mg_html_to_mov 供预览端点复用，
         本方法注入 _ff 保持既有追踪/并发治理语义。
@@ -3440,10 +3708,27 @@ class RenderService:
         省掉一次 headless Chrome 启动（实测 1280×720/120 帧：19.2s → 6.9s，2.8×；
         黑底 RGB 平均差 0.06%，见 `scripts/verify_mg_fastpath.py`）。
         快路径**任何**失败都静默回退 Chrome，绝不改变失败语义。
+        B1.6: 仅有 `mg_def`、缺少 `mg_html` 时由 MGRenderer.render 安全生成结构化 HTML；
+        无 `mg_params` 变量时启用常驻 Chromium 池（失败自动回退 run_cmd 追踪路径）。
         """
-        html = mg_ov.get("mg_html", "")
+        html = str(mg_ov.get("mg_html") or "")
+        mg_def = mg_ov.get("mg_def")
+        raw_params = mg_ov.get("mg_params")
+        params = raw_params if isinstance(raw_params, dict) else {}
         if not html:
-            return None
+            if not _is_valid_mg_def(mg_def):
+                return None
+            try:
+                from clipwright.animation.mg_renderer import MGRenderer
+
+                html = MGRenderer.render(
+                    mg_def, params, width=int(width), height=int(height), fps=float(fps),
+                )
+            except Exception as e:  # noqa: BLE001 — 非法 mg_def 不应抛未捕获异常
+                logger.warning("Render: 空 mg_html 生成/MG 渲染失败: %s", e)
+                return None
+            if not html:
+                return None
 
         from clipwright.animation.hyperframes_renderer import HyperframesRenderer
         work = Path(self._work_dir) / f"mg_{uuid.uuid4().hex[:8]}"
@@ -3452,14 +3737,11 @@ class RenderService:
 
         # ── V3：PIL 快路径（默认开，CLIPWRIGHT_MG_FASTPATH=0 关闭） ──
         if _mg_fastpath_enabled():
-            mg_def = mg_ov.get("mg_def")
             if isinstance(mg_def, dict) and mg_def.get("elements"):
                 try:
                     from clipwright.animation.mg_fastpath import (
                         fastpath_eligible, render_mg_fastpath,
                     )
-                    params = mg_ov.get("mg_params")
-                    params = params if isinstance(params, dict) else {}
                     ok, reason = fastpath_eligible(mg_def, params)
                     if ok:
                         loop = asyncio.get_running_loop()
@@ -3483,13 +3765,17 @@ class RenderService:
             return await self._ff(cmd, capture_output=True, text=False, timeout=1800,
                                   env=HyperframesRenderer._render_env())
 
+        variables = params if params else None
         try:
             out = await HyperframesRenderer.render_mg_html_to_mov(
                 html, self._work_dir, mov, fps=fps, run_cmd=_run,
                 validate=lambda p: _is_valid_video(p),
                 # P1-5：模板路径的 MG clip 存了 mg_params → 以上游变量覆盖渲染，
                 # LLM 路径没有 params 时靠 HTML 里声明的 default（结果一致）。
-                variables=mg_ov.get("mg_params") if isinstance(mg_ov.get("mg_params"), dict) else None,
+                # 无 variables 时启用常驻 Chromium 池；有 variables 保持 CLI 兼容
+                # （常驻池不消费 --variables，避免静默忽略模板参数）。
+                variables=variables,
+                use_pool=(variables is None),
             )
             if out and _is_valid_video(out):
                 return out
@@ -4111,9 +4397,8 @@ class RenderService:
                 r = await self._ff(inputs + [
                     "-filter_complex", ";".join(chains),
                     "-map", "0:v:0", "-map", "[aout]",
-                    *(["-c:v", "copy"] if video_cached else
-                      [*_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), *_delivery_extra_args(encoder)]),
+                    # 视频轨已是最终合成产物：混音只重编音频，始终流拷贝避免多一代有损重编码。
+                    "-c:v", "copy",
                     "-c:a", "aac", "-b:a", ab, "-movflags", "+faststart", output_path,
                 ], capture_output=True, text=False, timeout=1800)
                 if _is_valid_video(output_path):
@@ -4183,9 +4468,7 @@ class RenderService:
                 _af_args = ["-af", ",".join(afilters)] if afilters else []
                 await self._ff(["ffmpeg","-y","-loglevel","error",*(_hwaccel_args(encoder)),"-i",input_video,"-i",voice,
                                *_af_args,
-                               *(["-c:v","copy"] if video_cached else
-                                 [*_encoder_stage_args(encoder, preset),
-                                  *video_rate_args(encoder,bitrate),*_delivery_extra_args(encoder)]),
+                               "-c:v","copy",
                                "-c:a","aac","-b:a",ab,"-map","0:v:0","-map","1:a:0",
                                "-movflags","+faststart",output_path],
                               capture_output=True, text=False, timeout=3600)
