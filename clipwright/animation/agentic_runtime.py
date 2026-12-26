@@ -421,6 +421,10 @@ class AnimationAgentRuntime:
                     )
                 if visual_obs is None and not valid_frames:
                     # capture_preview_frames 没有产出可读帧时不能把测试当成已通过。
+                    if bool(self.default_args.get("review_only")):
+                        return action if action.kind == "final" else AgentAction(
+                            "final", "", {}, "复核模式缺少可读抽帧证据，按降级返回"
+                        )
                     if not ledger.can_final():
                         return AgentAction("tool", "generate_mg", {}, "缺少可读抽帧证据")
                     return AgentAction("final", "", {}, "抽帧证据不可用，按降级记录")
