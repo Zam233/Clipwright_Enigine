@@ -123,6 +123,8 @@ def _visual_verdict_passed(obs: Any) -> bool:
     data = obs.data if hasattr(obs, "data") else (obs if isinstance(obs, dict) else {})
     if not isinstance(data, dict):
         return False
+    if str(data.get("status") or "").strip().lower() in ("failed", "blocked"):
+        return False
     if data.get("passed") is False:
         return False
     if _visual_findings(obs):
@@ -135,6 +137,26 @@ def _visual_verdict_passed(obs: Any) -> bool:
         return True
     # 兼容旧观测/fake 输出：无 blocking findings、无 error，视为通过
     return True
+
+
+def _visual_degradation_reason(data: Any, *, v_mode: str) -> str:
+    """Return a non-blocking evidence degradation reason, if any."""
+    if not isinstance(data, dict):
+        return ""
+    if str(data.get("status") or "").strip().lower() == "degraded":
+        reasons = data.get("degraded_reasons") or []
+        if isinstance(reasons, list) and reasons:
+            return ",".join(str(item) for item in reasons if str(item).strip())
+        return "visual_evidence_degraded"
+    if str(data.get("evidence_status") or "") == "incomplete_background":
+        return "incomplete_background"
+    if v_mode == "full_vlm" and isinstance(data.get("vlm"), dict):
+        vlm = data["vlm"]
+        if vlm.get("attempted") and not vlm.get("used"):
+            return "vlm_fallback_deterministic"
+        if not vlm.get("used"):
+            return "vlm_unavailable"
+    return ""
 
 
 class AnimationAgentRuntime:
@@ -323,6 +345,10 @@ class AnimationAgentRuntime:
             inspect_obs = _bound("inspect_frames")
             visual_obs = _bound("visual_judge")
             cap_rev = max(1, min(int(getattr(self, "MAX_REVISE_ROUNDS", 2) or 2), 2))
+            v_mode = str(
+                self.default_args.get("visual_judge_mode") or "fast_deterministic"
+            ).strip().lower()
+            require_inspect = bool(self.default_args.get("require_vision_inspect")) or v_mode == "full_vlm"
 
             def _revise_action(findings: list[dict[str, Any]], reason: str) -> AgentAction:
                 return AgentAction(
@@ -380,13 +406,19 @@ class AnimationAgentRuntime:
                     v_args: dict[str, Any] = {
                         "mg_def": data_of(mg_obs)["mg_def"],
                         "frame_paths": valid_frames,
+                        "mode": v_mode,
+                        "evidence_status": str(
+                            data_of(frame_obs).get("evidence_status") or "complete"
+                        ),
                     }
-                    v_mode = self.default_args.get("visual_judge_mode")
-                    if v_mode:
-                        v_args["mode"] = v_mode
                     return AgentAction(
                         "tool", "visual_judge", v_args, "对真实抽帧执行确定性+可选 VLM 视觉体检"
                     )
+                if visual_obs is None and not valid_frames:
+                    # capture_preview_frames 没有产出可读帧时不能把测试当成已通过。
+                    if not ledger.can_final():
+                        return AgentAction("tool", "generate_mg", {}, "缺少可读抽帧证据")
+                    return AgentAction("final", "", {}, "抽帧证据不可用，按降级记录")
                 if visual_obs is not None and not _visual_verdict_passed(visual_obs):
                     findings = _visual_findings(visual_obs)
                     if not findings:
@@ -404,13 +436,13 @@ class AnimationAgentRuntime:
                     )
 
                 if inspect_obs is None:
-                    if not _vision_available():
-                        # 按能力可用性分流：vision 未配置 → 允许交付，但由本层在结果里
-                        # 标 `unverified_visual`（调用方必须降级，不得伪装成 ok）
+                    if not (require_inspect and _vision_available() and valid_frames):
+                        if not ledger.can_final():
+                            return AgentAction("tool", "generate_mg", {}, "存在未解决失败")
                         return action
                     return AgentAction("tool", "inspect_frames",
                                        {"frames": data_of(frame_obs).get("frames", []), "brief": ""},
-                                       "还没有 vision 质检")
+                                       "full_vlm 档位补充 vision 质检")
                 inspect_blocking = _blocking_inspect_findings()
                 if inspect_blocking:
                     if state["visual_revise_rounds"] < cap_rev:
@@ -468,7 +500,15 @@ class AnimationAgentRuntime:
                 ),
                 None,
             )
+            visual_data = (
+                visual_obs.data if hasattr(visual_obs, "data")
+                else (visual_obs if isinstance(visual_obs, dict) else {})
+            ) or {}
             visual_ok = visual_obs is not None and _visual_verdict_passed(visual_obs)
+            v_mode = str(
+                self.default_args.get("visual_judge_mode") or "fast_deterministic"
+            ).strip().lower()
+            degraded_reason = _visual_degradation_reason(visual_data, v_mode=v_mode) if visual_ok else ""
             inspect_blocking_left = False
             if inspect_obs is not None:
                 inspect_data = (
@@ -480,15 +520,23 @@ class AnimationAgentRuntime:
                     isinstance(f, dict) and str(f.get("severity") or "") == "blocking"
                     for f in inspect_findings
                 )
-            if inspect_obs is None and not visual_ok:
+            if visual_ok and degraded_reason:
+                result.observations.append({
+                    "kind": "visual_degraded",
+                    "reason": degraded_reason,
+                    "impact": "视觉检查仅完成部分证据，交付状态降级",
+                })
+                if result.status == "ok":
+                    result.status = "degraded"
+            elif visual_obs is None and not inspect_blocking_left:
+                reason = "vision_unavailable" if not _vision_available() else "visual_judge_missing"
                 result.observations.append({
                     "kind": "unverified_visual",
-                    "reason": "vision_unavailable" if not _vision_available() else "inspect_missing",
+                    "reason": reason,
                     "impact": "动画视觉未经质检，交付为 degraded",
                 })
                 if result.status == "ok":
                     result.status = "degraded"
-            # 持续缺陷 / 存在未消解失败（含 visual pass 但 inspect 持续 blocking 达修复上限）：结果绝不伪装为 ok
             unresolved = ledger.unresolved()
             if unresolved or inspect_blocking_left or (visual_obs is not None and not visual_ok):
                 result.status = "failed"
