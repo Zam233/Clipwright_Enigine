@@ -226,6 +226,77 @@ def test_subject_cache_requires_current_media_and_runtime_config(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+async def test_quality_preserves_persisted_visual_review_status(monkeypatch):
+    from clipwright.animation.agentic_runtime import mg_fingerprint
+
+    context = make_context()
+    mg_def = {"animation_id": "a", "duration_sec": 2, "elements": [{"type": "text", "content": "x"}]}
+    fp = mg_fingerprint(mg_def)
+    calls: list[str] = []
+
+    async def fake_call(self, name, **kwargs):
+        calls.append(name)
+        return SimpleNamespace(status="success", output={
+            "passed": False, "status": "failed",
+            "issues": [{"severity": "error", "code": "low_contrast", "message": "static"}],
+        })
+
+    monkeypatch.setattr(QualityAgent, "call_tool", fake_call)
+    monkeypatch.setattr(
+        QualityAgent, "resolve_tool",
+        lambda self, capability: "visual_judge" if capability == "visual_judge" else None,
+    )
+    agent = QualityAgent()
+
+    def make_timeline(review, findings=None):
+        return Timeline(id="tl", duration_sec=2, metadata={"mode": "full_animation"}, tracks=[
+            Track(id="animation", kind=ClipKind.ANIMATION, index=0, clips=[
+                Clip(id="scene", kind=ClipKind.ANIMATION, track_id="animation", asset_id="",
+                     start_sec=0, duration_sec=2,
+                     metadata={"renderer": "hyperframes", "mg_html": "<html></html>",
+                               "mg_def": mg_def, "visual_review": review,
+                               "visual_findings": findings or []}),
+            ]),
+        ])
+
+    ok = await agent.execute(QualityInput(
+        context=context, timeline=make_timeline({"status": "ok", "mg_fingerprint": fp}),
+        constraints={"quality_depth": "basic"},
+    ), context)
+    assert ok.passed, ok.issues
+    assert not calls, "persisted ok evidence must not be re-judged by static fallback"
+
+    degraded = await agent.execute(QualityInput(
+        context=context, timeline=make_timeline({
+            "status": "degraded", "mg_fingerprint": fp, "degraded_reasons": ["vlm_unavailable"],
+        }),
+        constraints={"quality_depth": "basic"},
+    ), context)
+    assert degraded.passed
+    assert any(i.severity == "warning" and "降级" in i.message for i in degraded.issues)
+    assert not calls
+
+    failed = await agent.execute(QualityInput(
+        context=context, timeline=make_timeline(
+            {"status": "failed", "mg_fingerprint": fp},
+            [{"severity": "blocking", "observation": "文字溢出"}],
+        ),
+        constraints={"quality_depth": "basic"},
+    ), context)
+    assert not failed.passed
+    assert any(i.severity == "error" and "文字溢出" in i.message for i in failed.issues)
+    assert not calls
+
+    # Stale evidence (fingerprint mismatch) falls back to the actual static judge.
+    stale = await agent.execute(QualityInput(
+        context=context, timeline=make_timeline({"status": "ok", "mg_fingerprint": "stale"}),
+        constraints={"quality_depth": "basic"},
+    ), context)
+    assert not stale.passed
+    assert "visual_judge" in calls
+
+
+@pytest.mark.asyncio
 async def test_visual_review_default_policy_and_framing_artifacts(tmp_path: Path, monkeypatch):
     from clipwright.agents.animation_agent import AnimationAgent
     from clipwright.animation import agentic_runtime as rt_mod
