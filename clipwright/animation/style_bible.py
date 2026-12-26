@@ -439,6 +439,15 @@ def _mix_hex(base: str, other: str, ratio: float = 0.08) -> str | None:
     return rgb_to_hex(rgb)
 
 
+def _derive_surface(bg: str) -> str:
+    """Derive a slightly lifted/recessed card tone from the active background."""
+    lum = relative_luminance(bg)
+    if lum is None:
+        return bg
+    tone = "#ffffff" if lum < 0.5 else "#000000"
+    return _mix_hex(bg, tone, 0.08) or bg
+
+
 def _parse_palette_input(raw: Any) -> dict[str, str]:
     """宽容解析 dict / list / CSS tokens 形式色板。"""
     out: dict[str, str] = {}
@@ -464,7 +473,7 @@ def _parse_palette_input(raw: Any) -> dict[str, str]:
 
 
 def _canonicalize_palette(raw: dict[str, Any], fallback_bg: str = "#0f1115") -> dict[str, str]:
-    """规范化色板并保证 background/text（及 primary）满足 WCAG AA。"""
+    """规范化色板并保证 background/surface 与文字满足 WCAG AA。"""
     parsed = _parse_palette_input(raw)
     bg = (
         parsed.get("background")
@@ -473,15 +482,46 @@ def _canonicalize_palette(raw: dict[str, Any], fallback_bg: str = "#0f1115") -> 
         or _normalize_hex(fallback_bg)
         or "#0f1115"
     )
-    text = (
+    surface = parsed.get("surface") or bg
+    requested_text = (
         parsed.get("text")
         or parsed.get("foreground")
         or parsed.get("fg")
         or parsed.get("font_color")
         or parsed.get("text_color")
     )
-    if not text or _contrast(text, bg) < 4.5:
+    candidates: list[str] = []
+    if requested_text and _normalize_hex(requested_text):
+        candidates.append(str(requested_text).lower())
+    for cand in ("#1e293b", "#f8fafc", "#000000", "#ffffff"):
+        if cand not in candidates:
+            candidates.append(cand)
+    text = next(
+        (
+            cand for cand in candidates
+            if _contrast(cand, bg) >= 4.5 and _contrast(cand, surface) >= 4.5
+        ),
+        None,
+    )
+    if not text:
+        # 旧主题的 surface 与覆盖后的背景方向冲突（如深底残留浅卡片），
+        # 派生同方向 card 底色，保证主卡片上的标题/正文真正可读。
+        surface = _derive_surface(bg)
+        text = next(
+            (
+                cand for cand in candidates
+                if _contrast(cand, bg) >= 4.5 and _contrast(cand, surface) >= 4.5
+            ),
+            None,
+        )
+    if not text:
         text = _safe_contrast_text(bg)
+        if _contrast(text, surface) < 4.5:
+            surface = bg
+    if _contrast(text, surface) < 4.5:
+        surface = bg
+        if _contrast(text, surface) < 4.5:
+            text = _safe_contrast_text(bg)
     primary = parsed.get("primary") or parsed.get("primary_color") or text
     if _contrast(primary, bg) < 4.5:
         primary = text
@@ -496,10 +536,10 @@ def _canonicalize_palette(raw: dict[str, Any], fallback_bg: str = "#0f1115") -> 
     out["text"] = text
     out["foreground"] = text
     out["primary"] = primary
+    out["surface"] = surface
     out.setdefault("accent", primary)
     out.setdefault("secondary", text)
     out.setdefault("muted", text)
-    out.setdefault("surface", bg)
     out.setdefault("border", bg)
     return out
 
