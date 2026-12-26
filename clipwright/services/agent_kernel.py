@@ -867,12 +867,40 @@ def _timeline_has_animation(timeline: Any) -> bool:
             timeline = raw if isinstance(raw, dict) else {}
         except Exception:  # noqa: BLE001
             return False
-    for track in timeline.get("tracks") or []:
-        if not isinstance(track, dict):
-            continue
-        if str(track.get("kind") or "") == "animation" and (track.get("clips") or []):
-            return True
-    return False
+    try:
+        from clipwright.agents.quality_agent import has_animation_coverage
+        from clipwright.services.stage_inputs import _as_timeline
+
+        return has_animation_coverage(_as_timeline(timeline))
+    except Exception:
+        for track in timeline.get("tracks") or []:
+            if not isinstance(track, dict):
+                continue
+            if str(track.get("kind") or "") == "animation" and (track.get("clips") or []):
+                return True
+        return False
+
+
+def _animation_gate_missing(task: Any, board: dict[str, Any]) -> bool:
+    """True only when the project requires animation and final timeline lacks playable MG."""
+    if not isinstance(board, dict):
+        return False
+    raw = board.get("final_timeline") or board.get("timeline")
+    if not raw:
+        return False
+    try:
+        from clipwright.agents.quality_agent import (
+            animation_coverage_required,
+            has_animation_coverage,
+        )
+        from clipwright.services.stage_inputs import _as_timeline
+
+        timeline = _as_timeline(raw)
+        request = getattr(task, "request", task)
+        category_id = str(getattr(request, "category_plugin_id", "") or "")
+        return animation_coverage_required(timeline, category_id) and not has_animation_coverage(timeline)
+    except Exception:
+        return False
 
 
 def _next_kernel_recovery_stage(board: dict[str, Any]) -> str:
@@ -1647,7 +1675,28 @@ class AgentKernel:
                         gate_reason = "缺少可渲染时间线（final_timeline 为空）"
                     else:
                         _TIMELINE_CONTINUATIONS.pop(task.id, None)
-                        if bool(getattr(settings, "agent_quality_gate", True)):
+                        if _animation_gate_missing(task, board):
+                            recovered_anim = int(_KERNEL_RECOVERY.get(task.id, 0))
+                            if recovered_anim < _MAX_KERNEL_RECOVERY:
+                                _KERNEL_RECOVERY[task.id] = recovered_anim + 1
+                                emit(task.id, "narration",
+                                     "收尾守门：项目要求动画但当前时间线无可渲染动画，补派 animation",
+                                     {"kind": "animation_gate_continue",
+                                      "attempt": recovered_anim + 1}, span="kernel")
+                                _rec_anim = await _kernel_recover_stage(
+                                    task, "animation", "必需动画缺失")
+                                if str(_rec_anim.get("status") or "") in ("ok", "dry_run"):
+                                    return await self._run_tool_loop(
+                                        task, started=started, shadow=shadow,
+                                        extra_hint="项目要求动画，请派 animation 生成可渲染动画后重新质检并收尾。",
+                                    )
+                                gate_reason = (
+                                    "animation_missing（补派 animation 未成功："
+                                    f"{_rec_anim.get('error') or _rec_anim.get('status')}）"
+                                )
+                            else:
+                                gate_reason = "animation_missing"
+                        elif bool(getattr(settings, "agent_quality_gate", True)):
                             _qstate = _quality_state(task.id)
                             if _qstate != "passed":
                                 done = int(_QUALITY_CONTINUATIONS.get(task.id, 0))
