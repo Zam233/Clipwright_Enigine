@@ -798,7 +798,7 @@ def count_lossy_reencodes(cmds: list[list[str]], *, include_trims: bool = False)
             continue
         vcodec = ""
         for idx, tok in enumerate(cmd[:-1]):
-            if tok in ("-c:v", "-vcodec", "-codec:v", "-c:v:0", "-codec:v:0") and idx + 1 < len(cmd):
+            if tok in ("-c:v", "-vcodec", "-codec:v", "-c:v:0", "-codec:v:0"):
                 vcodec = str(cmd[idx + 1]).strip().lower()
             elif tok == "-c" and idx + 1 < len(cmd):
                 vcodec = str(cmd[idx + 1]).strip().lower()
