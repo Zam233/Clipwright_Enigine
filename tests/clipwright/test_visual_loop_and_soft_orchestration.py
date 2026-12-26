@@ -461,6 +461,149 @@ def test_runtime_visual_loop_caps_at_2_rounds_and_never_fakes_final(
     )
 
 
+def test_runtime_visual_pass_does_not_reset_inspect_blocking_revise_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """visual_judge 通过不得清零修订预算：inspect_frames 持续 blocking 最多修复 2 轮后 failed。"""
+    import copy
+
+    bright = _make_png(tmp_path / "rt_inspect_bright.png", (640, 360), (248, 249, 250, 255))
+    calls: list[str] = []
+    rev = {"n": 0}
+
+    def _next_good() -> dict[str, Any]:
+        mg = copy.deepcopy(_good_text_mg(text=f"标题{rev['n']}"))
+        mg["animation_id"] = f"good_visual_mg_{rev['n']}"
+        return mg
+
+    async def fake_call(name: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(name)
+        if name == "generate_mg":
+            return {"success": True, "mg_def": _good_text_mg(text="标题0")}
+        if name == "preview_html":
+            return {"success": True, "path": str(tmp_path / "inspect_preview.html")}
+        if name == "capture_preview_frames":
+            return {"success": True, "frames": [str(bright)]}
+        if name == "visual_judge":
+            return await agent_tool_impl.visual_judge(**kwargs)
+        if name == "inspect_frames":
+            return {
+                "frames": kwargs.get("frames") or [str(bright)],
+                "findings": [{
+                    "severity": "blocking",
+                    "category": "legibility",
+                    "observation": "文字压线",
+                }],
+            }
+        if name == "revise_mg":
+            rev["n"] += 1
+            return {"success": True, "mg_def": _next_good(), "html": "<html></html>"}
+        raise AssertionError(f"unexpected tool {name}")
+
+    monkeypatch.setattr(rt_mod, "call_animation_tool", fake_call)
+    # vision 可用 → runtime 会强制 inspect_frames，且 visual_judge 确定性通过
+    monkeypatch.setattr(settings, "vision_llm_model", "vision-model", raising=False)
+
+    async def decide(_obs):
+        return AgentAction("final", "")
+
+    rt = AnimationAgentRuntime(max_rounds=30, max_calls=50)
+    result = asyncio.run(rt.run(decide))
+    assert calls.count("visual_judge") == 3
+    assert calls.count("inspect_frames") == 3
+    assert calls.count("revise_mg") == 2, calls
+    assert result.status == "failed"
+    assert result.error
+
+
+def test_generate_mg_via_agentic_production_budget_two_revises_and_no_duplicate_visual_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """production 预算覆盖首轮失败→修复1仍失败→修复2成功；vision 不可用且 visual_judge 已通过时不重跑。"""
+    from clipwright.agents.animation_agent import AnimationAgent
+
+    bright = _make_png(tmp_path / "prod_bright.png", (640, 360), (248, 249, 250, 255))
+    calls: list[str] = []
+    rev = {"n": 0}
+    revise_findings: list[list[dict[str, Any]]] = []
+
+    async def fake_call(name: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(name)
+        if name == "generate_mg":
+            return {"success": True, "mg_def": _bad_escape_mg("prod0")}
+        if name == "preview_html":
+            return {"success": True, "path": str(tmp_path / "prod_preview.html")}
+        if name == "capture_preview_frames":
+            return {"success": True, "frames": [str(bright)]}
+        if name == "visual_judge":
+            return await agent_tool_impl.visual_judge(**kwargs)
+        if name == "revise_mg":
+            rev["n"] += 1
+            revise_findings.append(list(kwargs.get("findings") or []))
+            if rev["n"] == 1:
+                return {
+                    "success": True,
+                    "mg_def": _bad_escape_mg("prod1"),
+                    "html": "<html></html>",
+                    "repaired": True,
+                }
+            return {
+                "success": True,
+                "mg_def": _good_text_mg(text="修复后标题"),
+                "html": "<html></html>",
+                "repaired": True,
+            }
+        raise AssertionError(f"unexpected tool {name}")
+
+    class _FinalLLM:
+        async def generate(self, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                content="",
+                tool_calls=[SimpleNamespace(name="final", arguments="{}")],
+            )
+
+    monkeypatch.setattr(rt_mod, "call_animation_tool", fake_call)
+    monkeypatch.setattr(settings, "vision_llm_model", "", raising=False)
+
+    orig_run = AnimationAgentRuntime.run
+    run_calls = {"n": 0}
+
+    async def _spy_run(self_rt: Any, *args: Any, **kwargs: Any):
+        run_calls["n"] += 1
+        return await orig_run(self_rt, *args, **kwargs)
+
+    monkeypatch.setattr(AnimationAgentRuntime, "run", _spy_run)
+
+    agent = AnimationAgent()
+    agent._llm = _FinalLLM()
+    out = asyncio.run(
+        agent._generate_mg_via_agentic(
+            description="核心结论",
+            text_content="核心结论",
+            persona_style={},
+            scene_context={},
+            category_context={},
+            vision_prompt="",
+            web_context="",
+            duration_s=3.0,
+        )
+    )
+    assert run_calls["n"] == 1, "visual_judge 已通过时必须复用证据，不得再起第二次 rt.run"
+    assert calls.count("generate_mg") == 1
+    assert calls.count("revise_mg") == 2
+    assert calls.count("visual_judge") == 3
+    assert calls.count("preview_html") == 3
+    assert calls.count("capture_preview_frames") == 3
+    assert "inspect_frames" not in calls
+    assert all(
+        any(f.get("failure_id") and f.get("observation") for f in fs) for fs in revise_findings
+    )
+    assert out.get("success") is True
+    assert out["mg_def"]["elements"][0]["content"] == "修复后标题"
+    assert out["mg_def"].get("agentic") is True
+    assert out.get("visual_findings") == []
+
+
 # ── B2.6 QualityAgent 守门 ───────────────────────────────────────────────────
 
 
