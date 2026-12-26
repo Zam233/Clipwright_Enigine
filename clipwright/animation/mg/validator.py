@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import math
+import re
 from typing import Any
 
 REQUIRED_TOP_KEYS = {"animation_id", "elements"}
@@ -57,6 +59,16 @@ ELEMENT_ALLOWED_FIELDS: dict[str, set[str]] = {
     },
 }
 
+V2_TYPES = {"group", "counter", "svg_path", "clip_wipe", "backdrop_card"}
+VALID_ELEMENT_TYPES.update(V2_TYPES)
+ELEMENT_ALLOWED_FIELDS.update({
+    "group": _COMMON_ELEMENT_FIELDS | {"children"},
+    "counter": ELEMENT_ALLOWED_FIELDS["text"] | {"from_val", "to_val", "prefix", "suffix", "decimals"},
+    "svg_path": _COMMON_ELEMENT_FIELDS | {"d", "stroke_color", "stroke_width", "stroke_dasharray", "fill_color"},
+    "clip_wipe": _COMMON_ELEMENT_FIELDS | {"direction", "children"},
+    "backdrop_card": _COMMON_ELEMENT_FIELDS | {"backdrop_blur"},
+})
+
 ELEMENT_ALIASES: dict[str, str] = {
     "fill": "background",
     "radius": "border_radius",
@@ -108,6 +120,7 @@ _KEYFRAME_CAMEL_ALIASES: dict[str, str] = {
     "radius": "border_radius",
 }
 ANIMATABLE_PROPS = {
+    "progress", "stroke_dashoffset",
     "opacity", "scale", "translate_x", "translate_y", "rotate",
     "width", "height", "font_size", "color", "background",
     "border_radius", "border_width", "border_color",
@@ -195,7 +208,96 @@ def normalize_easing(value: Any) -> Any:
 
 
 def _is_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and abs(val) <= 1e100 and math.isfinite(val)
+
+
+def is_v2(mg):
+    elements = mg.get('elements')
+    return mg.get('version') == 2 or 'camera' in mg or (
+        isinstance(elements, list) and any(isinstance(e, dict) and e.get('type') in tuple(V2_TYPES) for e in elements)
+    )
+
+
+_UNSAFE = re.compile(r'[<>";{}\\@&\x00-\x1f]|/\*|(?:url|image-set|image|expression)\s*\(', re.I)
+
+
+def _safe_style(v):
+    return _is_num(v) or isinstance(v, bool) or (isinstance(v, str) and not _UNSAFE.search(v))
+
+
+def _validate_camera(camera, dur):
+    if not isinstance(camera, dict) or not camera or set(camera) - {'zoom_from', 'zoom_to', 'pan_x', 'pan_y', 'easing', 'keyframes'}:
+        return ['invalid camera']
+    frames = camera.get('keyframes')
+    if 'keyframes' in camera:
+        if not isinstance(frames, list) or not 2 <= len(frames) <= 4096 or not all(isinstance(k, dict) for k in frames):
+            return ['invalid camera.keyframes']
+        times = [f.get('time') for f in frames]
+        if (not all(map(_is_num, times)) or times[0] != 0 or times[-1] != dur
+                or any(a >= b for a, b in zip(times, times[1:]))):
+            return ['invalid camera endpoints or order']
+        if any(set(f) - {'time', 'zoom', 'pan_x', 'pan_y', 'easing'} for f in frames):
+            return ['unknown camera property']
+    for frame in [camera, *(frames or [])]:
+        for key, value in frame.items():
+            if key == 'easing':
+                if _validate_easing(value, 'camera'):
+                    return ['invalid camera easing']
+            elif key != 'keyframes' and (not _is_num(value) or (key.startswith('zoom') and not 0 < value <= 16)):
+                return ['invalid camera transform']
+    return []
+
+
+def _v2_errors(elem, prefix):
+    kind = elem['type']
+    for k, v in elem.items():
+        if k in ('children', 'keyframes', 'type', 'id', 'name'):
+            continue
+        if k in ('prefix', 'suffix', 'content', 'src'):
+            if not isinstance(v, str):
+                yield f'{prefix}: invalid {k}'
+            if k == 'src' and re.match(r'^(?:[a-z]+:|[/\\])', v.strip(), re.I) and not re.match(r'^data:image/(png|jpeg|webp|gif);base64,[a-zA-Z0-9+/=]+$', v):
+                yield f'{prefix}: external image'
+        elif k in ('x', 'y') and isinstance(v, str) and v in VALID_POSITIONS:
+            continue
+        elif k in ('x', 'y', 'x_offset', 'y_offset', 'width', 'height', 'stroke_width', 'backdrop_blur', 'stroke_dasharray'):
+            if not _is_num(v) or (k in ('width', 'height', 'stroke_dasharray') and v <= 0):
+                yield f'{prefix}: invalid {k}'
+        elif not _safe_style(v):
+            yield f'{prefix}: unsafe {k}'
+    if kind == 'svg_path':
+        d = elem.get('d')
+        if (not isinstance(d, str) or len(d) > 65536 or not re.fullmatch(r'\s*[Mm]\s*[-+.0-9][0-9eE.,+\sMmZzLlHhVvCcSsQqTtAa-]*', d)
+                or len(re.findall(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?', d)) < 2):
+            yield f'{prefix}: invalid SVG path data'
+    if kind == 'counter':
+        digits = elem.get('decimals', 0)
+        if type(digits) is not int or not 0 <= digits <= 10 or not all(_is_num(elem.get(k)) for k in ('from_val', 'to_val')):
+            yield f'{prefix}: invalid counter range or decimals'
+    if kind == 'clip_wipe' and elem.get('direction', 'left_to_right') not in ('left_to_right', 'right_to_left', 'top_to_bottom', 'bottom_to_top'):
+        yield f'{prefix}: invalid wipe direction'
+    for frame in elem.get('keyframes', []):
+        if not isinstance(frame, dict):
+            continue
+        if 'properties' in frame and set(frame) - {'properties', 'time', 'easing'}:
+            yield f'{prefix}: mixed keyframe properties'
+        props = frame.get('properties', frame)
+        if not isinstance(props, dict):
+            continue
+        for k, v in props.items():
+            if k == 'easing':
+                continue
+            if k == 'clip_inset':
+                if not isinstance(v, list) or len(v) != 4 or not all(_is_num(x) or isinstance(x, str) and re.fullmatch(r'\d+(?:\.\d+)?%', x) for x in v):
+                    yield f'{prefix}: invalid clip_inset'
+            elif k == 'progress':
+                if kind not in ('clip_wipe', 'counter', 'svg_path') or not _is_num(v) or not 0 <= v <= 1:
+                    yield f'{prefix}: invalid progress'
+            elif k == 'stroke_dashoffset':
+                if kind != 'svg_path' or not _is_num(v):
+                    yield f'{prefix}: invalid stroke_dashoffset'
+            elif not _safe_style(v):
+                yield f'{prefix}: unsafe keyframe {k}'
 
 
 def validate_mg_json(
@@ -224,6 +326,13 @@ def validate_mg_json(
         if not _is_num(v) or v <= 0:
             errors.append(f"{dim} must be a positive number")
 
+    v2 = is_v2(mg_def)
+    if 'camera' in mg_def:
+        errors.extend(_validate_camera(mg_def['camera'], dur))
+    if v2:
+        style = mg_def.get('style', {})
+        if not isinstance(style, dict) or not all(map(_safe_style, style.values())):
+            errors.append('invalid v2 style')
     elements = mg_def.get("elements", [])
     if not isinstance(elements, list) or len(elements) == 0:
         errors.append("elements must be a non-empty list")
@@ -231,7 +340,7 @@ def validate_mg_json(
         for i, elem in enumerate(elements):
             elem_errors = _validate_element(
                 elem, i, mg_def.get("duration_sec", 3.0),
-                strict_endpoints=strict_endpoints,
+                strict_endpoints=strict_endpoints, v2=v2,
             )
             errors.extend(elem_errors)
 
@@ -240,6 +349,7 @@ def validate_mg_json(
 
 def _validate_element(
     elem: dict, index: int, total_dur: float, *, strict_endpoints: bool = True,
+    v2: bool = False, depth: int = 0,
 ) -> list[str]:
     errors: list[str] = []
     prefix = f"elements[{index}]"
@@ -247,9 +357,23 @@ def _validate_element(
         return [f"{prefix}: element must be a dict"]
 
     elem_type = elem.get("type", "")
-    if elem_type not in VALID_ELEMENT_TYPES:
+    if depth > 12:
+        return [f'{prefix}: nesting exceeds limit']
+    if not isinstance(elem_type, str) or elem_type not in VALID_ELEMENT_TYPES:
         errors.append(f"{prefix}: type must be one of {VALID_ELEMENT_TYPES}, got '{elem_type}'")
     else:
+        if v2:
+            if not isinstance(elem.get('keyframes'), list) or len(elem['keyframes']) > 4096:
+                return [f'{prefix}: invalid keyframes']
+            errors.extend(_v2_errors(elem, prefix))
+        if elem_type == 'group' or (elem_type == 'clip_wipe' and 'children' in elem):
+            children = elem.get('children')
+            if not isinstance(children, list) or not 1 <= len(children) <= 512:
+                errors.append(f'{prefix}: invalid children')
+            else:
+                for i, child in enumerate(children):
+                    nested = _validate_element(child, i, total_dur, strict_endpoints=strict_endpoints, v2=True, depth=depth+1)
+                    errors.extend(f'{prefix}.children.{message}' for message in nested)
         allowed_fields = ELEMENT_ALLOWED_FIELDS.get(elem_type)
         if allowed_fields is not None:
             for field_name in elem:
@@ -271,7 +395,7 @@ def _validate_element(
     if elem_type == "shape":
         if "shape" not in elem:
             errors.append(f"{prefix}: shape element missing 'shape' field")
-        elif elem.get("shape") not in VALID_SHAPES:
+        elif elem.get("shape") not in tuple(VALID_SHAPES):
             errors.append(f"{prefix}: shape must be one of {VALID_SHAPES}")
 
     if elem_type == "image":
@@ -373,9 +497,8 @@ def _validate_easing(value: Any, pfx: str) -> list[str]:
             parts = [p.strip() for p in inner.split(",")]
             if len(parts) == 4:
                 try:
-                    for p in parts:
-                        float(p)
-                    return []
+                    if all(_is_num(float(p)) for p in parts):
+                        return []
                 except ValueError:
                     pass
         return [f"{pfx}: invalid easing '{value}', must be one of "
@@ -454,7 +577,7 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             if not str(elem.get("shape") or "").strip():
                 elem["shape"] = "rect"
                 fixes.append(f"elements[{i}]: missing shape -> rect")
-            elif elem.get("shape") not in VALID_SHAPES:
+            elif elem.get("shape") not in tuple(VALID_SHAPES):
                 elem["shape"] = "rect"
                 fixes.append(f"elements[{i}]: invalid shape -> rect")
 
