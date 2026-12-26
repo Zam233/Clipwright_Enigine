@@ -8,7 +8,10 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
+from copy import copy
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -229,6 +232,18 @@ class SubjectDetectorProvider(ABC):
     config_schema: dict[str, Any] = {}
     capabilities: dict[str, Any] = {}
 
+    def with_config(self, config: dict[str, Any]) -> SubjectDetectorProvider:
+        """Apply source overrides on a per-call provider instance."""
+        provider = copy(self)
+        configure = getattr(provider, "configure", None)
+        if callable(configure):
+            configure(config)
+        return provider
+
+    def cache_config(self) -> dict[str, Any]:
+        """Return the effective declared controls that can affect detection."""
+        return {key: getattr(self, key, None) for key in self.config_schema}
+
     @abstractmethod
     def is_available(self) -> bool:
         """当前运行环境是否可用（依赖/凭据是否就绪）。"""
@@ -385,26 +400,53 @@ class SubjectDetectorRegistry:
             return False
 
     @classmethod
-    def resolve_candidates(cls, preferred_id: str | None = None) -> list[SubjectDetectorProvider]:
-        """返回按优先级降序排列的所有可用 Provider；首选可用时置顶。"""
+    def _configured_providers(cls):
+        from clipwright.services.provider_sources import subject_detector_sources
+
         with cls._lock:
-            items = list(cls._providers.values())
-        available = [p for p in items if cls._is_available(p)]
-        available.sort(
-            key=lambda p: (
-                -int(getattr(p, "priority", 0) or 0),
-                str(getattr(p, "provider_id", "") or ""),
-            )
-        )
+            providers = dict(cls._providers)
+            owners = dict(cls._owners)
+        sources = subject_detector_sources()
+        for pid, provider in providers.items():
+            source = sources.get(pid)
+            configure = getattr(provider, "with_config", None)
+            if source and source["config"] and callable(configure):
+                providers[pid] = configure(source["config"])
+        return providers, owners, sources
+
+    @classmethod
+    def detection_candidates(
+        cls, preferred_id: str | None = None, fallback_id: str | None = None,
+    ) -> tuple[list[SubjectDetectorProvider], str, str]:
+        """Resolve an invocation's instances and fingerprint its effective selection."""
+        providers, owners, sources = cls._configured_providers()
+        available = [provider for provider in providers.values() if cls._is_available(provider)]
         pref = str(preferred_id or "").strip()
-        if pref:
-            match = next(
-                (p for p in available if str(getattr(p, "provider_id", "")) == pref),
-                None,
-            )
-            if match is not None:
-                available = [match] + [p for p in available if p is not match]
-        return available
+        order = list(dict.fromkeys(pid for pid in (pref, *sources, fallback_id) if pid))
+        ranks = {pid: index for index, pid in enumerate(order)}
+        available.sort(key=lambda provider: (
+            ranks.get(provider.provider_id, len(ranks)),
+            -int(getattr(provider, "priority", 0) or 0),
+            provider.provider_id,
+        ))
+        effective_preferred = next((pid for pid in order if pid in providers), pref)
+        identity = []
+        for provider in available:
+            pid = provider.provider_id
+            source = sources.get(pid, {})
+            read_config = getattr(provider, "cache_config", None)
+            identity.append((
+                pid, owners.get(pid), type(provider).__module__, type(provider).__qualname__,
+                source.get("id"), source.get("updated_at"),
+                read_config() if callable(read_config) else {},
+            ))
+        signature = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+        return available, effective_preferred, signature
+
+    @classmethod
+    def resolve_candidates(cls, preferred_id: str | None = None) -> list[SubjectDetectorProvider]:
+        """Return configured providers by preference, then by descending priority."""
+        return cls.detection_candidates(preferred_id)[0]
 
     @classmethod
     def resolve(cls, preferred_id: str | None = None) -> Optional[SubjectDetectorProvider]:
@@ -415,9 +457,8 @@ class SubjectDetectorRegistry:
     @classmethod
     def list_providers(cls) -> list[dict[str, Any]]:
         """导出 Provider 元数据列表（供 API / 工具诊断展示）。"""
-        with cls._lock:
-            items = list(cls._providers.items())
-            owners_snapshot = dict(cls._owners)
+        providers, owners_snapshot, _sources = cls._configured_providers()
+        items = providers.items()
         out: list[dict[str, Any]] = []
         for pid, provider in sorted(
             items,
