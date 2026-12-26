@@ -169,10 +169,12 @@ def _motion(node, duration, beat, delay, inherited):
     return [dict(time=t, **f) for t, f in sorted(frames.items()) if t <= duration], start, span
 
 
-def _component(node, rect, duration, start, span, align, canvas_width, canvas_height):
+def _component(node, rect, duration, start, span, align, canvas_width, canvas_height, style):
     x, y, w, h = rect
     output = []
-    accent = '#52d9ff'
+    accent = style.get('accent_color') or style.get('primary_color') or '#52d9ff'
+    text_color = style.get('font_color') or style.get('text_color') or '#ffffff'
+    font = style.get('font_family') or style.get('font_stack')
 
     def add(kind, box, tween=None, **attrs):
         left, top, width, height = box
@@ -187,7 +189,8 @@ def _component(node, rect, duration, start, span, align, canvas_width, canvas_he
         l, t, width, height = box
         content, size, block = _fit(value, width, height, maximum)
         add('text', (l, t+(height-block)//2, width, block), content=content, font_size=size,
-            font_color='#ffffff', line_height=1.3, text_align=align, text_shadow='0 2px 5px #101828')
+            font_color=text_color, line_height=1.3, text_align=align, text_shadow='0 2px 5px #101828',
+            **({'font_family': font} if isinstance(font, str) else {}))
 
     def path(d, length, box):
         add('svg_path', box, lambda p: {'stroke_dashoffset': length*(1-p)}, d=d,
@@ -247,10 +250,11 @@ def _component(node, rect, duration, start, span, align, canvas_width, canvas_he
 
 
 class LayoutSolver:
-    def solve(self, graph: AnimationSceneGraph, *, width=1920, height=1080):
+    def solve(self, graph: AnimationSceneGraph, *, width=1920, height=1080, style=None):
         if min(width, height) <= 0:
             raise ValueError('canvas must be positive')
         duration = graph.duration_sec
+        style = style or {}
         elements = []
         beats = {b.id: b for b in graph.beats if b.id}
         def references(nodes):
@@ -262,7 +266,9 @@ class LayoutSolver:
         reserved = set(references(graph.nodes))
         sequential = iter(b for b in graph.beats if b.id not in reserved)
 
-        def layout(parent, area, delay=0, recipe=None, beat=None):
+        def layout(parent, area, delay=0, recipe=None, beat=None, emphasis=None, exit_=None):
+            emphasis = parent.emphasis or emphasis
+            exit_ = parent.exit or exit_
             x, y, w, h = area
             n = len(parent.children)
             cols = {'grid': min(parent.columns, n), 'hstack': n}.get(parent.kind, 1)
@@ -279,16 +285,16 @@ class LayoutSolver:
                 offset = delay + i*parent.stagger_ms/1000
                 trigger = beats.get(node.beat_id, beat)
                 if node.children:
-                    layout(node, box, offset, node.enter or recipe, trigger)
+                    layout(node, box, offset, node.enter or recipe, trigger, emphasis, exit_)
                     continue
                 cue = trigger or next(sequential, None)
                 motion_node = node.model_copy(update={
-                    'exit': node.exit or parent.exit,
-                    'emphasis': node.emphasis or parent.emphasis,
+                    'exit': node.exit or exit_,
+                    'emphasis': node.emphasis or emphasis,
                 })
                 frames, start, span = _motion(motion_node, duration, cue, offset, recipe)
                 align = parent.align if parent.align != 'stretch' else 'center'
-                children = _component(node, box, duration, start, span, align, width, height)
+                children = _component(node, box, duration, start, span, align, width, height, style)
                 elements.append(dict(type='group', id=node.id or f'component_{len(elements)}',
                                      x=box[0], y=box[1], width=cw, height=ch, children=children, keyframes=frames))
 
