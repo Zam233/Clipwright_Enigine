@@ -1,0 +1,291 @@
+"""Compile semantic scenes into pixel MG, without a model or browser."""
+from __future__ import annotations
+
+import hashlib
+import math
+from functools import lru_cache
+
+from PIL import ImageFont
+
+from clipwright.animation.mg.validator import validate_mg_json
+from clipwright.schema.scene_graph import AnimationSceneGraph, Box, MotionPreset, SceneNode
+
+_REGIONS = {
+    'top_banner': (0, 0, 1, .28), 'lower_third': (0, .65, 1, .35),
+    'left_panel': (0, 0, .45, 1), 'right_panel': (.55, 0, .45, 1),
+    'split_left': (0, 0, .5, 1), 'split_right': (.5, 0, .5, 1),
+    'upper_left': (0, 0, .5, .5), 'upper_right': (.5, 0, .5, .5),
+    'center_hero': (.1, .12, .8, .76), 'full_bleed': (0, 0, 1, 1),
+}
+
+
+def _safe_area(graph, width, height):
+    # For affine camera motion, extrema of the inverse projection are at endpoints.
+    camera = graph.camera
+    poses = [(1, 0, 0)]
+    if camera:
+        poses += [(camera.zoom_from, 0, 0), (camera.zoom_to, camera.pan_x, camera.pan_y)]
+
+    def project(rect, obstacle=False):
+        x, y, w, h = rect
+        bounds = []
+        for zoom, dx, dy in poses:
+            left = width / 2 + ((x - .5) * width - dx) / zoom
+            top = height / 2 + ((y - .5) * height - dy) / zoom
+            bounds.append((left, top, left + w * width / zoom, top + h * height / zoom))
+        low, high = (math.floor, math.ceil) if obstacle else (math.ceil, math.floor)
+        a, b = (min, max) if obstacle else (max, min)
+        l, t, r, bot = zip(*bounds)
+        return low(a(l)), low(a(t)), high(b(r)), high(b(bot))
+
+    region = graph.region
+    preferred = (region.x, region.y, region.w, region.h) if isinstance(region, Box) else _REGIONS[region]
+    safe = project((.04, .04, .92, .92))
+    obstacles = [project((b.x, b.y, b.w, b.h), True) for b in graph.avoid_boxes]
+    # Sweep all candidate horizontal intervals and merge blocked vertical spans.
+    def largest(rect):
+        l, t, r, b = rect
+        xs = sorted({l, r} | {x for box in obstacles for x in box[::2] if l < x < r})
+        best = None
+        area = 0
+        for i, x in enumerate(xs):
+            for end in xs[i+1:]:
+                spans = sorted((y, bottom) for left, y, right, bottom in obstacles
+                               if left < end and right > x and bottom > t and y < b)
+                top = t
+                for y, bottom in spans + [(b, b)]:
+                    if y > top and (end-x)*(y-top) > area:
+                        area = (end-x)*(y-top)
+                        best = (x, top, end-x, y-top)
+                    top = max(top, bottom)
+        return best
+
+    l, t, r, b = safe
+    if l >= r or t >= b:
+        raise ValueError('camera leaves no safe area')
+    x, y, w, h = preferred
+    target = (max(l, math.ceil(x*width)), max(t, math.ceil(y*height)),
+              min(r, math.floor((x+w)*width)), min(b, math.floor((y+h)*height)))
+    pocket = largest(target) if target[0] < target[2] and target[1] < target[3] else None
+    if not pocket or min(pocket[2:]) < 48:
+        pocket = largest(safe)
+    if not pocket:
+        raise ValueError('no space outside avoid_boxes')
+    return pocket
+
+
+@lru_cache(maxsize=96)
+def _font(size):
+    for path in ('msyh.ttc', '/System/Library/Fonts/PingFang.ttc',
+                 '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', 'DejaVuSans.ttf'):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
+def _fit(text, width, height, maximum, wrap=True):
+    # Leave room for browser shaping/kerning differences. Never discard overflow text.
+    for size in range(min(maximum, int(height / 1.3)), 5, -2):
+        font = _font(size)
+        lines = ['']
+        used = 0
+        for ch in text:
+            advance = max(font.getlength(ch), size if ord(ch) > 255 else 0)
+            if advance > width * .95:
+                break
+            if ch == '\n' or used + advance > width * .95:
+                if not wrap or (len(lines)+1)*size*1.3 > height:
+                    break
+                lines.append('')
+                used = 0
+            if ch != '\n':
+                lines[-1] += ch
+                used += advance
+        else:
+            return '\n'.join(lines), size, math.ceil(len(lines)*size*1.3)
+    raise ValueError('text cannot fit safe area at readable size')
+
+
+def _curve(recipe, p):
+    if p == 1:
+        return 1.0
+    if recipe.preset == 'spring':
+        # Closed form unit step, initially at rest, including critical/overdamping.
+        t = p * recipe.duration_sec
+        a = recipe.damping / (2 * recipe.mass)
+        delta = recipe.stiffness / recipe.mass - a*a
+        w = math.sqrt(abs(delta))
+        if w < 1e-6:
+            return 1 - math.exp(-a*t)*(1+a*t)
+        if delta > 0:
+            return 1 - math.exp(-a*t)*(math.cos(w*t) + a/w*math.sin(w*t))
+        return 1 - ((a+w)*math.exp((w-a)*t) - (a-w)*math.exp((-w-a)*t))/(2*w)
+    if recipe.preset == 'overshoot':
+        return 1 + 2.7*(p-1)**3 + 1.7*(p-1)**2
+    return 1-2**(-10*p) if recipe.preset == 'ease_out_expo' else p
+
+
+def _motion(node, duration, beat, delay, inherited):
+    enter = node.enter or inherited or MotionPreset(preset='ease_out_expo')
+    start = min(duration*.9, delay + (beat.trigger_sec if beat else 0))
+    end = duration
+    if beat and beat.exit_sec is not None:
+        end = min(end, max(start + (end-start)*.1, beat.exit_sec))
+    elif beat and beat.hold_sec is not None:
+        end = min(end, start + enter.duration_sec + beat.hold_sec)
+    leave = node.exit or (MotionPreset(preset='ease_out_expo') if end < duration else None)
+    span = min((end-start)*.48, enter.duration_sec)
+    frames = {}
+
+    def phase(recipe, begin, length, reverse=False, pulse=False):
+        for i in range(25):
+            p = i/24
+            v = _curve(recipe, 1-p if reverse else p)
+            # Reserve headroom for overshoot within the assigned cell.
+            f = {'opacity': min(1, max(0, v)), 'scale': .86 + .10*min(1.4, v)}
+            if recipe.preset in ('clip_wipe', 'type_reveal', 'path_draw'):
+                f['clip_inset'] = [0, f'{100*(1-v):.5f}%', 0, 0]
+            if pulse:
+                f = {'opacity': 1, 'scale': .96 + .04*math.sin(math.pi*p)*min(1, abs(v))}
+            frames[begin + length*p] = f
+
+    phase(enter, start, span)
+    frames[0.] = frames[start]
+    leave_at = end - min(leave.duration_sec, (end-start)*.35) if leave else end
+    if node.emphasis:
+        phase(node.emphasis, start+span, min(node.emphasis.duration_sec, leave_at-start-span), pulse=True)
+    if leave:
+        phase(leave, leave_at, end-leave_at, reverse=True)
+    frames[duration] = frames[max(frames)]
+    return [dict(time=t, **f) for t, f in sorted(frames.items()) if t <= duration], start, span
+
+
+def _component(node, rect, duration, start, span, align, _width, _height):
+    x, y, w, h = rect
+    output = []
+    accent = '#52d9ff'
+
+    def add(kind, box, tween=None, **attrs):
+        left, top, width, height = box
+        if min(width, height) <= 0:
+            raise ValueError('component too small')
+        stops = {0.: 0, start: 0, start+span: 1, duration: 1}
+        kfs = [dict(time=t, **(tween(p) if tween else {'opacity': 1}))
+               for t, p in stops.items() if tween or t in (0, duration)]
+        output.append(dict(type=kind, x=left, y=top, width=width, height=height, keyframes=kfs, **attrs))
+
+    def text(value, box, maximum=64):
+        l, t, width, height = box
+        content, size, block = _fit(value, width, height, maximum)
+        add('text', (l, t+(height-block)//2, width, block), content=content, font_size=size,
+            font_color='#ffffff', line_height=1.3, text_align=align, text_shadow='0 2px 5px #101828')
+
+    def path(d, length, box):
+        add('svg_path', box, lambda p: {'stroke_dashoffset': length*(1-p)}, d=d,
+            stroke_color=accent, stroke_width=max(2, min(box[2:])*.04))
+
+    whole = (0, 0, w, h)
+    kind = node.kind
+    if kind == 'kinetic_headline':
+        text(node.title, whole, 96)
+    elif kind == 'kpi_counter':
+        digits = node.decimals
+        if digits is None:
+            digits = max(len(str(v).partition('.')[2].rstrip('0')) for v in (node.from_val, node.to_val))
+        sample = max((f'{v:.{digits}f}' for v in (node.from_val, node.to_val)), key=len)
+        _, size, block = _fit(node.prefix+sample+node.suffix, w, h, 112, False)
+        add('counter', (0, (h-block)//2, w, block), lambda p: {'progress': p},
+            from_val=node.from_val, to_val=node.to_val, decimals=digits, prefix=node.prefix,
+            suffix=node.suffix, font_color=accent, font_size=size, text_align=align)
+    elif kind == 'bar_chart':
+        peak = max(abs(b.value) for b in node.bars) or 1
+        row = h//len(node.bars)
+        for i, bar in enumerate(node.bars):
+            text(f'{bar.label}  {bar.value:g}', (0, row*i, w//3, row), 44)
+            if bar.value:
+                add('clip_wipe', (w//3, row*i+row//4, 2*w//3*abs(bar.value)/peak, row//2),
+                    lambda p: {'progress': p}, background=accent)
+    elif kind == 'progress_ring':
+        r = min(w, h)*.43
+        fraction = min(1, max(0, node.value))
+        angle = math.tau * min(fraction, .999999)
+        if angle:
+            path(f'M {w/2} {h/2-r} A {r} {r} 0 {int(angle>math.pi)} 1 '
+                 f'{w/2+r*math.sin(angle)} {h/2-r*math.cos(angle)}', r*angle, whole)
+        text(f'{node.label}\n{fraction:.0%}', (w//2-r*.65, h//2-r*.5, r*1.3, r))
+    elif kind == 'comparison_cards':
+        for i, label in enumerate((node.left, node.right)):
+            box = (i*w//2, 0, w//2-8, h) if w >= h else (0, i*h//2, w, h//2-8)
+            add('backdrop_card', box, background=('rgba(19,32,55,.8)', 'rgba(0,75,94,.8)')[i], border_radius=18)
+            l, t, cw, ch = box
+            text(label, (l+8, t+8, cw-16, ch-16))
+    elif kind == 'flow_steps':
+        text((' → ' if w > h else '\n↓\n').join(node.steps), whole)
+    elif kind == 'bullet_list':
+        text('\n'.join('• '+item for item in node.items), whole, 48)
+    elif kind == 'quote_callout':
+        text(f'“{node.quote}”' + ('\n— '+node.author if node.author else ''), whole)
+    elif kind == 'annotation_pointer':
+        tx, ty = node.target
+        a, b = max(.05*w, min(.95*w, tx*_width-x)), max(.05*h, min(.95*h, ty*_height-y))
+        top = 0 if b >= h/2 else h*.65
+        text(node.label, (0, top, w, h*.35))
+        origin = h*.35 if top == 0 else h*.65
+        path(f'M {w/2} {origin} L {a} {b}', math.hypot(a-w/2, b-origin), whole)
+    elif kind == 'media_frame':
+        add('image', whole, src=node.src, border_radius=16)
+    return output
+
+
+class LayoutSolver:
+    def solve(self, graph: AnimationSceneGraph, *, width=1920, height=1080):
+        if min(width, height) <= 0:
+            raise ValueError('canvas must be positive')
+        duration = graph.duration_sec
+        elements = []
+        beats = {b.id: b for b in graph.beats if b.id}
+        sequential = iter(graph.beats)
+
+        def layout(parent, area, delay=0, recipe=None, beat=None):
+            x, y, w, h = area
+            n = len(parent.children)
+            cols = {'grid': min(parent.columns, n), 'hstack': n}.get(parent.kind, 1)
+            if h > w and w/cols < 600:
+                cols = 1
+            rows = math.ceil(n/cols)
+            pad, gap = parent.padding, parent.gap
+            cw = (w-2*pad-gap*(cols-1))//cols
+            ch = (h-2*pad-gap*(rows-1))//rows
+            if min(cw, ch) < 8:
+                raise ValueError('insufficient safe space for layout')
+            for i, node in enumerate(parent.children):
+                box = (x+pad+i%cols*(cw+gap), y+pad+i//cols*(ch+gap), cw, ch)
+                offset = delay + i*parent.stagger_ms/1000
+                trigger = beats.get(node.beat_id, beat)
+                if node.children:
+                    layout(node, box, offset, node.enter or recipe, trigger)
+                    continue
+                frames, start, span = _motion(node, duration, trigger or next(sequential, None), offset, recipe)
+                align = parent.align if parent.align != 'stretch' else 'center'
+                children = _component(node, box, duration, start, span, align, width, height)
+                elements.append(dict(type='group', id=node.id or f'component_{len(elements)}',
+                                     x=box[0], y=box[1], width=cw, height=ch, children=children, keyframes=frames))
+
+        layout(SceneNode(kind='vstack', children=graph.nodes), _safe_area(graph, width, height))
+        digest = hashlib.sha256(graph.model_dump_json().encode()).hexdigest()[:16]
+        bg = graph.background
+        background = {'transparent': 'transparent', 'procedural_grid': 'repeating-linear-gradient(90deg,#18243a 0 1px,transparent 1px 40px),repeating-linear-gradient(#18243a 0 1px,#101828 1px 40px)',
+                      'paper_grain': 'radial-gradient(#d9d2c8 1px,transparent 1px) 0 0/5px 5px #faf5eb'}.get(bg.mode, bg.value)
+        mg = dict(animation_id=f'scene_{digest}', version=2, width=width, height=height,
+                  duration_sec=duration, layer=graph.layer, mode=graph.mode, elements=elements,
+                  style={'background': background})
+        if graph.camera:
+            c = graph.camera
+            mg['camera'] = {'keyframes': [dict(time=0., zoom=c.zoom_from, pan_x=0, pan_y=0, easing=c.easing),
+                                         dict(time=duration, zoom=c.zoom_to, pan_x=c.pan_x, pan_y=c.pan_y)]}
+        valid, errors = validate_mg_json(mg, strict_endpoints=True)
+        if not valid:
+            raise ValueError('; '.join(errors[:4]))
+        return mg
