@@ -391,7 +391,6 @@ class HyperframesRenderer:
         html_file = work / "index.html"
         html_file.write_text(html, encoding="utf-8")
         png_dir = work / "snapshots"
-        png_dir.mkdir(parents=True, exist_ok=True)
 
         # 常驻浏览器池优先：同一 Chromium 进程复用，避免每次 snapshot 冷启动。
         if run_cmd is None and not HyperframesRenderer._pool_disabled():
