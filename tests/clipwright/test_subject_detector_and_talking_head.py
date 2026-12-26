@@ -2350,4 +2350,3 @@ def test_context_loader_injects_composition_context_for_harness(
     assert src["speech_beats"] >= 2
     assert src["caption_band"] is True
     assert src["subject_available"] is True
-
