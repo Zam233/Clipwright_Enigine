@@ -122,6 +122,117 @@ def _build_anim_def(mg_def: dict[str, Any]) -> AnimationDef:
     )
 
 
+def _default_stage_a_plan(
+    *,
+    clip_id: str,
+    scene_id: str,
+    text_segments: list[str],
+    duration_sec: float,
+    shot_type: str,
+    visual_direction: dict[str, Any] | None = None,
+) -> Any:
+    """插件内默认 Stage A 蓝图规划（不再依赖已归档的 engine two_stage 孤岛）。"""
+    from clipwright.schema.animation import AnimationBlueprint
+
+    vd = dict(visual_direction or {})
+    bp = vd.get("creative_blueprint") if isinstance(vd.get("creative_blueprint"), dict) else None
+    if bp:
+        anim_style = bp.get("animation_style") if isinstance(bp.get("animation_style"), dict) else {}
+        if anim_style.get("genre") and not vd.get("animation_style"):
+            vd["animation_style"] = anim_style["genre"]
+        vtheme = bp.get("visual_theme") if isinstance(bp.get("visual_theme"), dict) else {}
+        tokens = vtheme.get("tokens") if isinstance(vtheme.get("tokens"), dict) else {}
+        if tokens and not vd.get("color_palette"):
+            vd["color_palette"] = {
+                "primary": tokens.get("--cw-primary", "#4F6BED"),
+                "accent": tokens.get("--cw-accent", "#F59E0B"),
+                "surface": tokens.get("--cw-bg", "#0E101A"),
+                "caption_text": tokens.get("--cw-text", "#FFFFFF"),
+            }
+    palette = dict(vd.get("color_palette") or {
+        "primary": "#4F6BED",
+        "accent": "#F59E0B",
+        "surface": "#0E101A",
+        "caption_text": "#FFFFFF",
+    })
+    typography = dict(vd.get("typography") or {
+        "heading_font": "Noto Sans SC",
+        "body_font": "Noto Sans SC",
+    })
+    return AnimationBlueprint(
+        clip_id=clip_id,
+        scene_id=scene_id,
+        shot_type=shot_type or "title_reveal",
+        motion_intent=f"以 {vd.get('animation_style') or 'editorial_clean'} 风格呈现主体信息，节拍清晰无遮挡",
+        duration_sec=max(0.5, float(duration_sec or 3.0)),
+        text_segments=list(text_segments or ["标题"]),
+        layout_zones=[
+            {"zone": "primary_title", "x": 160, "y": 380, "width": 1600, "height": 180},
+            {"zone": "accent_line", "x": 960, "y": 600, "width": 420, "height": 6},
+        ],
+        beats=[
+            {"at_sec": 0.0, "action": "enter", "detail": "主标题淡入上浮"},
+            {"at_sec": round(min(0.6, max(0.2, duration_sec * 0.2)), 2), "action": "accent", "detail": "强调细线展开"},
+            {"at_sec": round(max(0.4, duration_sec - 0.4), 2), "action": "exit", "detail": "柔和淡出"},
+        ],
+        palette=palette,
+        typography=typography,
+    )
+
+
+def _default_stage_b_codegen(
+    compiled: Any,
+    *,
+    repair_feedback: list[str] | None = None,
+) -> dict[str, Any]:
+    """插件内默认 Stage B 结构化 mg_def 生成（绝不输出原始 HTML）。"""
+    bp = compiled.blueprint
+    primary = bp.palette.get("primary", "#4F6BED")
+    accent = bp.palette.get("accent", "#F59E0B")
+    text_color = bp.palette.get("caption_text", "#FFFFFF")
+    font = bp.typography.get("heading_font", "Noto Sans SC")
+    cleaned_lines = [str(seg).replace("\\n", "\n").strip() for seg in (bp.text_segments or ["标题"])]
+    title_text = "\n".join(ln for ln in cleaned_lines if ln) or "标题"
+    return {
+        "animation_id": f"mg_{bp.clip_id}",
+        "shot_type": bp.shot_type,
+        "duration_sec": bp.duration_sec,
+        "width": bp.width,
+        "height": bp.height,
+        "style": {
+            "background": "transparent",
+            "font_family": font,
+        },
+        "params": {},
+        "elements": [
+            {
+                "type": "line",
+                "x": bp.width // 2,
+                "y": int(bp.height * 0.60),
+                "width": 360,
+                "height": 6,
+                "color": accent,
+                "opacity": 0.95,
+            },
+            {
+                "type": "text",
+                "content": title_text,
+                "x": 160,
+                "y": int(bp.height * 0.36),
+                "width": bp.width - 320,
+                "font_size": 72,
+                "line_height": 1.35,
+                "font_weight": "bold",
+                "font_color": text_color,
+                "text_align": "center",
+                "text_shadow": f"0 4px 18px {primary}66",
+                "opacity": 1.0,
+            },
+        ],
+        "repair_notes": list(repair_feedback or []),
+    }
+
+
 class MGAnimationPlanTool(BaseTool):
     """M4-BE-2：默认 Stage A 动画蓝图规划工具（声明语义能力 animation_plan）。"""
 
@@ -142,8 +253,6 @@ class MGAnimationPlanTool(BaseTool):
         visual_direction: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> ToolExecResult:
-        from clipwright.animation.two_stage import _default_stage_a_plan
-
         bp = _default_stage_a_plan(
             clip_id=clip_id,
             scene_id=scene_id,
@@ -176,7 +285,6 @@ class MGAnimationCodegenTool(BaseTool):
         repair_feedback: list[str] | None = None,
         **kwargs: Any,
     ) -> ToolExecResult:
-        from clipwright.animation.two_stage import _default_stage_b_codegen
         from clipwright.schema.animation import AnimationBlueprint, CompiledAnimationPrompt
 
         bp = AnimationBlueprint.model_validate(blueprint)
