@@ -267,33 +267,35 @@ def _find_clip(
 
 def _load_board_timelines(
     task_id: str,
-) -> tuple[int, list[tuple[str, dict[str, Any]]], str]:
-    """从 task_blackboard 读取内联 timeline/final_timeline 候选（深拷贝，不读本地文件指针）。
-
-    返回 ``(revision, [(key, timeline_dict), ...], error)``。
-    """
+) -> tuple[int, list[tuple[str, dict[str, Any]]], dict[str, dict[str, Any]], str]:
+    """从 task_blackboard 读取内联或任务自有工件指针的 timeline/final_timeline。"""
     from clipwright.services import task_blackboard as bb
 
     tid = str(task_id or "").strip()
     if not tid:
-        return 0, [], "缺少 task_id"
+        return 0, [], {}, "缺少 task_id"
     snapshot, rev = bb.snapshot_with_revision(tid, ("final_timeline", "timeline"))
     candidates: list[tuple[str, dict[str, Any]]] = []
-    pointer_keys: list[str] = []
+    pointers: dict[str, dict[str, Any]] = {}
+    pointer_errors: list[str] = []
     for key in ("final_timeline", "timeline"):
         raw = snapshot.get(key)
         if isinstance(raw, dict) and isinstance(raw.get("tracks"), list):
             candidates.append((key, copy.deepcopy(raw)))
         elif isinstance(raw, dict) and str(raw.get("path") or "").strip():
-            pointer_keys.append(key)
+            from clipwright.services.stage_merge import read_task_timeline_pointer
+
+            loaded, err = read_task_timeline_pointer(tid, raw)
+            if loaded is not None and not err:
+                candidates.append((key, copy.deepcopy(loaded)))
+                pointers[key] = copy.deepcopy(raw)
+            elif err:
+                pointer_errors.append(f"{key}: {err}")
     if not candidates:
-        if pointer_keys:
-            return rev, [], (
-                f"任务 {tid} 黑板里的 {','.join(pointer_keys)} 是本地文件指针；"
-                "set_clip_framing 不接受文件路径读取，请先将内联 timeline 写入黑板"
-            )
-        return rev, [], f"任务 {tid} 黑板里没有 timeline/final_timeline（先跑 edit）"
-    return rev, candidates, ""
+        if pointer_errors:
+            return rev, [], {}, f"任务 {tid} 黑板时间线工件不可用（{'；'.join(pointer_errors)}）"
+        return rev, [], {}, f"任务 {tid} 黑板里没有 timeline/final_timeline（先跑 edit）"
+    return rev, candidates, pointers, ""
 
 
 class SetClipFramingTool(BaseTool):
@@ -361,8 +363,8 @@ class SetClipFramingTool(BaseTool):
                 )
             tid = str(task_id or "").strip()
 
-            # ① 显式 timeline（单元/E2E 兼容路径）：保持原有就地修改语义
-            if timeline is not None:
+            # ① 显式 timeline（无 task_id 的单元/内存调用）：直接修改传入对象
+            if timeline is not None and not tid:
                 clip_ref, clip_dict, clip_duration = _find_clip(timeline, cid)
                 if clip_ref is None or clip_dict is None:
                     return self._error(
@@ -405,7 +407,7 @@ class SetClipFramingTool(BaseTool):
                     clip_id=cid,
                 )
             try:
-                rev, candidates, board_err = _load_board_timelines(tid)
+                rev, candidates, pointers, board_err = _load_board_timelines(tid)
             except Exception as exc:  # noqa: BLE001
                 return self._error(f"读取任务黑板失败: {exc}", clip_id=cid)
             if board_err or not candidates:
@@ -429,10 +431,14 @@ class SetClipFramingTool(BaseTool):
             updates: dict[str, dict[str, Any]] = {}
             for key, data, clip_dict, _dur in matches:
                 clip_dict["framing_keyframes"] = [dict(item) for item in normalized]
-                updates[key] = data
+                if key in pointers and not dry_run:
+                    from clipwright.services.stage_merge import write_task_timeline_pointer
+                    updates[key] = write_task_timeline_pointer(tid, data)
+                else:
+                    updates[key] = data
 
             new_rev = rev
-            written_keys = list(updates.keys()) if dry_run else []
+            written_keys: list[str] = []
             if not dry_run:
                 from clipwright.services import task_blackboard as bb
 
@@ -463,7 +469,7 @@ class SetClipFramingTool(BaseTool):
                     "revision": new_rev,
                     "timeline_keys": written_keys,
                     "timeline_source": "task_blackboard",
-                    "written": not bool(dry_run),
+                    "written": bool(written_keys),
                 },
             )
         except Exception as exc:  # noqa: BLE001 — 工具永不向调用方抛异常
