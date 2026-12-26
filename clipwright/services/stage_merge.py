@@ -146,6 +146,21 @@ def _merge_timeline_tracks(
             for idx, ex in enumerate(prev_tracks):
                 if str(ex.get("id") or "") == tid:
                     return idx
+        if str(stage) == "animation" and _track_kind(track) == "video":
+            incoming_ids = {
+                str(c.get("id") or "") for c in (track.get("clips") or [])
+                if isinstance(c, dict) and c.get("id")
+            }
+            if incoming_ids:
+                for idx, ex in enumerate(prev_tracks):
+                    if _track_kind(ex) != "video":
+                        continue
+                    existing_ids = {
+                        str(c.get("id") or "") for c in (ex.get("clips") or [])
+                        if isinstance(c, dict) and c.get("id")
+                    }
+                    if incoming_ids & existing_ids:
+                        return idx
         sig = _track_signature(track)
         if sig[1]:
             for idx, ex in enumerate(prev_tracks):
@@ -175,11 +190,10 @@ def _merge_timeline_tracks(
                     target_clip = by_id.get(str(incoming_clip.get("id") or ""))
                     if target_clip is None:
                         continue
-                    incoming_framing = incoming_clip.get("framing_keyframes")
                     incoming_meta = incoming_clip.get("metadata") if isinstance(incoming_clip.get("metadata"), dict) else {}
-                    if incoming_framing:
-                        target_clip["framing_keyframes"] = copy.deepcopy(incoming_framing)
-                    if incoming_meta.get("framing_keyframes"):
+                    if "framing_keyframes" in incoming_clip:
+                        target_clip["framing_keyframes"] = copy.deepcopy(incoming_clip["framing_keyframes"])
+                    if "framing_keyframes" in incoming_meta:
                         target_meta = dict(target_clip.get("metadata") or {})
                         target_meta["framing_keyframes"] = copy.deepcopy(incoming_meta["framing_keyframes"])
                         target_clip["metadata"] = target_meta
