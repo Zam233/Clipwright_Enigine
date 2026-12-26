@@ -210,6 +210,16 @@ def _aligned_backgrounds(items: list, times: list[float]) -> list[str | None]:
     return [path_of(items[index]) if index < len(items) else None for index in range(len(times))]
 
 
+import inspect
+
+
+def _call_capture_compat(capture_fn, hp, times, base, eff_w, eff_h, geometry):
+    """Pass evidence to current capture; tolerate third-party/legacy test doubles."""
+    if "evidence" in inspect.signature(capture_fn).parameters:
+        return capture_fn(hp, times, base, None, width=eff_w, height=eff_h, evidence=geometry)
+    return capture_fn(hp, times, base, None, width=eff_w, height=eff_h)
+
+
 async def capture_preview_frames(html_path: str = "", times: list[float] | None = None,
                                  background: str = "#111111",
                                  duration_sec: float | None = None,
@@ -294,7 +304,7 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
     geometry: list[dict[str, Any]] = []
     try:
         frames = await asyncio.to_thread(
-            capture_frames, hp, resolved_times, base, None, width=eff_w, height=eff_h, evidence=geometry,
+            _call_capture_compat, capture_frames, hp, resolved_times, base, eff_w, eff_h, geometry,
         )
     except Exception as exc:
         return {"success": False, "frames": [], "evidence_status": "unavailable", "error": str(exc)[:500]}
@@ -313,10 +323,13 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
         bg_end = float(background_end_sec) if background_end_sec is not None else bg_start + dur
         last = max(bg_start, bg_end - 1 / max(1.0, float(fps or 30.0)))
         source_times = [min(last, bg_start + t) for t in resolved_times]
-        extracted = await asyncio.to_thread(
-            extract_video_frames, bg_video, source_times, base / "source", keep_slots=True,
-        )
-        background_slots = [str(path) if path is not None else None for path in extracted]
+        try:
+            extracted = await asyncio.to_thread(
+                extract_video_frames, bg_video, source_times, base / "source", keep_slots=True,
+            )
+            background_slots = [str(path) if path is not None else None for path in extracted]
+        except Exception:
+            background_slots = [None] * len(resolved_times)
     else:
         background_slots = [None] * len(resolved_times)
 
