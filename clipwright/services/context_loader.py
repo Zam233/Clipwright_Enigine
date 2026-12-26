@@ -67,13 +67,56 @@ def _scenes_table(plan_md: str, limit: int) -> str:
     return plan_md[:limit]
 
 
-def _latest_subject_cache(root: Path | None) -> dict[str, Any] | None:
-    """读取工作区最近一次 frame_subject_detect 缓存（若有），供 Harness 上下文复用。"""
+def _latest_subject_cache(root: Path | None, timeline: Any = None) -> dict[str, Any] | None:
+    """Read a subject detection cache only when it matches the current timeline media."""
     if root is None:
         return None
     cache_dir = root / ".clipwright_cache" / "subject_detector"
     if not cache_dir.is_dir():
         return None
+    candidates: list[dict[str, Any]] = []
+    if timeline is not None:
+        tracks = timeline.get("tracks") if isinstance(timeline, dict) else getattr(timeline, "tracks", None)
+        for track in tracks or []:
+            kind = str(
+                track.get("kind") if isinstance(track, dict) else getattr(track, "kind", "")
+            ).lower()
+            if kind not in ("video", "image"):
+                continue
+            clips = track.get("clips") if isinstance(track, dict) else getattr(track, "clips", None)
+            for clip in clips or []:
+                meta = (
+                    clip.get("metadata") if isinstance(clip, dict) else getattr(clip, "metadata", None)
+                ) or {}
+                if meta.get("storyboard_anchor"):
+                    continue
+                raw = meta.get("local_path") or meta.get("source_path") or (
+                    clip.get("asset_id") if isinstance(clip, dict) else getattr(clip, "asset_id", "")
+                )
+                source = str(raw or "").strip()
+                if not source or source.startswith(("http://", "https://", "data:")):
+                    continue
+                path = Path(source)
+                if not path.is_absolute():
+                    try:
+                        from clipwright.security import safe_join
+                        path = safe_join(root, source)
+                    except Exception:
+                        continue
+                try:
+                    stat = path.resolve().stat()
+                except OSError:
+                    continue
+                offset = float((clip.get("source_offset_sec") if isinstance(clip, dict)
+                                else getattr(clip, "source_offset_sec", 0.0)) or 0.0)
+                dur = float((clip.get("duration_sec") if isinstance(clip, dict)
+                             else getattr(clip, "duration_sec", 0.0)) or 0.0)
+                candidates.append({
+                    "path": str(path.resolve()), "mtime_ns": stat.st_mtime_ns,
+                    "size": stat.st_size, "start": offset, "end": offset + max(0.05, dur),
+                })
+        if not candidates:
+            return None
     try:
         files = sorted(
             (p for p in cache_dir.glob("*.json") if p.is_file()),
@@ -82,13 +125,39 @@ def _latest_subject_cache(root: Path | None) -> dict[str, Any] | None:
         )
     except OSError:
         return None
-    for path in files[:8]:
+    for path in files[:32]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError):
             continue
-        if isinstance(data, dict) and "subject_anchor" in data:
+        if not isinstance(data, dict) or "subject_anchor" not in data:
+            continue
+        if timeline is None:
             return data
+        cached_path = str(data.get("video_path") or "").strip()
+        if not cached_path:
+            continue
+        try:
+            cached_resolved = str(Path(cached_path).resolve())
+        except OSError:
+            continue
+        for cand in candidates:
+            same_path = cached_resolved.casefold() == cand["path"].casefold()
+            if not same_path:
+                continue
+            if data.get("source_mtime_ns") is not None and int(data["source_mtime_ns"]) != cand["mtime_ns"]:
+                continue
+            if data.get("source_size") is not None and int(data["source_size"]) != cand["size"]:
+                continue
+            if data.get("source_mtime_ns") is None and data.get("source_size") is None:
+                continue
+            try:
+                c_start = float(data.get("start_sec", 0.0) or 0.0)
+                c_end = float(data.get("end_sec", c_start) or c_start)
+            except (TypeError, ValueError):
+                continue
+            if c_end >= cand["start"] - 1e-3 and c_start <= cand["end"] + 1e-3:
+                return data
     return None
 
 
@@ -149,7 +218,7 @@ def _composition_context_digest(
             logger.debug("context_loader: speech context 提取失败: %s", exc)
             speech = {}
     if not subject:
-        subject = _latest_subject_cache(root)
+        subject = _latest_subject_cache(root, timeline)
     if not speech and isinstance(subject, dict) and isinstance(subject.get("speech_beats"), list):
         band = subject.get("caption_band") if isinstance(subject.get("caption_band"), dict) else {}
         beats = list(subject.get("speech_beats") or [])
