@@ -1,14 +1,12 @@
 """subject_detector 核心插件入口（M4 B4.3）。
 
-贡献只读语义能力工具 ``frame_subject_detect``；导入时幂等引导内置 Provider
-（``subject_provider_cv`` / ``subject_provider_vlm``）进入 ``SubjectDetectorRegistry``，
-使直接实例化 ``FrameSubjectDetectTool`` 与经 ``PluginLoader`` 加载两种路径行为一致。
+贡献只读语义能力工具 ``frame_subject_detect``；模块导入与插件加载均**无副作用**
+（不导入 Provider 插件、不改 sys.path、不自动注册 Provider）。Provider 统一经
+``PluginLoader.load`` → ``ContributionRegistry`` 声明授权 → ``contribution_dispatch``
+→ ``SubjectDetectorRegistry`` 注册，禁用/卸载插件时按 owner 注销。
 """
 from __future__ import annotations
 
-import importlib
-import sys
-from pathlib import Path
 from typing import Any
 
 from clipwright.plugins import CapabilityPlugin
@@ -21,7 +19,7 @@ SubjectDetectTool = FrameSubjectDetectTool
 
 
 class SubjectDetectorPlugin(CapabilityPlugin):
-    """主体检测核心插件（只声明贡献，不内嵌具体检测算法）。"""
+    """主体检测核心插件（只声明工具贡献，不内嵌/不自动激活具体检测 Provider）。"""
 
     manifest = PluginManifest(
         id="subject_detector",
@@ -65,46 +63,8 @@ class SubjectDetectorPlugin(CapabilityPlugin):
 
 
 def register_default_tool() -> FrameSubjectDetectTool:
-    """返回可直接执行的工具实例（供无需加载插件的单元/集成路径使用）。"""
+    """返回可直接执行的工具实例（纯构造，不产生任何注册表副作用）。"""
     return FrameSubjectDetectTool()
-
-
-def _bootstrap_builtin_providers() -> None:
-    """导入内置主体检测 Provider 并幂等注册到 SubjectDetectorRegistry。"""
-    plugin_root = str(Path(__file__).resolve().parent.parent)
-    added = False
-    if plugin_root not in sys.path:
-        sys.path.append(plugin_root)
-        added = True
-    try:
-        for candidates in (
-            ("plugins.subject_provider_cv.main", "subject_provider_cv.main"),
-            ("plugins.subject_provider_vlm.main", "subject_provider_vlm.main"),
-        ):
-            mod = None
-            for mod_name in candidates:
-                try:
-                    mod = importlib.import_module(mod_name)
-                    break
-                except Exception:  # noqa: BLE001 — 单个 Provider 插件缺失不阻断核心工具
-                    continue
-            if mod is None:
-                continue
-            register_fn = getattr(mod, "register_default_provider", None)
-            if callable(register_fn):
-                try:
-                    register_fn()
-                except Exception:  # noqa: BLE001
-                    pass
-    finally:
-        if added:
-            try:
-                sys.path.remove(plugin_root)
-            except ValueError:
-                pass
-
-
-_bootstrap_builtin_providers()
 
 
 __all__ = [
