@@ -1119,7 +1119,13 @@ def _build_one(kind: str, elem: dict, fill, idx: int | str, dur: float,
     static_rotate = elem.get("rotate")
     if isinstance(static_rotate, (int, float)) and not isinstance(static_rotate, bool):
         underlying["rotate"] = float(static_rotate)
-    for static_key in ("scale", "scale_x", "scale_y"):
+    static_opacity = elem.get("opacity")
+    if static_opacity is not None and not isinstance(static_opacity, bool):
+        try:
+            underlying["opacity"] = max(0.0, min(1.0, float(fill(static_opacity))))
+        except (TypeError, ValueError):
+            raise FastPathIneligible(f"元素 #{idx} opacity 非数值")
+    for static_key in ("translate_x", "translate_y", "scale", "scale_x", "scale_y"):
         if elem.get(static_key) is not None:
             sv = parse_length(elem.get(static_key), None)
             if sv is None:
