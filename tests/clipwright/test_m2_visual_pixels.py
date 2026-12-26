@@ -19,7 +19,7 @@ def test_browser_capture_keeps_alpha_and_aligns_background_clock(tmp_path: Path)
         "elements": [{
             "type": "shape", "x": 20, "y": 20, "width": 20, "height": 20,
             "background": "#ff000080",
-            "keyframes": [{"time": 0, "dx": 0, "opacity": 1}, {"time": 2, "dx": 40, "opacity": 1}],
+            "keyframes": [{"time": 0, "translate_x": 0, "opacity": 1}, {"time": 2, "translate_x": 40, "opacity": 1}],
         }],
     }
     html = write_preview_html(mg, width=160, height=90, out_dir=tmp_path)
