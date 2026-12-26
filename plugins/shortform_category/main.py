@@ -78,6 +78,26 @@ class ShortformCategoryPlugin(BaseCategoryPlugin):
     def get_dimensions(self) -> dict:
         return {"width": 1080, "height": 1920, "aspect": "9:16"}
 
+    def get_creative_bundle(self):
+        """六元蓝图：继承官方预设的软性编排建议（预设缺失时兜底）。"""
+        bundle = super().get_creative_bundle()
+        if not bundle.stage_orchestration.recommended_order:
+            from clipwright.schema.creative_bundle import StageOrchestrationHint
+
+            bundle.stage_orchestration = StageOrchestrationHint(
+                recommended_order=[
+                    "structure", "material", "edit", "audio", "animation", "quality",
+                ],
+                optional_stages=["material"],
+                stage_notes={
+                    "edit": "黄金 3 秒钩子前置，保持快节奏切换",
+                    "audio": "绑定口播原声或短促配音与大字幕",
+                    "animation": "前景大字与关键标签避开底部安全区",
+                },
+                rationale="竖屏短视频以素材与快剪先立钩子，声音与大字强化留存",
+            ).normalized()
+        return bundle.normalized()
+
     def contributions(self) -> list[Any]:
         """新契约（P1 迁移）：视频类型 + 强制竖屏的 PRE_RENDER 钩子。"""
         return [
