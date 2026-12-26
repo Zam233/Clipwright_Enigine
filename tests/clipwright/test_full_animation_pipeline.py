@@ -721,3 +721,54 @@ async def test_b34_empty_visual_timeline_fails_fast(tmp_path: Path) -> None:
         assert res.success is False
         assert bool(res.error)
     assert not out.exists() or out.stat().st_size == 0
+
+
+def test_b31_security_contrast_on_mid_luminance_and_custom_bg() -> None:
+    from clipwright.animation.style_bible import StyleBible
+    from clipwright.utils.color_contrast import wcag_contrast_ratio
+
+    for bg, fg in (("#999999", "#eeeeee"), ("#777777", "#eeeeee"), ("#f5efe6", "#1e293b")):
+        bible = StyleBible.from_blueprint({"palette": {"background": bg, "text": fg}})
+        assert wcag_contrast_ratio(bible.text_color, bible.background_color) >= 4.5
+        assert wcag_contrast_ratio(bible.palette["primary"], bible.background_color) >= 4.5
+
+
+def test_b31_resolve_theme_switch_and_persona_single_colors() -> None:
+    from clipwright.animation.style_bible import StyleBible, resolve_style_bible
+
+    existing = StyleBible.from_blueprint({"visual_theme_id": "warm_paper_handdrawn"}).to_dict()
+    switched = resolve_style_bible(
+        creative_blueprint={"visual_theme_id": "editorial_dark_gold"},
+        existing=existing,
+    )
+    assert switched.visual_theme_id == "editorial_dark_gold"
+    assert switched.palette["background"] == "#0f1115"
+    assert switched.palette["text"] == "#f4f1ea"
+    assert switched.motion_tone == "crisp_editorial"
+
+    editorial = StyleBible.from_blueprint({"visual_theme_id": "editorial_dark_gold"}).to_dict()
+    persona = resolve_style_bible(
+        existing=editorial,
+        visual_config={
+            "primary_color": "#ff0000",
+            "accent_color": "#00ff00",
+            "background_color": "#101010",
+        },
+    )
+    assert persona.palette["primary"] == "#ff0000"
+    assert persona.palette["accent"] == "#00ff00"
+    assert persona.palette["background"] == "#101010"
+    assert persona.background.gradient[0] == "#101010"
+
+
+def test_b31_custom_background_refreshes_derived_gradient() -> None:
+    from clipwright.animation.style_bible import StyleBible
+
+    bible = StyleBible.from_blueprint({
+        "visual_theme_id": "warm_paper_handdrawn",
+        "palette": {"background": "#000000", "text": "#ffffff"},
+    })
+    assert bible.palette["background"] == "#000000"
+    assert bible.background.color == "#000000"
+    assert bible.background.gradient[0] == "#000000"
+    assert "#f5efe6" not in bible.background.gradient
