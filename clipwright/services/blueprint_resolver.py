@@ -23,6 +23,7 @@ from clipwright.schema.creative_bundle import (
     CreativeBundle,
     EffectiveCreativeBlueprint,
     ProvenanceSource,
+    StageOrchestrationHint,
     migrate_legacy_persona_to_bundle,
     migrate_legacy_type_to_bundle,
 )
@@ -48,6 +49,70 @@ def _dedupe(items: list[str]) -> list[str]:
             seen.add(s)
             out.append(s)
     return out
+
+
+def _coerce_orchestration_hint(value: Any) -> StageOrchestrationHint:
+    if isinstance(value, StageOrchestrationHint):
+        return value.normalized()
+    if isinstance(value, dict):
+        try:
+            return StageOrchestrationHint.model_validate(value).normalized()
+        except Exception:
+            return StageOrchestrationHint()
+    return StageOrchestrationHint()
+
+
+def _merge_stage_orchestration(
+    type_hint: StageOrchestrationHint,
+    persona_hint: StageOrchestrationHint,
+    user_override: Any,
+) -> tuple[StageOrchestrationHint, ProvenanceSource]:
+    """合并 type / persona / 用户局部覆盖的软性编排建议。
+
+    优先级：用户 override > Persona > Type；局部覆盖只替换显式给出的部分字段
+    （例如 Persona 只覆盖 `stage_notes` 时必须保留 Type 的 `recommended_order`）。
+    `optional_stages` 做并集保留双方语义；`stage_notes` 按阶段逐键覆盖。
+    """
+    t_hint = type_hint.normalized()
+    p_hint = persona_hint.normalized()
+    u_hint = _coerce_orchestration_hint(user_override)
+
+    recommended = (
+        u_hint.recommended_order
+        or p_hint.recommended_order
+        or t_hint.recommended_order
+    )
+    optional = _dedupe(
+        list(t_hint.optional_stages)
+        + list(p_hint.optional_stages)
+        + list(u_hint.optional_stages)
+    )
+    notes: dict[str, str] = {}
+    notes.update(t_hint.stage_notes)
+    notes.update(p_hint.stage_notes)
+    notes.update(u_hint.stage_notes)
+    rationale = u_hint.rationale or p_hint.rationale or t_hint.rationale
+    merged = StageOrchestrationHint(
+        recommended_order=recommended,
+        optional_stages=optional,
+        stage_notes=notes,
+        rationale=rationale,
+    ).normalized()
+
+    t_has = not t_hint.is_empty()
+    p_has = not p_hint.is_empty()
+    u_has = not u_hint.is_empty()
+    if u_has:
+        source: ProvenanceSource = "override"
+    elif t_has and p_has:
+        source = "merged"
+    elif p_has:
+        source = "persona"
+    elif t_has:
+        source = "type"
+    else:
+        source = "default"
+    return merged, source
 
 
 class BlueprintResolver:
@@ -333,6 +398,14 @@ class BlueprintResolver:
             voice_id = ""
             prov.voice_id = "default"
 
+        # ── Stage Orchestration（软性编排建议：override > persona > type）────
+        orch_hint, orch_source = _merge_stage_orchestration(
+            t_bundle.stage_orchestration,
+            p_bundle.stage_orchestration,
+            overrides.get("stage_orchestration"),
+        )
+        prov.stage_orchestration = orch_source
+
         return EffectiveCreativeBlueprint(
             type_id=tid,
             type_name=type_name,
@@ -345,6 +418,7 @@ class BlueprintResolver:
             visual_theme=visual_theme,
             animation_style=animation_style,
             prompts=merged_prompts,
+            stage_orchestration=orch_hint,
             voice_id=voice_id,
             positioning=str(p_meta.get("positioning") or ""),
             audience=str(p_meta.get("audience") or ""),
