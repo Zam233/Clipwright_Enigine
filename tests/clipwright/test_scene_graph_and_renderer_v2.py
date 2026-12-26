@@ -474,6 +474,196 @@ async def test_hyperframes_renderer_uses_resident_browser_pool(tmp_path) -> None
         await pool.close()
 
 
+def test_browser_pool_is_available_honors_executable_path(monkeypatch, tmp_path) -> None:
+    from clipwright.animation.browser_pool import BrowserRenderPool, _find_chromium_executable
+
+    real_exe = _find_chromium_executable()
+    assert real_exe is not None
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/nonexistent/browsers")
+    assert BrowserRenderPool.is_available() is False
+    pool = BrowserRenderPool(executable_path=real_exe)
+    assert pool.is_available() is True
+    assert BrowserRenderPool.is_available(executable_path=real_exe) is True
+    missing = BrowserRenderPool(executable_path=str(tmp_path / "missing-chrome.exe"))
+    assert missing.is_available() is False
+
+
+@pytest.mark.parametrize("action", ["close", "restart"])
+async def test_browser_pool_late_launch_after_shutdown_is_reaped(
+    tmp_path, monkeypatch, action
+) -> None:
+    import asyncio
+
+    import playwright.async_api as pa
+
+    from clipwright.animation.browser_pool import BrowserRenderPool
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.closed = False
+            self.connected = False
+
+        def is_connected(self) -> bool:
+            return self.connected
+
+        async def close(self) -> None:
+            self.closed = True
+            self.connected = False
+
+    class _FakeChromium:
+        def __init__(self, browser: _FakeBrowser) -> None:
+            self._browser = browser
+
+        async def launch(self, **_kwargs):
+            started.set()
+            await release.wait()
+            self._browser.connected = True
+            return self._browser
+
+    class _FakePlaywright:
+        def __init__(self, browser: _FakeBrowser) -> None:
+            self.chromium = _FakeChromium(browser)
+            self.stopped = False
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    class _FakeStarter:
+        def __init__(self, pw: _FakePlaywright) -> None:
+            self._pw = pw
+
+        async def start(self) -> _FakePlaywright:
+            return self._pw
+
+    fake_browser = _FakeBrowser()
+    fake_pw = _FakePlaywright(fake_browser)
+    monkeypatch.setattr(pa, "async_playwright", lambda: _FakeStarter(fake_pw))
+
+    pool = BrowserRenderPool(launch_timeout=0.05)
+    launch_task = asyncio.create_task(pool._ensure_browser())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    shutdown_task = asyncio.create_task(getattr(pool, action)())
+    await asyncio.wait_for(shutdown_task, timeout=5.0)
+    assert pool._browser is None
+
+    # 关闭/重启先返回后，晚完成的 Chromium 启动必须被回收而非泄漏到池里。
+    release.set()
+    try:
+        await asyncio.wait_for(launch_task, timeout=2.0)
+    except BaseException:
+        pass
+    await asyncio.sleep(0)
+    assert fake_browser.closed is True, "关闭后晚完成的浏览器实例必须被回收"
+    assert fake_pw.stopped is True
+    assert pool._browser is None
+    await pool.close()
+
+
+async def test_browser_pool_blocks_ws_wss_and_ftp_requests(tmp_path) -> None:
+    from PIL import Image
+
+    from clipwright.animation.browser_pool import BrowserRenderPool
+
+    html_file = tmp_path / "ext_ws_ftp.html"
+    html_file.write_text(
+        _pool_page_html(
+            320, 180,
+            extra=(
+                '<img src="ftp://evil.example/a.png">'
+                '<script>try{new WebSocket("ws://evil.example/ws");'
+                'new WebSocket("wss://evil.example/wss");}catch(e){}</script>'
+            ),
+        ),
+        encoding="utf-8",
+    )
+    pool = BrowserRenderPool()
+    try:
+        frames = await pool.capture_frames(
+            html_file, [0.0], width=320, height=180,
+            out_dir=tmp_path / "ext_ws_out", transparent=True,
+        )
+        assert len(frames) == 1 and Path(frames[0]).is_file()
+        assert Image.open(frames[0]).convert("RGBA").getpixel((300, 160))[3] == 0
+        assert pool.blocked_external_requests >= 3
+    finally:
+        await pool.close()
+
+
+async def test_hyperframes_pool_kill_switch_and_png_cleanup(tmp_path, monkeypatch) -> None:
+    import types
+
+    from clipwright.animation.hyperframes_renderer import HyperframesRenderer
+    from clipwright.animation.mg_renderer import MGRenderer
+
+    small_mg = {
+        "animation_id": "pool_kill", "width": 160, "height": 90, "duration_sec": 0.2,
+        "elements": [{
+            "type": "shape", "shape": "rect", "x": 20, "y": 20, "width": 60, "height": 40,
+            "background": "#22c55e", "border_radius": 0,
+            "keyframes": [{"time": 0.0, "opacity": 1.0}, {"time": 0.2, "opacity": 1.0}],
+        }],
+    }
+    mg_html = MGRenderer.render(small_mg, width=160, height=90, fps=5)
+    monkeypatch.setenv("CLIPWRIGHT_HF_DISABLE_POOL", "1")
+
+    # 直接调用 render_with_pool 也必须遵守 kill-switch。
+    mov = tmp_path / "disabled.mov"
+    assert await HyperframesRenderer.render_with_pool(
+        mg_html, tmp_path / "pool_dir", mov, width=160, height=90, fps=5.0, duration_sec=0.2
+    ) is None
+    assert not mov.exists()
+
+    # use_pool=True 也不能绕过 kill-switch，应回退 CLI run_cmd。
+    called = {"n": 0}
+
+    async def _fake_render_cmd(cmd):
+        called["n"] += 1
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x00" * 4096)
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    mov2 = tmp_path / "cli_fallback.mov"
+    out = await HyperframesRenderer.render_mg_html_to_mov(
+        mg_html, str(tmp_path / "mov_out"), str(mov2), fps=5.0,
+        timeout=30.0, run_cmd=_fake_render_cmd, use_pool=True,
+        validate=lambda p: Path(p).is_file(),
+    )
+    assert out == str(mov2) and mov2.is_file() and called["n"] == 1
+
+    # PNG 的 CLI 回退路径遵守 kill-switch 且清理 mg_png_* 临时目录。
+    png_out_dir = tmp_path / "png_cleanup_cli"
+    png_out_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _fake_png_cmd(cmd):
+        out_idx = cmd.index("--output")
+        d = Path(cmd[out_idx + 1])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "snap.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    png = await HyperframesRenderer.render_mg_html_to_png(
+        mg_html, str(png_out_dir), time_sec=0.1, timeout=20.0, run_cmd=_fake_png_cmd,
+    )
+    assert png and png.startswith(b"\x89PNG")
+    assert list(png_out_dir.glob("mg_png_*")) == []
+
+    # 池路径 early return 后也必须清理 mg_png_* 临时目录。
+    monkeypatch.delenv("CLIPWRIGHT_HF_DISABLE_POOL", raising=False)
+    png_out_pool = tmp_path / "png_cleanup_pool"
+    png_out_pool.mkdir(parents=True, exist_ok=True)
+    pool = HyperframesRenderer.get_browser_pool()
+    try:
+        png2 = await HyperframesRenderer.render_mg_html_to_png(
+            mg_html, str(png_out_pool), time_sec=0.1, timeout=20.0,
+        )
+        assert png2 and png2[:8] == b"\x89PNG\r\n\x1a\n"
+        assert list(png_out_pool.glob("mg_png_*")) == []
+    finally:
+        await pool.close()
+
+
 # ── B1.5 PIL mg_fastpath 扩容与几何/Alpha 一致性 ────────────────────────────
 
 
