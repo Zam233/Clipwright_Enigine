@@ -134,6 +134,55 @@ def _build_redo_request(errors: list[Any], *, redo_agent: str, timeline_sha: str
     }
 
 
+def _enabled_clips(timeline: Timeline):
+    for track in timeline.tracks or []:
+        if getattr(track, "muted", False):
+            continue
+        for clip in track.clips or []:
+            if getattr(clip, "enabled", True) and clip.duration_sec > 0:
+                yield track, clip
+
+
+def _renderable_animation(track: Track, clip: Any) -> bool:
+    meta = clip.metadata or {}
+    mg = meta.get("mg_def")
+    if isinstance(mg, dict) and mg.get("elements"):
+        return True
+    if str(meta.get("mg_html") or "").strip():
+        return True
+    if track.kind == ClipKind.ANIMATION and str(clip.asset_id or "").strip():
+        return True
+    motion = meta.get("motion_spec")
+    if isinstance(motion, dict) and motion:
+        return True
+    return bool(clip.text and (meta.get("text_anim_type") or meta.get("text_animation")))
+
+
+def animation_coverage_required(timeline: Timeline, category_id: str = "") -> bool:
+    from clipwright.animation.catalog import AnimationCatalog
+    from clipwright.services.type_spec_runtime import required_animation_markers
+
+    meta = timeline.metadata or {}
+    if meta.get("pure_animation") or meta.get("mode") == "full_animation":
+        return True
+    if category_id and required_animation_markers(category_id):
+        return True
+    for track, clip in _enabled_clips(timeline):
+        if track.kind not in (ClipKind.VIDEO, ClipKind.IMAGE):
+            continue
+        description = (clip.metadata or {}).get("description")
+        if isinstance(description, str) and any(
+            mark.get("type") != "transition"
+            for mark in AnimationCatalog.parse_marker_from_description(description)
+        ):
+            return True
+    return False
+
+
+def has_animation_coverage(timeline: Timeline) -> bool:
+    return any(_renderable_animation(track, clip) for track, clip in _enabled_clips(timeline))
+
+
 class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
     """质检 Agent：校验时间线是否符合 Persona 规范和硬约束。"""
 
@@ -223,19 +272,19 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                 decision=AgentDecision.FAIL, passed=False, issues=issues,
             )
 
-        track_kinds = {str(t.kind) for t in tracks}
-        if not any(_is_visual_kind(kind) for kind in track_kinds):
+        enabled = list(_enabled_clips(timeline))
+        video_clips = [clip for track, clip in enabled if _is_visual_kind(track.kind)]
+        if not video_clips and not any(
+            _renderable_animation(track, clip)
+            or (track.kind in (ClipKind.TEXT, ClipKind.CAPTION) and bool(clip.text))
+            for track, clip in enabled
+        ):
             issues.append(QualityIssue(
                 severity="error", category="structure",
-                message="时间线缺少视频/图片轨道",
+                message="时间线没有可渲染的视频、图片、动画或文字片段",
             ))
 
         # ── 3. 节奏方差分析 ──
-        video_clips = []
-        for track in tracks:
-            if _is_visual_kind(track.kind):
-                video_clips.extend(track.clips)
-
         if len(video_clips) >= 3:
             durations = [c.duration_sec for c in video_clips]
             avg_dur = statistics.mean(durations)
@@ -261,45 +310,22 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                             f"（最长 {max(c.duration_sec for c in long_clips):.0f}s），"
                             f"可能显得拖沓",
                 ))
-        elif len(video_clips) == 0:
-            issues.append(QualityIssue(
-                severity="error", category="structure",
-                message="视频轨道上没有片段",
-            ))
 
         # ── 4. 动画覆盖率 ──
-        text_clips = []
-        anim_clips = []
-        for track in tracks:
-            if track.kind in (ClipKind.TEXT, ClipKind.CAPTION):
-                text_clips.extend(track.clips)
-            if str(getattr(track.kind, "value", track.kind)) == "animation":
-                anim_clips.extend(track.clips)
-
-        animated_text = 0
-        for _tc in text_clips:
-            _m = getattr(_tc, "metadata", None) or {}
-            if any(
-                k in _m
-                for k in ("text_anim_type", "motion_spec", "mg_def", "mg_html", "animation_id")
-            ):
-                animated_text += 1
-        animation_coverage = len(anim_clips) + animated_text
-        if text_clips:
-            if animation_coverage == 0:
-                issues.append(QualityIssue(
-                    severity="warning", category="animation",
-                    message=(
-                        f"动画覆盖率为 0：文字/字幕轨有 {len(text_clips)} 个片段，"
-                        "但没有任何动画 clip 或文字动效（建议由 animation 阶段补齐）"
-                    ),
-                    location="text_tracks",
-                ))
-            else:
-                issues.append(QualityIssue(
-                    severity="info", category="animation",
-                    message=f"文字轨有 {len(text_clips)} 个片段，动画由 AnimationAgent 编排",
-                ))
+        text_clips = [clip for track, clip in enabled if track.kind in (ClipKind.TEXT, ClipKind.CAPTION)]
+        animation_coverage = sum(_renderable_animation(track, clip) for track, clip in enabled)
+        animation_required = animation_coverage_required(timeline, context.category_plugin_id)
+        if not animation_coverage and (animation_required or text_clips):
+            issues.append(QualityIssue(
+                severity="error" if animation_required else "warning", category="animation",
+                message="动画覆盖率为 0：未找到可渲染的动画片段",
+                location="text_tracks",
+            ))
+        elif animation_coverage:
+            issues.append(QualityIssue(
+                severity="info", category="animation",
+                message=f"已有 {animation_coverage} 个可渲染动画片段",
+            ))
 
         # ── 5. 转场检查 ──
         transition_count = 0
@@ -1249,7 +1275,7 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
         if not mg_clips:
             return []
         issues: list[QualityIssue] = []
-        for clip, mg_def in mg_clips[:10]:
+        for clip, mg_def in mg_clips:
             try:
                 res = await self.call_tool(
                     "visual_judge",
