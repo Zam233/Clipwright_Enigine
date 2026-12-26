@@ -248,29 +248,66 @@ def _group_dense_words(words: list[dict[str, Any]], *, limit: int = 80) -> list[
     return groups
 
 
-def extract_speech_beats(timeline: Any) -> list[dict[str, Any]]:
-    """提取口播词级/句级节拍（按时间严格递增的 BeatTrigger 兼容 dict 列表）。
+def _collect_nonempty_words(tracks: list[Any]) -> list[dict[str, Any]]:
+    """从给定轨道集合中收集非空 ``metadata.words``（按轨道/片段顺序）。"""
+    out: list[dict[str, Any]] = []
+    for track in tracks:
+        for clip in (_get(track, "clips", None) or []):
+            meta = _clip_meta(clip)
+            if "words" not in meta:
+                continue
+            words, _ = _parse_words_from_clip(clip, meta)
+            if words:
+                out.extend(words)
+    return out
 
-    - 读取 CAPTION/TEXT 轨的 ``metadata.words``（start/end/text/is_emphasis）；
-    - ``metadata`` 无 ``words`` 字段时回退字幕 clip 文本；
-    - 空 timeline / 无字幕轨 / 空 ``words`` 返回 ``[]``（不抛异常）。
-    """
-    if timeline is None:
-        return []
-    tracks = _collect_candidate_tracks(timeline)
-    if not tracks:
-        return []
-    raw_words: list[dict[str, Any]] = []
-    for _track_kind, track in tracks:
+
+def _has_explicit_empty_words(tracks: list[Any]) -> bool:
+    """字幕/TEXT 轨是否显式声明空 words（空 words 应返回 ``[]``，不触发文本回退）。"""
+    for track in tracks:
         for clip in (_get(track, "clips", None) or []):
             if not _is_caption_or_text_clip(clip, track):
                 continue
             meta = _clip_meta(clip)
-            words, has_words_key = _parse_words_from_clip(clip, meta)
-            if has_words_key:
-                raw_words.extend(words)
-            else:
-                raw_words.extend(_caption_clip_beats(clip))
+            if "words" in meta:
+                words, _ = _parse_words_from_clip(clip, meta)
+                if not words:
+                    return True
+    return False
+
+
+def extract_speech_beats(timeline: Any) -> list[dict[str, Any]]:
+    """提取口播词级/句级节拍（按时间严格递增的 BeatTrigger 兼容 dict 列表）。
+
+    - 读取 CAPTION/TEXT 轨以及其它轨 clip 的 ``metadata.words``
+      （start/end/text/is_emphasis；夹具常把词级时间戳挂在主视频/动画片段上）；
+    - ``metadata`` 无 ``words`` 字段时回退字幕 clip 文本；显式空 ``words`` 返回 ``[]``；
+    - 空 timeline / 无字幕与词级信息返回 ``[]``（不抛异常）。
+    """
+    if timeline is None:
+        return []
+    tracks = _tracks_of(timeline)
+    if not tracks:
+        return []
+    cap_tracks = [
+        tr for tr in tracks
+        if _kind(_get(tr, "kind", "")) in _CAPTION_TRACK_KINDS
+    ]
+    other_tracks = [tr for tr in tracks if tr not in cap_tracks]
+
+    raw_words = _collect_nonempty_words(cap_tracks)
+    if not raw_words:
+        # 夹具/老管线可能把词级时间戳挂在非字幕轨片段上，同样读取
+        raw_words = _collect_nonempty_words(other_tracks)
+    if not raw_words:
+        if _has_explicit_empty_words(cap_tracks + other_tracks):
+            return []
+        # 字幕文本回退：取 CAPTION/TEXT 轨片段文本
+        fallback_tracks = [(kind, tr) for kind, tr in _collect_candidate_tracks(timeline)]
+        for _track_kind, track in fallback_tracks:
+            for clip in (_get(track, "clips", None) or []):
+                if _is_caption_or_text_clip(clip, track):
+                    raw_words.extend(_caption_clip_beats(clip))
     if not raw_words:
         return []
     raw_words = _group_dense_words(raw_words)
