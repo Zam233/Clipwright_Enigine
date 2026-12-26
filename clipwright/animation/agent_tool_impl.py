@@ -165,14 +165,19 @@ async def generate_mg(description: str = "", text_content: str = "", persona_sty
 
 async def preview_html(mg_def: dict | None = None, params: dict | None = None,
                        width: int | None = None, height: int | None = None,
-                       fps: float | None = None, **_: Any) -> dict[str, Any]:
+                       fps: float | None = None, out_dir: str | None = None,
+                       root: str = ".", **_: Any) -> dict[str, Any]:
+    from pathlib import Path
     from clipwright.animation.agentic.frames import write_preview_html
     mg = mg_def or {}
     eff_w = int(width or mg.get("width") or 1920)
     eff_h = int(height or mg.get("height") or 1080)
     eff_fps = float(fps or mg.get("fps") or 30.0)
     eff_params = params if params is not None else (mg.get("params") or {})
-    path = write_preview_html(mg, eff_params, eff_w, eff_h, eff_fps)
+    target = Path(out_dir) if out_dir else None
+    if target is not None and not target.is_absolute():
+        target = Path(root or ".") / target
+    path = write_preview_html(mg, eff_params, eff_w, eff_h, eff_fps, out_dir=target)
     return {
         "success": True,
         "path": str(path),
@@ -341,15 +346,18 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
             width=eff_w, height=eff_h,
         )]
     missing_background = (background_required or bool(raw_bg) or bool(bg_video)) and not all(background_slots)
+    evidence_status = "incomplete_background" if missing_background else "complete"
     return {
         "success": len(display) == len(frames),
+        "status": "degraded" if missing_background else "ok",
         "frames": [str(path) for path in display],
         "raw_frames": [str(path) for path in frames],
         "background_frames": background_slots,
         "backing_frames": backing,
         "geometry": geometry,
         "composited": any(background_slots),
-        "evidence_status": "incomplete_background" if missing_background else "complete",
+        "background_required": bool(background_required),
+        "evidence_status": evidence_status,
         "times": resolved_times,
         "width": eff_w,
         "height": eff_h,
@@ -489,6 +497,7 @@ async def visual_judge(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """M2 B2.2：对当前 mg_def / 抽帧执行确定性硬检 + 可选 VLM 视觉体检。"""
+    evidence_status = str(kwargs.pop("evidence_status", "") or "")
     try:
         from plugins.visual_judge.judge import VisualJudgeTool
 
@@ -542,6 +551,27 @@ async def visual_judge(
     ]
     # qa_errors 保持空：结构化 issues 已由 adapters.failures_from_result 转成 Failure，避免重复记账
     verdict["qa_errors"] = []
+    checked_frames = int(verdict.get("checked_frames") or 0)
+    vlm = verdict.get("vlm") if isinstance(verdict.get("vlm"), dict) else {}
+    effective_mode = str(verdict.get("mode") or mode or "fast_deterministic")
+    degraded_reasons: list[str] = []
+    if checked_frames == 0:
+        degraded_reasons.append("no_pixel_frames")
+    if evidence_status == "incomplete_background":
+        degraded_reasons.append("incomplete_background")
+    if effective_mode == "full_vlm":
+        if not vlm.get("used"):
+            degraded_reasons.append(
+                "vlm_fallback_deterministic" if vlm.get("attempted") else "vlm_unavailable"
+            )
+    verdict["evidence_status"] = evidence_status or (
+        "complete" if checked_frames else "no_pixel_frames"
+    )
+    verdict["degraded_reasons"] = degraded_reasons
+    verdict["status"] = (
+        "failed" if not passed else ("degraded" if degraded_reasons else "ok")
+    )
+    verdict["success"] = passed
     return verdict
 
 
