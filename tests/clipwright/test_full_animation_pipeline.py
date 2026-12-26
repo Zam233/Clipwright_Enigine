@@ -794,3 +794,54 @@ def test_b31_persona_background_override_keeps_surface_text_readable_and_consist
         assert bible.background.gradient[0] == "#101010"
     assert from_existing.palette == fresh.palette
     assert from_existing.background.gradient == fresh.background.gradient
+
+
+async def test_pure_storyboard_changes_rendered_intent_and_invalidates_layers(monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "")
+    ctx = _pure_context(pipeline_id="storyboard_rerun", extra={"width": 640, "height": 360})
+    scenes = _sample_scenes()
+    scenes[0].update(camera_type="push_in", composition="center", transition_intent={"type": "cut"})
+    scenes[1].update(camera_type="pan_right", composition="left", transition_intent={"type": "wipe_left"})
+    edit = EditAgent()
+    edit._llm = _OfflineLLM()
+    edited = await edit.execute(EditInput(context=ctx, script_skeleton={"scenes": scenes}), ctx)
+    assert edited.timeline is not None
+
+    async def animate(timeline, blueprint=None):
+        agent = AnimationAgent()
+        agent._llm = _OfflineLLM()
+        result = await agent.execute(
+            AnimationInput(timeline=timeline, context=ctx, creative_blueprint=blueprint), ctx,
+        )
+        assert result.decision == AgentDecision.PASS
+        return result.timeline
+
+    def spec(timeline, layer, index):
+        return _animation_layers(timeline)[layer].clips[index].metadata["mg_def"]
+
+    first = await animate(edited.timeline)
+    _assert_valid_three_layers(first)
+    before_main = spec(first, "main_anim", 1)
+    before_accent = spec(first, "accent_anim", 1)
+    assert len(spec(first, "bg_anim", 1)["elements"]) >= 12
+    assert any(any(k.get("translate_x", 0) for k in e.get("keyframes", []))
+               for e in before_main["elements"] if e.get("type") == "shape")
+    reused = await animate(first.model_copy(deep=True))
+    assert reused.metadata["pure_animation_build"]["reused_layers"] is True
+    assert reused.metadata["style_bible"] == first.metadata["style_bible"]
+
+    changed = first.model_copy(deep=True)
+    changed.metadata["pure_animation_scenes"][1].update(
+        description="方案比较", visual_metaphor="左右对照卡片",
+        camera_type="pull_out", composition="right", transition_intent={"type": "cut"},
+    )
+    rerun = await animate(changed)
+    assert rerun.metadata["pure_animation_build"]["reused_layers"] is False
+    assert spec(rerun, "main_anim", 1) != before_main
+    assert spec(rerun, "accent_anim", 1) != before_accent
+    assert spec(rerun, "main_anim", 0) == spec(first, "main_anim", 0)
+    rethemed = await animate(rerun.model_copy(deep=True), {"visual_theme_id": "tech_slate_cyan"})
+    assert rethemed.metadata["pure_animation_build"]["reused_layers"] is False
+    assert spec(rethemed, "bg_anim", 1) != spec(rerun, "bg_anim", 1)
+    assert _assert_valid_three_layers(rethemed)
+
