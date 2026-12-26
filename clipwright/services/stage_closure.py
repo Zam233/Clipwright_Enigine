@@ -1,13 +1,19 @@
-"""阶段依赖与自愈闭包（PRD §3.7）。
+"""阶段硬依赖与自愈闭包（PRD §3.7；M2-BE 软性编排解耦）。
 
 **为什么要有独立的一份**：依赖关系原来只存在于老编排器的 DAG 里，而那个模块已在 M3
-物理删除。主 Agent 要能回答"edit 重做之后该连带重做谁"，
+物理删除。主 Agent 要能回答"阶段重做之后该连带重做谁"，
 这件事不能靠 LLM 记性——必须由代码保证。
 
-语义与老编排器的下游闭包实现一致（含当年那个真实故障的教训）：
-`_get_downstream_agents` 只返回直接依赖者时，重做 `edit` 只联动 `animation`，
-`audio` 不重做 → 先前铺好的旁白/BGM/字幕随 edit 重建时间线静默丢失，成片无声交付。
-所以这里做**传递闭包**，并且 quality 永远不进闭包（它是裁判，不是被重做的环节）。
+M2-BE 软性编排（B2.3–B2.5）之后，视频类型的 `stage_orchestration` 只是软建议，
+这里**只保留真实硬数据前提**：
+- `structure → material`（分镜骨架 → 候选素材）；
+- `structure → edit`（脚本分镜是剪辑必需输入，素材可选）；
+- `structure → audio`（脚本骨架可先产出配音时间轴；也兼容已有 timeline 后置配音）；
+- `animation` 不再硬依赖 `edit`（audio-first / edit-first 都可提供时间线）；
+- `quality` 不再硬依赖 `animation`/`audio`（timeline 数据前提由 stage_inputs 校验，
+  且任一 edit/animation/audio 阶段合并都会刷新 final_timeline）。
+时间线按轨合并保护既有轨（`stage_merge`），因此重做 edit/animation/audio 不会再把
+旁白/字幕/动画互相覆盖丢失；传递闭包仍排除 quality（它是裁判，不是被重做的环节）。
 """
 
 from __future__ import annotations
@@ -20,14 +26,14 @@ from clipwright.config import logger
 #: 否则“确定性失败 → 质检再报 → 再重派”会无限循环（2026-11-15 E2E 实测）。
 MAX_REPLAN_PER_FINGERPRINT = 2
 
-#: 阶段依赖（老编排器 DAG 已删除，这里是唯一真值）
+#: 阶段硬数据依赖（老编排器 DAG 已删除，这里是唯一真值；软编排建议不在此强制）
 STAGE_DEPS: dict[str, tuple[str, ...]] = {
     "structure": (),
     "material": ("structure",),
-    "edit": ("structure", "material"),
-    "animation": ("edit",),
-    "audio": ("animation",),
-    "quality": ("animation", "audio"),
+    "edit": ("structure",),
+    "animation": (),
+    "audio": ("structure",),
+    "quality": (),
 }
 
 #: 执行顺序（拓扑序，稳定的常量而不是算出来的，便于日志与断言对齐）
@@ -156,8 +162,8 @@ async def run(task, step) -> dict:  # noqa: ANN001 — 与其它 capability 同�
             "stages": plan,
             "attempt": attempts + 1,
             "max_attempts": MAX_REPLAN_PER_FINGERPRINT,
-            "reason": ("重做一个阶段必须连带重做它的下游：否则下游产物会基于旧时间线，"
-                       "例如重做 edit 而不重做 audio，会让先前的配音/字幕静默丢失"),
+            "reason": ("重做一个阶段按硬数据前提联动其下游；时间线共轨合并会保护既有轨，"
+                       "edit/animation/audio 互不覆写；quality 是裁判，永远不进闭包"),
         },
     }
 
