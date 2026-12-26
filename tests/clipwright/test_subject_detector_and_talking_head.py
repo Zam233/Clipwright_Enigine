@@ -99,11 +99,55 @@ def stub_llm(monkeypatch: pytest.MonkeyPatch) -> StubLLMRouter:
     return StubLLMRouter().install(monkeypatch)
 
 
-def _ensure_builtin_providers() -> None:
-    cv_mod = importlib.import_module("plugins.subject_provider_cv.main")
-    vlm_mod = importlib.import_module("plugins.subject_provider_vlm.main")
-    cv_mod.register_default_provider()
-    vlm_mod.register_default_provider()
+@pytest.fixture
+def builtin_subject_providers(tmp_path: Path):
+    """经真实 PluginLoader 生命周期装载 cv/vlm Provider，用例结束按 owner 卸载。"""
+    from clipwright.plugins.loader import PluginLoader
+
+    loader = PluginLoader(
+        plugin_dir=PLUGINS_ROOT,
+        data_dir=tmp_path / "PluginData_builtin_providers",
+    )
+    loaded: list[str] = []
+    for pid in ("subject_provider_cv", "subject_provider_vlm"):
+        if loader.load(pid) is not None:
+            loaded.append(pid)
+    try:
+        yield loader
+    finally:
+        for pid in reversed(loaded):
+            try:
+                loader.unload(pid)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _force_vlm_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式提供与外部 .env / provider_sources.json 无关的 VLM 可用凭据。"""
+    from clipwright.config import settings
+    from clipwright.services import provider_sources
+
+    monkeypatch.setattr(provider_sources, "resolve", lambda role: None)
+    monkeypatch.setattr(settings, "llm_api_key", "test-vlm-key")
+    monkeypatch.setattr(settings, "llm_base_url", "http://127.0.0.1:9/v1")
+    monkeypatch.setattr(settings, "vision_llm_api_key", None)
+    monkeypatch.setattr(settings, "vision_llm_base_url", None)
+    monkeypatch.setattr(settings, "vision_llm_model", "vision-test")
+    monkeypatch.setattr(settings, "llm_model", "vision-test")
+
+
+def _clear_subject_provider_state() -> None:
+    """清空主体检测 Provider 门面与注册表状态（供生命周期回归测试构造干净起点）。"""
+    from clipwright.plugins import provider_decl
+    from clipwright.plugins.contribution import ContributionRegistry
+    from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+    for pid in ("subject_provider_cv", "subject_provider_vlm"):
+        ContributionRegistry.unregister_plugin(pid)
+        ContributionRegistry.clear_declared(pid)
+        provider_decl.forget_plugin(pid)
+        SubjectDetectorRegistry.unregister_owner(pid)
+    SubjectDetectorRegistry.clear()
 
 
 def _make_mock_provider(
@@ -434,12 +478,13 @@ async def test_frame_subject_detect_no_provider_returns_diagnostics() -> None:
 
 
 async def test_frame_subject_detect_cv_anchors_safe_zones_and_avoid_boxes(
-    tmp_path: Path, synthetic_media: SyntheticMediaFactory
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+    builtin_subject_providers: Any,
 ) -> None:
     from clipwright.schema.scene_graph import AnimationSceneGraph
     from plugins.subject_detector.main import FrameSubjectDetectTool
 
-    _ensure_builtin_providers()
     tool = FrameSubjectDetectTool()
 
     center_vid = synthetic_media.make_talking_head_video(
@@ -483,11 +528,12 @@ async def test_frame_subject_detect_cv_anchors_safe_zones_and_avoid_boxes(
 
 
 async def test_frame_subject_detect_empty_landscape_returns_none_full_safe_zones(
-    tmp_path: Path, synthetic_media: SyntheticMediaFactory
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+    builtin_subject_providers: Any,
 ) -> None:
     from plugins.subject_detector.main import FrameSubjectDetectTool
 
-    _ensure_builtin_providers()
     vid = synthetic_media.make_bg_video("landscape.mp4", duration=2.0)
     tool = FrameSubjectDetectTool()
     res = await tool.execute(
@@ -507,12 +553,12 @@ async def test_frame_subject_detect_empty_landscape_returns_none_full_safe_zones
 async def test_frame_subject_detect_caches_by_video_mtime_and_window(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
+    builtin_subject_providers: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.providers.subject_base import SubjectDetectorRegistry
     from plugins.subject_detector.main import FrameSubjectDetectTool
 
-    _ensure_builtin_providers()
     vid = synthetic_media.make_talking_head_video("th_cache.mp4", duration=2.0)
     prov = SubjectDetectorRegistry.resolve()
     assert prov is not None and prov.provider_id == "cv_local"
@@ -548,12 +594,12 @@ async def test_frame_subject_detect_caches_by_video_mtime_and_window(
 async def test_frame_subject_detect_dry_run_skips_provider_execution(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
+    builtin_subject_providers: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.providers.subject_base import SubjectDetectorRegistry
     from plugins.subject_detector.main import FrameSubjectDetectTool
 
-    _ensure_builtin_providers()
     prov = SubjectDetectorRegistry.resolve()
     assert prov is not None
 
@@ -579,10 +625,13 @@ async def test_frame_subject_detect_prefers_and_falls_back_across_providers(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
     stub_llm: StubLLMRouter,
+    builtin_subject_providers: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from clipwright.providers.subject_base import SubjectDetectorRegistry
     from plugins.subject_detector.main import FrameSubjectDetectTool
 
+    _force_vlm_credentials(monkeypatch)
     vid = synthetic_media.make_talking_head_video("th_fb.mp4", duration=2.0, anchor="left")
 
     # 1) 首选可用 Provider 优先于更高优先级 Provider
@@ -617,7 +666,6 @@ async def test_frame_subject_detect_prefers_and_falls_back_across_providers(
         SubjectDetectorRegistry.restore(saved)
 
     # 2) 高优先级 Provider 抛错 → 自动回落 VLM，且只做一次 Contact Sheet 调用
-    _ensure_builtin_providers()
     crasher = _make_mock_provider("cv_local", 300, error="simulated crash")
     saved2 = SubjectDetectorRegistry.snapshot()
     try:
@@ -714,10 +762,13 @@ async def test_cv_provider_detects_talking_head_and_ignores_landscape(
 
 
 async def test_vlm_provider_single_contact_sheet_structured_response(
-    synthetic_media: SyntheticMediaFactory, stub_llm: StubLLMRouter
+    synthetic_media: SyntheticMediaFactory,
+    stub_llm: StubLLMRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from plugins.subject_provider_vlm.main import VlmSubjectDetectorProvider
 
+    _force_vlm_credentials(monkeypatch)
     prov = VlmSubjectDetectorProvider()
     vid = synthetic_media.make_talking_head_video("th_vlm.mp4", duration=2.0, anchor="left")
     res = await prov.detect(video_path=str(vid), start_sec=0.0, end_sec=2.0)
@@ -731,10 +782,13 @@ async def test_vlm_provider_single_contact_sheet_structured_response(
 
 
 async def test_vlm_provider_parses_flat_boxes_and_hint_anchor(
-    synthetic_media: SyntheticMediaFactory, stub_llm: StubLLMRouter
+    synthetic_media: SyntheticMediaFactory,
+    stub_llm: StubLLMRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from plugins.subject_provider_vlm.main import VlmSubjectDetectorProvider
 
+    _force_vlm_credentials(monkeypatch)
     stub_llm.add_route(
         lambda ctx: True,
         lambda ctx: {
@@ -773,6 +827,16 @@ def test_vlm_provider_unavailability_without_credentials(
     monkeypatch.setattr(settings, "vision_llm_base_url", None)
     assert VlmSubjectDetectorProvider().is_available() is False
 
+    # 角色绑定提供凭据 → 可用
+    monkeypatch.setattr(
+        provider_sources,
+        "resolve",
+        lambda role: {"provider": "openai", "api_key": "bound-key"},
+    )
+    assert VlmSubjectDetectorProvider().is_available() is True
+
+    # 设置中显式提供凭据 → 可用
+    monkeypatch.setattr(provider_sources, "resolve", lambda role: None)
     monkeypatch.setattr(settings, "llm_api_key", "test-key")
     assert VlmSubjectDetectorProvider().is_available() is True
 
@@ -781,11 +845,12 @@ async def test_core_tool_falls_back_to_vlm_when_cv_unavailable(
     tmp_path: Path,
     synthetic_media: SyntheticMediaFactory,
     stub_llm: StubLLMRouter,
+    builtin_subject_providers: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from plugins.subject_detector.main import FrameSubjectDetectTool
 
-    _ensure_builtin_providers()
+    _force_vlm_credentials(monkeypatch)
     monkeypatch.setitem(sys.modules, "cv2", None)
     monkeypatch.setitem(sys.modules, "mediapipe", None)
     stub_llm.add_route(
@@ -828,6 +893,106 @@ def test_all_m4_plugin_manifests_parse_and_declare_contributions() -> None:
             pid,
             decls,
         )
+
+
+def _purge_subject_plugin_modules() -> None:
+    prefixes = (
+        "plugins.subject_detector",
+        "subject_detector",
+        "plugins.subject_provider_cv",
+        "subject_provider_cv",
+        "plugins.subject_provider_vlm",
+        "subject_provider_vlm",
+    )
+    for name in list(sys.modules):
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes):
+            sys.modules.pop(name, None)
+
+
+def test_plugin_imports_have_no_registration_side_effects() -> None:
+    """导入核心插件或 Provider 插件模块不得自动注册 Provider 或贡献声明。"""
+    from clipwright.plugins import provider_decl
+    from clipwright.plugins.contribution import ContributionKind, ContributionRegistry
+    from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+    _clear_subject_provider_state()
+    _purge_subject_plugin_modules()
+    try:
+        # 1) 仓库根 import 路径（plugins.*）
+        importlib.import_module("plugins.subject_detector.main")
+        importlib.import_module("plugins.subject_provider_cv.main")
+        importlib.import_module("plugins.subject_provider_vlm.main")
+        assert SubjectDetectorRegistry.resolve() is None
+        assert SubjectDetectorRegistry.list_providers() == []
+        assert ContributionRegistry.list(ContributionKind.SUBJECT_DETECTOR_PROVIDER) == []
+        assert provider_decl.schemas_for_kind("subject_detector_provider") == []
+
+        # 2) PluginLoader 入口模块路径（plugins/ 加入 sys.path 后的裸包名）
+        _clear_subject_provider_state()
+        _purge_subject_plugin_modules()
+        plugins_dir = str(PLUGINS_ROOT)
+        added = plugins_dir not in sys.path
+        if added:
+            sys.path.append(plugins_dir)
+        try:
+            importlib.import_module("subject_detector.main")
+            importlib.import_module("subject_provider_cv.main")
+            importlib.import_module("subject_provider_vlm.main")
+        finally:
+            if added:
+                try:
+                    sys.path.remove(plugins_dir)
+                except ValueError:
+                    pass
+        assert SubjectDetectorRegistry.resolve() is None
+        assert SubjectDetectorRegistry.list_providers() == []
+        assert ContributionRegistry.list(ContributionKind.SUBJECT_DETECTOR_PROVIDER) == []
+        assert provider_decl.schemas_for_kind("subject_detector_provider") == []
+    finally:
+        _clear_subject_provider_state()
+
+
+def test_core_plugin_load_does_not_activate_providers_and_disable_unload_removes(
+    tmp_path: Path,
+) -> None:
+    """加载核心插件不激活 Provider；Provider 禁用/卸载后必须从注册表消失。"""
+    from clipwright.plugins.loader import PluginLoader
+    from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+    _clear_subject_provider_state()
+    loader = PluginLoader(
+        plugin_dir=PLUGINS_ROOT,
+        data_dir=tmp_path / "PluginData_lifecycle",
+    )
+    try:
+        assert loader.load("subject_detector") is not None
+        assert SubjectDetectorRegistry.resolve() is None
+        assert SubjectDetectorRegistry.list_providers() == []
+
+        assert loader.load("subject_provider_cv") is not None
+        assert SubjectDetectorRegistry.get("cv_local") is not None
+        assert SubjectDetectorRegistry.resolve().provider_id == "cv_local"
+
+        loader.set_enabled("subject_provider_cv", False)
+        assert SubjectDetectorRegistry.get("cv_local") is None
+        assert SubjectDetectorRegistry.resolve() is None
+
+        loader.set_enabled("subject_provider_cv", True)
+        assert SubjectDetectorRegistry.get("cv_local") is not None
+        loader.unload("subject_provider_cv")
+        assert SubjectDetectorRegistry.get("cv_local") is None
+
+        assert loader.load("subject_provider_vlm") is not None
+        assert SubjectDetectorRegistry.get("vlm_vision") is not None
+        loader.unload("subject_provider_vlm")
+        assert SubjectDetectorRegistry.get("vlm_vision") is None
+    finally:
+        for pid in ("subject_provider_cv", "subject_provider_vlm", "subject_detector"):
+            try:
+                loader.unload(pid)
+            except Exception:  # noqa: BLE001
+                pass
+        _clear_subject_provider_state()
 
 
 # ── B4.6/B4.7 口播自主构图、渲染运镜、词级节拍与字幕带 ──────────────────
