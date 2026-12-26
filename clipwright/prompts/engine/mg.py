@@ -65,6 +65,11 @@ time=0 关键帧上，让 0→入场完成 这段生效）；退场缓动写在�
 - arc: 圆弧（仅描边时必须写 "background": "transparent"，否则会渲染成实心半圆块）
 - bg: 全幅背景层（默认省略；仅明确要求不透明背景时放 elements[0]）
 - image: 图片元素（src 为白名单本地路径或 data:image/*；x/y 数字定位，width/height 尺寸，同样支持关键帧动画）
+- svg_path: SVG 矢量描边路径（d 仅安全路径命令；配 stroke_color/stroke_width/stroke_dashoffset 关键帧生长；禁 HTML/脚本）
+- counter: 数字计数器（from_val/to_val/decimals/prefix/suffix 与文字排版字段，按时间线逐帧插值）
+- clip_wipe: 局部擦除揭幕容器（children 放子元素，direction 控制方向，配合 clip_inset 关键帧展开）
+- backdrop_card: 局部半透明/柔和阴影卡片（background、border_radius、box_shadow，可选 backdrop_blur；不要替代全屏遮罩）
+- group: 嵌套容器（children 放子元素，继承父级变换/透明度/圆角裁切）
 组合使用可构建任意图形：柱状图=rect 阵列（配 transform_origin: bottom center + scale_y）、圆环进度=ring、折线=line 旋转拼接。
 
 ## 可用动画属性（keyframes 中任意组合）
