@@ -562,6 +562,78 @@ async def test_browser_pool_late_launch_after_shutdown_is_reaped(
     await pool.close()
 
 
+async def test_browser_pool_close_during_cold_launch_completes_cleanly(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    import playwright.async_api as pa
+
+    from clipwright.animation.browser_pool import BrowserRenderPool
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Browser:
+        def __init__(self) -> None:
+            self.closed = False
+            self.connected = False
+
+        def is_connected(self) -> bool:
+            return self.connected
+
+        async def close(self) -> None:
+            self.closed = True
+            self.connected = False
+
+    class _Chromium:
+        def __init__(self, browser: _Browser) -> None:
+            self._browser = browser
+
+        async def launch(self, **_kwargs):
+            started.set()
+            await release.wait()
+            self._browser.connected = True
+            return self._browser
+
+    class _PW:
+        def __init__(self, browser: _Browser) -> None:
+            self.chromium = _Chromium(browser)
+            self.stopped = False
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    class _Starter:
+        def __init__(self, pw: _PW) -> None:
+            self._pw = pw
+
+        async def start(self) -> _PW:
+            return self._pw
+
+    fake_browser = _Browser()
+    fake_pw = _PW(fake_browser)
+    monkeypatch.setattr(pa, "async_playwright", lambda: _Starter(fake_pw))
+
+    pool = BrowserRenderPool(launch_timeout=5.0)
+    launch_task = asyncio.create_task(pool._ensure_browser())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    close_task = asyncio.create_task(pool.close())
+    await asyncio.sleep(0.05)
+    release.set()
+    # 冷启动在 close 的 drain 窗口内完成：close 必须正常返回，不得把旧启动
+    # 任务因代际失效抛出的 CancelledError 透传给调用方。
+    await asyncio.wait_for(close_task, timeout=3.0)
+    try:
+        await asyncio.wait_for(launch_task, timeout=2.0)
+    except BaseException:
+        pass
+    assert fake_browser.closed is True
+    assert fake_pw.stopped is True
+    assert pool._browser is None
+    await pool.close()
+
+
 async def test_browser_pool_blocks_ws_wss_and_ftp_requests(tmp_path) -> None:
     from PIL import Image
 
