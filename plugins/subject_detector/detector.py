@@ -667,6 +667,7 @@ class FrameSubjectDetectTool(BaseTool):
             "workspace_root": {"type": "string", "description": "工作区根目录（相对路径解析与缓存落盘）"},
             "dry_run": {"type": "boolean", "description": "只校验参数与 Provider 可用性，不执行抽取检测"},
             "max_frames": {"type": "integer", "description": "最大采样帧数"},
+            "hints": {"type": "object", "description": "可选上下文提示（如 clip_id）"},
         },
         "required": ["video_path"],
     }
