@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -603,6 +605,7 @@ def test_golden_cases_offline_contract(tmp_path) -> None:
     from clipwright.animation.mg_renderer import MGRenderer
     from clipwright.utils.color_contrast import wcag_contrast_ratio
     from plugins.visual_judge.judge import evaluate_visual_rules
+    from PIL import ImageChops
 
     assert len(GOLDEN_CASES) >= 12
     dumped = json.dumps(GOLDEN_CASES, ensure_ascii=False)
@@ -651,3 +654,45 @@ def test_golden_cases_offline_contract(tmp_path) -> None:
         if any(e.get("type") == "image" for e in mg.get("elements") or []):
             assert "data:image/" in html
     assert fastpath_count >= 4
+
+    # Render every Golden spec in a real browser at three timestamps and compare pixels.
+    from clipwright.animation.agentic.frames import write_preview_html
+
+    sync = pytest.importorskip("playwright.sync_api")
+    with sync.sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Chromium unavailable for rendered Golden checks")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            for case in GOLDEN_CASES:
+                mg = case["mg_def"]
+                w, h = int(mg["width"]), int(mg["height"])
+                dur = float(mg["duration_sec"])
+                html_path = write_preview_html(
+                    mg, width=w, height=h, out_dir=tmp_path / "browser" / case["id"]
+                )
+                page = browser.new_page(viewport={"width": w, "height": h}, device_scale_factor=1)
+                frames: list[Path] = []
+                try:
+                    page.goto(html_path.resolve().as_uri())
+                    page.wait_for_function("window.__timelines && window.__timelines.main", timeout=30000)
+                    for idx, progress in enumerate((0.0, 0.5, 1.0)):
+                        t = min(dur, max(0.0, progress * dur))
+                        page.evaluate("(t) => window.__timelines.main.seek(t)", t)
+                        shot = tmp_path / f"golden_{case['id']}_{idx}.png"
+                        page.screenshot(path=str(shot), omit_background=True)
+                        frames.append(shot)
+                finally:
+                    page.close()
+                with Image.open(frames[0]) as im:
+                    first = im.convert("RGBA")
+                    assert first.size == (w, h), case["id"]
+                with Image.open(frames[-1]) as im:
+                    last = im.convert("RGBA")
+                assert first.getchannel("A").getextrema()[1] > 128, case["id"]
+                diff = ImageChops.difference(first, last)
+                changed = sum(1 for px in diff.getdata() if px != (0, 0, 0, 0))
+                assert changed > 0, f"{case['id']} stayed visually static"
+        finally:
+            browser.close()
+    assert fastpath_count >= max(4, math.ceil(len(GOLDEN_CASES) * 0.4))
