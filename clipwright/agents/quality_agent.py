@@ -1095,8 +1095,10 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             meta.get("font_color"),
             meta.get("text_color"),
             meta.get("color"),
+            meta.get("fill"),
             style.get("fill"),
             style.get("color"),
+            style.get("font_color"),
             getattr(clip, "font_color", "") or "",
         ):
             if isinstance(cand, str) and cand.strip():
