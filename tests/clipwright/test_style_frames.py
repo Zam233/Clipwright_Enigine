@@ -11,6 +11,6 @@ def test_style_library_has_prompt_palette_and_motion_contract() -> None:
     assert brief.style_id in block
     assert "palette" in block.lower()
     assert any(
-        style.style_id == "swiss-editorial" and style.palette and style.signals
+        style.id == "swiss-editorial" and style.palette and style.signals
         for style in STYLE_LIBRARY.values()
     )
