@@ -66,6 +66,11 @@ def _patch_mov_render(svc, monkeypatch, *, sleep_s=_MOV_SLEEP,
         return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(svc, "_ff", fake_ff)
+    # B1.6: RenderService._render_mg_mov now prefers the resident Chromium pool
+    # when no template variables are passed; this unit test replaces the external
+    # CLI via ``svc._ff`` and must disable the real pool to stay deterministic.
+    from clipwright.animation.browser_pool import BrowserRenderPool
+    monkeypatch.setattr(BrowserRenderPool, "is_available", staticmethod(lambda: False))
     # 渲染产物统一视为有效（hyperframes 未真实运行，磁盘无 MOV 文件）
     monkeypatch.setattr(
         "clipwright.services.render._is_valid_video",
