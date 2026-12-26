@@ -37,6 +37,7 @@ from clipwright.tool.effects import (
 # 合并说明：FrameValidatorTool 取远程 tool/frame_validator.py（真实黑/白/过曝
 # 检测 + 专项测试）；质量类工具（静音/黑帧/字幕溢出）与 MaterialFilterTool 取
 # 本地 tool/quality.py、tool/material.py 真实实现，替代远程 stubs 占位版。
+from clipwright.tool.frame_context_tool import FrameContextSampleTool
 from clipwright.tool.frame_validator import FrameValidatorTool
 from clipwright.tool.material_query import (
     CandidateQueryTool, CandidateRerankTool, MaterialDedupeTool,
@@ -147,6 +148,7 @@ def register_builtin_tools() -> None:
         AudioReplaceTool(),
         BPMDetectTool(),
         # ── 视觉 ──
+        FrameContextSampleTool(),
         SceneDetectTool(),
         SemanticMatchTool(),
         ReadImageTool(),
@@ -255,6 +257,7 @@ __all__ = [
     "AudioReplaceTool",
     "BPMDetectTool",
     # Vision
+    "FrameContextSampleTool",
     "SceneDetectTool",
     "SemanticMatchTool",
     "ReadImageTool",
