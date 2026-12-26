@@ -507,7 +507,7 @@ def test_runtime_visual_pass_does_not_reset_inspect_blocking_revise_cap(
     async def decide(_obs):
         return AgentAction("final", "")
 
-    rt = AnimationAgentRuntime(max_rounds=30, max_calls=50)
+    rt = AnimationAgentRuntime(max_rounds=30, max_calls=50, default_args={"require_vision_inspect": True})
     result = asyncio.run(rt.run(decide))
     assert calls.count("visual_judge") == 3
     assert calls.count("inspect_frames") == 3
