@@ -226,6 +226,156 @@ def test_subject_cache_requires_current_media_and_runtime_config(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+async def test_subject_provider_api_config_apply_switch_and_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from clipwright.api.providers import router as providers_router
+    from clipwright.providers.subject_base import (
+        FrameSubjectObservation,
+        NormalizedBox,
+        SubjectDetectorProvider,
+        SubjectDetectorRegistry,
+    )
+    from clipwright.services import provider_sources
+    from clipwright.schema.tool import ToolStatus
+    from plugins.subject_detector.main import FrameSubjectDetectTool
+
+    monkeypatch.setattr(provider_sources, "_STORE_PATH", tmp_path / "providers.json")
+    image = tmp_path / "speaker.png"
+    Image.new("RGB", (128, 72), (24, 28, 42)).save(image)
+    calls: list[dict[str, Any]] = []
+
+    class _AuditProvider(SubjectDetectorProvider):
+        provider_id = "audit_cv"
+        display_name = "Audit CV"
+        priority = 90
+        is_local = True
+        config_schema = {"min_confidence": {"type": "number"}}
+
+        def __init__(self, *, pid: str = "audit_cv", priority: int = 90, x: float = 0.16):
+            self.provider_id = pid
+            self.display_name = pid
+            self.priority = priority
+            self.is_local = True
+            self.config_schema = {"min_confidence": {"type": "number"}}
+            self.min_confidence = 0.5
+            self.fixed_x = x
+            self.calls = calls
+
+        def configure(self, config: dict[str, Any]) -> None:
+            if "min_confidence" in config:
+                self.min_confidence = float(config["min_confidence"])
+
+        def cache_config(self) -> dict[str, Any]:
+            return {"min_confidence": round(float(self.min_confidence), 4), "x": self.fixed_x}
+
+        def is_available(self) -> bool:
+            return True
+
+        async def detect_frames(self, frames, hints):
+            self.calls.append({
+                "provider_id": self.provider_id,
+                "min_confidence": self.min_confidence,
+                "clip_id": (hints or {}).get("clip_id"),
+            })
+            x = self.fixed_x if self.provider_id == "audit_vlm" else (
+                0.62 if self.min_confidence >= 0.85 else 0.16
+            )
+            box = NormalizedBox(x=x, y=0.18, w=0.16, h=0.22, confidence=0.95, label="face")
+            return [FrameSubjectObservation(faces=[box]) for _ in frames]
+
+    cv_provider = _AuditProvider()
+    vlm_provider = _AuditProvider(pid="audit_vlm", priority=40, x=0.50)
+    SubjectDetectorRegistry.register(cv_provider, owner="audit_provider_api_test")
+    app = FastAPI()
+    app.include_router(providers_router)
+    client = TestClient(app)
+    try:
+        created = client.post("/api/providers", json={
+            "name": "Audit CV Source",
+            "kind": "subject_detector",
+            "provider": "audit_cv",
+            "config": {"min_confidence": "0.62"},
+        })
+        assert created.status_code == 200, created.text
+        source = created.json()
+        source_id = source["id"]
+        assert source["kind"] == "subject_detector"
+        assert source["config"]["min_confidence"] == "0.62"
+        read_back = client.get(f"/api/providers/{source_id}").json()
+        assert read_back["config"]["min_confidence"] == "0.62"
+        listed = client.get("/api/providers?kind=subject_detector").json()["sources"]
+        assert [item["id"] for item in listed] == [source_id]
+
+        tool = FrameSubjectDetectTool()
+        first = await tool.execute(
+            video_path=str(image), workspace_root=str(tmp_path), hints={"clip_id": "clip_1"},
+        )
+        assert first.status == ToolStatus.SUCCESS
+        out1 = first.output
+        assert out1["available"] is True
+        assert out1["provider_id"] == "audit_cv" and out1["clip_id"] == "clip_1"
+        assert out1["subject_anchor"] == "left"
+        assert calls[-1]["min_confidence"] == pytest.approx(0.62)
+        sig1 = out1["detector_signature"]
+        call_count = len(calls)
+
+        # Same configuration/video/window hits cache without invoking provider again.
+        second = await tool.execute(
+            video_path=str(image), workspace_root=str(tmp_path), hints={"clip_id": "clip_1"},
+        )
+        assert second.output["detector_signature"] == sig1
+        assert len(calls) == call_count
+
+        # Editing source config takes effect on the next call and invalidates cache.
+        updated = client.put(f"/api/providers/{source_id}", json={
+            "config": {"min_confidence": "0.95"},
+        })
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["config"]["min_confidence"] == "0.95"
+        third = await tool.execute(
+            video_path=str(image), workspace_root=str(tmp_path), hints={"clip_id": "clip_1"},
+        )
+        out3 = third.output
+        assert out3["detector_signature"] != sig1
+        assert out3["subject_anchor"] == "right"
+        assert calls[-1]["min_confidence"] == pytest.approx(0.95)
+
+        # Adding a second provider source switches default selection to the latest config;
+        # an explicit provider hint overrides it.
+        SubjectDetectorRegistry.register(vlm_provider, owner="audit_provider_api_test")
+        time.sleep(0.01)
+        created_vlm = client.post("/api/providers", json={
+            "name": "Audit VLM Source",
+            "kind": "subject_detector",
+            "provider": "audit_vlm",
+            "config": {"min_confidence": "0.70"},
+        })
+        assert created_vlm.status_code == 200, created_vlm.text
+        switched = await tool.execute(
+            video_path=str(image), workspace_root=str(tmp_path), hints={"clip_id": "clip_2"},
+        )
+        assert switched.output["provider_id"] == "audit_vlm"
+        assert switched.output["subject_anchor"] == "center"
+        assert calls[-1]["provider_id"] == "audit_vlm"
+        forced = await tool.execute(
+            video_path=str(image), workspace_root=str(tmp_path), provider="audit_cv",
+            hints={"clip_id": "clip_3"},
+        )
+        assert forced.output["provider_id"] == "audit_cv"
+        assert forced.output["subject_anchor"] == "right"
+        assert calls[-1]["provider_id"] == "audit_cv"
+    finally:
+        SubjectDetectorRegistry.unregister_owner("audit_provider_api_test")
+
+
+@pytest.mark.asyncio
 async def test_quality_preserves_persisted_visual_review_status(monkeypatch):
     from clipwright.animation.agentic_runtime import mg_fingerprint
 
