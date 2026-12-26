@@ -415,6 +415,76 @@ def merge(stage: str, payload: dict[str, Any], *, task_id: str,
     return written, errors
 
 
+def _task_cache_dir(task_id: str) -> "Path":
+    from clipwright.services.workspace import Workspace, workspace_root
+
+    base = workspace_root()
+    ws = Workspace(task_id)
+    root = ws.dirs().root if ws.exists else base / "_tasks" / str(task_id)[-12:]
+    return root.resolve() / "cache"
+
+
+def read_task_timeline_pointer(task_id: str, pointer: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """Read an inline timeline artifact only from the target task's own cache."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    raw_path = str((pointer or {}).get("path") or "").strip()
+    if not raw_path:
+        return None, "timeline 指针缺少 path"
+    try:
+        path = Path(raw_path).resolve()
+        allowed = _task_cache_dir(task_id)
+    except Exception as exc:
+        return None, f"timeline 指针路径不可解析: {exc}"
+    if not path.is_relative_to(allowed):
+        return None, "timeline 指针不在当前任务工件缓存内"
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        return None, f"timeline 工件不可读: {exc}"
+    expected_sha = str((pointer or {}).get("sha256") or "").strip()
+    if expected_sha and hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+        return None, "timeline 工件校验失败（sha256 不一致）"
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"timeline 工件损坏: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
+        return None, "timeline 工件缺少 tracks"
+    return data, ""
+
+
+def write_task_timeline_pointer(task_id: str, timeline: dict[str, Any]) -> dict[str, Any]:
+    """Write a new immutable task-owned timeline version and return its pointer."""
+    import hashlib
+    import json
+    import os
+    import tempfile
+    import uuid
+
+    out_dir = _task_cache_dir(task_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(timeline, ensure_ascii=False)
+    data = text.encode("utf-8")
+    target = out_dir / f"timeline_{uuid.uuid4().hex}.json"
+    tmp_path: "Path" | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=out_dir, suffix=".tmp", delete=False) as tmp:
+            tmp_path = __import__("pathlib").Path(tmp.name)
+            tmp.write(data)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return {
+        "path": str(target),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+    }
+
+
 def _spill_timeline(task_id: str, timeline: dict) -> dict | None:
     """把超大时间线写到磁盘，返回 `{path, sha256, bytes}` 指针；失败返回 None。"""
     try:
