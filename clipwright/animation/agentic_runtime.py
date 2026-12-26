@@ -438,6 +438,8 @@ class AnimationAgentRuntime:
                 if inspect_obs is None:
                     if not (require_inspect and _vision_available() and valid_frames):
                         if not ledger.can_final():
+                            if bool(self.default_args.get("review_only")):
+                                return action
                             return AgentAction("tool", "generate_mg", {}, "存在未解决失败")
                         return action
                     return AgentAction("tool", "inspect_frames",
@@ -455,8 +457,12 @@ class AnimationAgentRuntime:
                         "final", "", {}, "blocking findings 在最大修复轮次后仍未消除（不可通过）"
                     )
                 if not ledger.can_final():
+                    if bool(self.default_args.get("review_only")):
+                        return action
                     return AgentAction("tool", "generate_mg", {}, "存在未解决失败")
             if action.kind == "final" and not ledger.can_final():
+                if bool(self.default_args.get("review_only")):
+                    return action
                 return AgentAction("tool", "generate_mg", {}, "存在未解决失败")
             return action
 
