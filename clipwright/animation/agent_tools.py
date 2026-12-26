@@ -66,6 +66,7 @@ BUILTIN_TOOLS = (
     AnimationToolSpec("inspect_frames", "vision LLM 对抽帧做视觉质检", "costly"),
     AnimationToolSpec("visual_judge", "确定性硬检 + 可选 VLM 对 mg_def/抽帧做视觉体检并按 failure_id 定位修复", "costly"),
     AnimationToolSpec("revise_mg", "按 findings 修改 mg_def", "costly"),
+    AnimationToolSpec("set_clip_framing", "校验并设置口播视频 clip 的自主构图运镜 framing_keyframes", "write"),
     AnimationToolSpec("workspace_tree", "列出工作区文件/图片", "read"),
     AnimationToolSpec("read_file", "读取工作区文本或图片元数据", "read"),
 )
