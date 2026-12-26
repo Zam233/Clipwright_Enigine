@@ -188,6 +188,9 @@ class SubjectShotSegment(BaseModel):
     start_sec: float = 0.0
     end_sec: float = 0.0
     subject_anchor: str = ANCHOR_NONE
+    stability_score: float = 0.0
+    person_bbox: Optional[NormalizedBox] = None
+    face_bbox: Optional[NormalizedBox] = None
     persons: list[NormalizedBox] = Field(default_factory=list)
     faces: list[NormalizedBox] = Field(default_factory=list)
     salient_regions: list[NormalizedBox] = Field(default_factory=list)
@@ -203,6 +206,9 @@ class SubjectDetectionResult(BaseModel):
 
     available: bool = True
     provider: str = ""
+    provider_id: str = ""
+    model: str = ""
+    clip_id: str = ""
     reason: str = ""
     video_path: str = ""
     width: int = 0
