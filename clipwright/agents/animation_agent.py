@@ -1051,6 +1051,106 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             or comp.get("recommended_avoid_boxes")
         )
 
+    @staticmethod
+    def _visual_gate_enabled() -> bool:
+        return os.environ.get("CLIPWRIGHT_ANIMATION_VISUAL_GATE", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+
+    @staticmethod
+    def _visual_judge_mode() -> str:
+        raw = os.environ.get("CLIPWRIGHT_VISUAL_JUDGE_MODE", "").strip().lower()
+        if not raw:
+            try:
+                import yaml
+                cfg_path = Path(__file__).resolve().parents[1] / "animation" / "mg" / "config.yaml"
+                loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+                raw = str((loaded.get("visual_judge") or {}).get("mode") or "fast_deterministic").strip().lower()
+            except Exception:
+                raw = "fast_deterministic"
+        return "full_vlm" if raw in ("full_vlm", "full", "vlm", "vision") else "fast_deterministic"
+
+    def _resolve_clip_source_path(self, clip: Any) -> str:
+        meta = getattr(clip, "metadata", None) or {}
+        if meta.get("storyboard_anchor"):
+            return ""
+        raw = (
+            getattr(clip, "source_path", None)
+            or meta.get("local_path")
+            or meta.get("source_path")
+            or getattr(clip, "asset_id", "")
+        )
+        source = str(raw or "").strip()
+        if not source or source.startswith(("http://", "https://", "data:")):
+            return ""
+        path = Path(source)
+        if not path.is_absolute():
+            root = str(getattr(self, "_ws_root", "") or getattr(self, "_workspace_root", "") or "")
+            if root:
+                try:
+                    from clipwright.security import safe_join
+                    path = safe_join(Path(root), source)
+                except Exception:
+                    return ""
+        try:
+            return str(path.resolve()) if path.is_file() else ""
+        except OSError:
+            return ""
+
+    async def _clip_background_context(self, clip: Any, duration: float) -> dict[str, Any]:
+        """Sample the source window for this animation clip and align times to local zero."""
+        source = self._resolve_clip_source_path(clip)
+        existing = getattr(self, "_background_context", {}) or {}
+        if not source:
+            frames = [
+                dict(item) for item in (existing.get("frames") or [])
+                if isinstance(item, dict) and item.get("path")
+                and isinstance(item.get("time_sec", item.get("time")), (int, float))
+            ]
+            if frames:
+                return {
+                    "background_frames": frames,
+                    "background_required": False,
+                    "dominant_colors": existing.get("dominant_colors") or [],
+                    "luminance": existing.get("luminance"),
+                }
+            return {}
+        offset = float(getattr(clip, "source_offset_sec", 0.0) or 0.0)
+        win_dur = max(0.1, float(duration or 0.0))
+        out: dict[str, Any] = {
+            "background_video": source,
+            "background_start_sec": offset,
+            "background_end_sec": offset + win_dur,
+            "background_required": True,
+        }
+        try:
+            res = await self.call_tool(
+                "frame_context_sample", video_path=source, start_sec=offset,
+                end_sec=offset + win_dur, workspace_root=str(getattr(self, "_ws_root", "") or ""),
+            )
+            payload = getattr(res, "output", None) or {}
+            status = str(getattr(res, "status", "") or "").rsplit(".", 1)[-1].lower()
+            if status in ("success", "ok") and isinstance(payload, dict):
+                details = [item for item in (payload.get("frames_detail") or []) if isinstance(item, dict)]
+                local_frames = []
+                for item in details:
+                    path_value = str(item.get("path") or "").strip()
+                    t = item.get("time_sec", item.get("time"))
+                    if path_value and isinstance(t, (int, float)):
+                        local_frames.append({
+                            "path": path_value,
+                            "time_sec": round(max(0.0, min(win_dur, float(t) - offset)), 4),
+                        })
+                if local_frames:
+                    out["background_frames"] = local_frames
+                if payload.get("dominant_colors"):
+                    out["dominant_colors"] = payload["dominant_colors"]
+                if payload.get("luminance") is not None:
+                    out["luminance"] = payload["luminance"]
+        except Exception as exc:  # noqa: BLE001 — capture can still sample the video directly
+            logger.debug("AnimationAgent: clip background sampling skipped: %s", exc)
+        return out
+
     def _composition_scene_context_fields(self) -> dict[str, Any]:
         comp = getattr(self, "_composition_context", None)
         if not self._has_meaningful_composition_context(comp):
@@ -3786,11 +3886,14 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
     async def _generate_mg_via_agentic(
         self, *, description: str, text_content: str, persona_style: dict,
         scene_context: dict, category_context: dict, vision_prompt: str, web_context: str,
-        duration_s: float | None = None,
+        duration_s: float | None = None, seed_mg: dict[str, Any] | None = None,
     ) -> dict:
-        """Opt-in agentic loop; returns MGGenerator-shaped result or {} to fallback."""
-        logger.warning("AnimationAgent: agentic loop 启动")
+        """Run the visual review loop, or full agentic generation when no MG is seeded."""
+        logger.warning("AnimationAgent: agentic loop 启动 seed=%s", bool(seed_mg))
         try:
+            import tempfile
+            from clipwright.animation.agentic.contracts import Observation
+            from clipwright.animation.agentic_loop import AgentAction
             from clipwright.animation.agentic_runtime import (
                 AnimationAgentRuntime,
                 _visual_verdict_passed,
@@ -3808,9 +3911,27 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             }
             if duration_s is not None and duration_s > 0:
                 default_args["duration_s"] = float(duration_s)
-            _bg_frames_ctx = (getattr(self, "_background_context", {}) or {}).get("frames") or []
+            _ctx = scene_context or {}
+            _bg_frames_ctx = _ctx.get("background_frames") or (getattr(self, "_background_context", {}) or {}).get("frames") or []
             if _bg_frames_ctx:
                 default_args["background_frames"] = list(_bg_frames_ctx)
+            for _key in (
+                "background_video", "background_start_sec", "background_end_sec", "background_required",
+            ):
+                if _key in _ctx and _ctx.get(_key) not in (None, ""):
+                    default_args[_key] = _ctx[_key]
+            default_args["background_required"] = bool(_ctx.get("background_required", False))
+            default_args["visual_judge_mode"] = self._visual_judge_mode()
+            if getattr(self, "_ctx_task_id", ""):
+                default_args["task_id"] = str(self._ctx_task_id)
+            _root_str = str(getattr(self, "_ws_root", "") or getattr(self, "_workspace_root", "") or "")
+            _preview_base = (
+                Path(_root_str) / ".clipwright_cache" / "animation_preview"
+                if _root_str and _root_str != "."
+                else Path(tempfile.gettempdir()) / "clipwright_animation_preview"
+            )
+            _job_key = mg_fingerprint({"desc": description[:400], "dur": duration_s, "b": _ctx.get("clip_id")})
+            default_args["out_dir"] = str(_preview_base / _job_key)
 
             def _obs_tool_name(_obs: Any) -> str:
                 if hasattr(_obs, "tool"):
@@ -3882,8 +4003,25 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             agent_goal = description + bg_note
             async def decide(obs):
                 return await rt.decide_with_llm(llm, agent_goal, obs)
-            result = await rt.run(decide, category=str((category_context or {}).get("category") or "kinetic-type"),
-                                  shot_type="title_reveal", needs={"agent"})
+            _review_result = None
+            if seed_mg is not None:
+                _seed_data = dict(seed_mg)
+                _seed_data.pop("evidence_sha", None)
+                _seed = Observation("generate_mg", "ok", data=_seed_data)
+
+                async def decide_visual(_obs):
+                    return AgentAction("final", "", {}, "完成视觉闭环复检")
+
+                result = await rt.run(
+                    decide_visual,
+                    category=str((category_context or {}).get("category") or "kinetic-type"),
+                    shot_type="title_reveal", needs={"agent"}, seed_observations=[_seed],
+                )
+                _review_result = result
+            else:
+                result = await rt.run(decide, category=str((category_context or {}).get("category") or "kinetic-type"),
+                                      shot_type="title_reveal", needs={"agent"})
+                _review_result = result
             logger.warning("AnimationAgent: agentic loop 结束 status=%s rounds=%s actions=%s",
                         result.status, result.rounds, [(a.kind, a.name) for a in result.actions])
             if getattr(self, "_ctx_store", None) is not None:
@@ -3961,6 +4099,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         logger.warning("AnimationAgent: visual loop status=%s actions=%s",
                                        vis.status, [(a.kind, a.name) for a in vis.actions])
                         vis_observations = list(vis.observations)
+                        _review_result = vis
                     latest_mg = None
                     for _obs in reversed(vis_observations):
                         _d = _obs_payload(_obs)
@@ -3984,37 +4123,79 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
                     inspect_obs = _bound_tool_obs("inspect_frames")
                     visual_obs = _bound_tool_obs("visual_judge")
+                    findings: list[dict[str, Any]] = []
+                    seen_findings: set[tuple[str, str]] = set()
+
+                    def _append_finding(_item: Any, *, blocking_only: bool = False) -> None:
+                        if not isinstance(_item, dict):
+                            return
+                        _sev_raw = str(_item.get("severity") or "error").strip().lower()
+                        _is_blocking = _sev_raw in ("error", "blocking", "fatal", "critical", "high")
+                        if blocking_only and not _is_blocking:
+                            return
+                        _obs_text = str(
+                            _item.get("observation") or _item.get("message")
+                            or _item.get("code") or "visual defect"
+                        )
+                        _key = (
+                            str(_item.get("failure_id") or _item.get("code") or ""), _obs_text,
+                        )
+                        if _key in seen_findings:
+                            return
+                        seen_findings.add(_key)
+                        findings.append({
+                            "severity": "blocking" if _is_blocking else "warning",
+                            "failure_id": str(_item.get("failure_id") or _item.get("code") or ""),
+                            "code": str(_item.get("code") or ""),
+                            "category": str(
+                                _item.get("dimension") or _item.get("category") or "visual"
+                            ),
+                            "observation": _obs_text,
+                            "suggested_fix": str(_item.get("suggested_fix") or ""),
+                        })
+
+                    _visual_data: dict[str, Any] = {}
+                    if visual_obs is not None:
+                        _visual_data = _obs_payload(visual_obs)
+                        for _item in (_visual_data.get("issues") or []):
+                            _append_finding(_item, blocking_only=True)
+                        for _item in (_visual_data.get("findings") or []):
+                            _append_finding(_item, blocking_only=True)
                     if inspect_obs is not None:
-                        findings = _obs_payload(inspect_obs).get("findings") or []
-                    elif visual_obs is not None:
-                        _vd = _obs_payload(visual_obs)
-                        _raw_v = _vd.get("issues") or _vd.get("findings") or []
-                        findings = []
-                        for _item in (_raw_v if isinstance(_raw_v, list) else []):
-                            if not isinstance(_item, dict):
-                                continue
-                            _sev = str(_item.get("severity") or "error").strip().lower()
-                            findings.append({
-                                "severity": (
-                                    "blocking"
-                                    if _sev in ("error", "blocking", "fatal", "critical")
-                                    else "warning"
-                                ),
-                                "category": str(
-                                    _item.get("dimension") or _item.get("category") or "visual"
-                                ),
-                                "observation": str(
-                                    _item.get("message") or _item.get("observation") or ""
-                                ),
-                            })
-                    else:
-                        findings = []
+                        for _item in (_obs_payload(inspect_obs).get("findings") or []):
+                            _append_finding(_item, blocking_only=True)
+                    _runtime_status = str(getattr(_review_result, "status", "") or "")
+                    _runtime_error = str(getattr(_review_result, "error", "") or "")
+                    _degraded_visual = bool(
+                        _visual_data.get("status") == "degraded"
+                        or _visual_data.get("evidence_status") == "incomplete_background"
+                    )
+                    blocking = [f for f in findings if f.get("severity") == "blocking"]
+                    _review_status = (
+                        "failed" if _runtime_status == "failed" or blocking
+                        else ("degraded" if _runtime_status == "degraded" or _degraded_visual else "ok")
+                    )
                     mg["visual_findings"] = findings
-                    blocking = [f for f in findings if str(f.get("severity") or "") == "blocking"]
-                    if blocking:
+                    mg["visual_review"] = {
+                        "status": _review_status,
+                        "mode": str(_visual_data.get("mode") or self._visual_judge_mode()),
+                        "evidence_status": str(_visual_data.get("evidence_status") or "complete"),
+                        "degraded_reasons": list(_visual_data.get("degraded_reasons") or []),
+                        "checked_frames": int(_visual_data.get("checked_frames") or 0),
+                        "mg_fingerprint": _vis_sha,
+                    }
+                    if _review_status == "failed":
                         mg["success"] = False
+                        mg["error"] = str(mg.get("error") or _runtime_error or next(
+                            (f.get("observation") for f in blocking), "视觉质检未通过",
+                        ))
                         mg["qa_errors"] = list(mg.get("qa_errors") or []) + [
-                            str(f.get("observation") or f) for f in blocking]
+                            str(f.get("observation") or f) for f in blocking
+                        ]
+                    elif _review_status == "degraded":
+                        mg["visual_status"] = "degraded"
+                    else:
+                        mg["visual_status"] = "ok"
                     bg = str(((mg.get("mg_def") or {}).get("style") or {}).get("background") or "transparent").lower()
                     decision = mg.get("background_decision") or {}
                     if bg not in ("transparent", "none", "") and not str(decision.get("reason") or "").strip():
@@ -4376,6 +4557,13 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         if _comp_fields:
             scene_context.update(_comp_fields)
 
+        # SceneGraph authoring belongs to the normal generator, not only the preview API.
+        scene_context["animation_mode"] = "talking_head" if _comp_fields.get("recommended_avoid_boxes") else "overlay"
+        scene_context["animation_layer"] = "main_anim"
+        _bg_ctx = await self._clip_background_context(vid_clip, duration)
+        if _bg_ctx:
+            scene_context.update(_bg_ctx)
+
         # 图片语义索引注入 mg_dynamic 生成 prompt — 让 LLM 理解图片内容后
         # 主动选择语义匹配的图片放入动画 image 元素（防图标语义错配）
         gen_description = description
@@ -4469,6 +4657,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             _agentic_flag = os.environ.get("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", "").strip()
             logger.warning("AnimationAgent: agentic flag=%r", _agentic_flag)
             result = {}
+            _used_agentic = False
             if os.environ.get("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", "").strip() in ("1", "true", "yes"):
                 result = await self._generate_mg_via_agentic(
                     description=gen_description, text_content=text_parts or text_content,
@@ -4477,6 +4666,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     vision_prompt=getattr(self, "_vision_prompt", "") or "", web_context=web_context,
                     duration_s=duration,
                 )
+                _used_agentic = True
             if not result.get("mg_def"):
                 gen_kwargs: dict[str, Any] = {
                     "description": gen_description,
@@ -4502,6 +4692,20 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 except (TypeError, ValueError):
                     pass
                 result = await _generate(**gen_kwargs)
+            if (
+                result.get("mg_def")
+                and not _used_agentic
+                and self._visual_gate_enabled()
+            ):
+                reviewed = await self._generate_mg_via_agentic(
+                    description=gen_description, text_content=text_parts or text_content,
+                    persona_style=effective_persona_style, scene_context=scene_context,
+                    category_context=self._mg_category_context,
+                    vision_prompt=getattr(self, "_vision_prompt", "") or "",
+                    web_context=web_context, duration_s=duration, seed_mg=result,
+                )
+                if reviewed.get("mg_def"):
+                    result = reviewed
         except Exception as e:
             logger.exception("AnimationAgent: llm_mg.generate() 异常: %s", e)
             self._create_fallback_text_clip(anim_track, vid_clip, anim_name, text_content, duration)
@@ -4595,6 +4799,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 # 只能保守回退 Chrome。这里把生成期实际使用的参数存下来。
                 "mg_params": result.get("params") or {},
                 "mg_fallback_template": result.get("fallback_template"),
+                "visual_review": result.get("visual_review"),
+                "visual_findings": result.get("visual_findings") or [],
+                "visual_status": result.get("visual_status") or ((result.get("visual_review") or {}).get("status")),
                 "position": "center",
             },
         )
