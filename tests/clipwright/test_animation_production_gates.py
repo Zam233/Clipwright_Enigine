@@ -225,6 +225,70 @@ def test_subject_cache_requires_current_media_and_runtime_config(tmp_path: Path,
         SubjectDetectorRegistry.unregister_owner("audit_test")
 
 
+def test_composition_context_is_localized_per_clip_and_prompt_exposes_beat_ids():
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.animation.speech_beats import extract_speech_context
+    from clipwright.schema.subtitle import SubtitleProductionConfig
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
+
+    tl = Timeline(
+        id="tl_comp_local", width=1920, height=1080, fps=30, duration_sec=4.0,
+        subtitle_config=SubtitleProductionConfig(
+            enabled=True, position="top", font_size=48, max_chars_per_line=16,
+        ),
+        tracks=[
+            Track(id="v", kind=ClipKind.VIDEO, index=0, clips=[
+                Clip(id="v1", kind=ClipKind.VIDEO, asset_id="a.mp4", track_id="v",
+                     start_sec=0.0, duration_sec=2.0, metadata={}),
+                Clip(id="v2", kind=ClipKind.VIDEO, asset_id="b.mp4", track_id="v",
+                     start_sec=2.0, duration_sec=2.0, metadata={}),
+            ]),
+            Track(id="c", kind=ClipKind.CAPTION, index=1, clips=[
+                Clip(id="c1", kind=ClipKind.CAPTION, asset_id="", track_id="c",
+                     start_sec=0.0, duration_sec=2.0, text="第一段", metadata={
+                         "words_timebase": "timeline",
+                         "words": [{"text": "第一", "start": 0.5, "end": 0.9}],
+                     }),
+                Clip(id="c2", kind=ClipKind.CAPTION, asset_id="", track_id="c",
+                     start_sec=2.0, duration_sec=2.0, text="第二段", metadata={
+                         "words_timebase": "timeline",
+                         "words": [{"text": "第二", "start": 2.5, "end": 2.9, "emphasis": True}],
+                     }),
+            ]),
+        ],
+    )
+    comp = extract_speech_context(tl)
+    comp["clips"] = {
+        "v2": {
+            "available": True, "subject_anchor": "right",
+            "timeline_start_sec": 2.0, "timeline_end_sec": 4.0,
+            "recommended_avoid_boxes": [
+                {"x": 0.6, "y": 0.1, "w": 0.35, "h": 0.7, "label": "face"},
+            ],
+            "safe_zones": {"left": {"x": 0.0, "y": 0.1, "w": 0.55, "h": 0.7}},
+        },
+    }
+    agent = AnimationAgent()
+    agent._composition_context = comp
+    v2 = tl.tracks[0].clips[1]
+    fields = agent._composition_scene_context_fields(v2, 2.0)
+    assert fields["clip_id"] == "v2"
+    assert fields["subject_anchor"] == "right"
+    assert [b["trigger_sec"] for b in fields["speech_beats"]] == [pytest.approx(0.5)]
+    assert fields["speech_beats"][0]["id"] == "speech_002"
+    assert fields["speech_beats"][0]["emphasis"] is True
+    labels = {box.get("label") for box in fields["layout_avoid_boxes"]}
+    assert {"face", "caption_band"} <= labels
+    cap_box = next(b for b in fields["layout_avoid_boxes"] if b.get("label") == "caption_band")
+    assert cap_box["y"] < 0.5, cap_box
+
+    prompt = agent._format_composition_context_prompt(comp, clip_id="v2")
+    assert "subject_anchor=right" in prompt
+    assert "id=speech_002" in prompt
+    assert "[0.5s]" in prompt
+    assert "speech_001" not in prompt and "[2.5s]" not in prompt
+
+
 @pytest.mark.asyncio
 async def test_subject_provider_api_config_apply_switch_and_cache_invalidation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
