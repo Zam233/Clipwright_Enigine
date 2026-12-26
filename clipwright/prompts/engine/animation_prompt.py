@@ -189,6 +189,16 @@ ANIMATION_PROMPT_BASE = """你是一位 Motion Graphics 动画设计师。你的
 10. 是否出现无因方向翻转？
 """
 
+ANIMATION_AUTONOMOUS_COMPOSITION_GUIDE = """## 口播/实拍自主构图与运镜（不写死分屏条件）
+- 综合人物位置（subject_anchor、safe_zones、recommended_avoid_boxes）、口播要点密度（speech_beats / emphasis）与视觉风格，**自主决定**：侧栏伴随、人物平滑侧移分屏、肩部轻量浮窗或短时全屏动画切出；没有固定阈值，不要机械套用单一模式。
+- 必须避让人物安全区与动态字幕带（caption_band 的 y 与 height；底部字幕带与人物脸部不得被遮挡）。
+- 需要把人物平滑侧移腾出展示区时，调用 `set_clip_framing` 设置 framing_keyframes（time_sec / scale / translate_x / translate_y / border_radius / easing / crop_rect），用平滑缓动侧移并在要点结束后复位，不要跳切。
+- 口播词级节拍（speech_beats 的 trigger_sec / emphasis）驱动要点逐条弹出；要点密集或关键强调时，优先保证人物与字幕可读，必要时短暂让位给全屏动画。
+- 以上是决策依据而非硬编码规则：禁止写死“人物居中就必须分屏 / 人物偏左就固定侧栏”之类的条件。
+"""
+
+ANIMATION_PROMPT_BASE = ANIMATION_PROMPT_BASE + "\n\n" + ANIMATION_AUTONOMOUS_COMPOSITION_GUIDE
+
 ANIMATION_MOTION_CONTRACT = """## 全片运动契约
 - 全片一个 current（默认 left）；seam 同轴、同方向、速度匹配，cut 在运动中。
 - 一个 seam 必须有一个具体 carrier；禁止 crossfade/ping-pong。
