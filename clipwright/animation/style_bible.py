@@ -589,7 +589,12 @@ def _extract_theme_object(bp: dict[str, Any]) -> Any:
         # dict 形态只取 tokens/id/name
         return vt
     if isinstance(bp.get("tokens"), dict):
-        return {"tokens": bp["tokens"]}
+        # 直接传入 VisualStyleTheme.model_dump() 或 {"id","name","tokens"} 形态
+        return {
+            "id": bp.get("id") or bp.get("visual_theme_id") or "",
+            "name": bp.get("name") or "",
+            "tokens": bp["tokens"],
+        }
     return None
 
 
@@ -806,10 +811,14 @@ class StyleBible(BaseModel):
             ) else {}
 
         nested_bundle = bp.get("bundle") if isinstance(bp.get("bundle"), dict) else {}
+        direct_theme_model = bp.get("id") and isinstance(bp.get("tokens"), dict) and (
+            bp.get("css_scoped") or bp.get("preview_swatches") or bp.get("aspect_defaults")
+        )
         resolved_theme_id = (
             str(visual_theme_id or "").strip()
             or str(bp.get("visual_theme_id") or "").strip()
             or str(bp.get("theme_id") or "").strip()
+            or (str(bp.get("id") or "").strip() if direct_theme_model else "")
             or theme_obj_id
             or str(nested_bundle.get("visual_theme_id") or "").strip()
         )
