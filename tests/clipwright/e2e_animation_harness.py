@@ -1806,6 +1806,28 @@ def make_pure_animation_timeline(
             }
         ],
     }
+    caption_mg = {
+        "animation_id": "pure_caption_layer",
+        "width": width,
+        "height": height,
+        "duration_sec": duration_sec,
+        "style": {"background": "transparent", "font_family": "sans-serif"},
+        "elements": [
+            {
+                "type": "text",
+                "content": caption_text,
+                "x": "center",
+                "y": "bottom",
+                "font_size": 24,
+                "font_color": "#f8fafc",
+                "text_align": "center",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1.0},
+                    {"time": duration_sec, "opacity": 1.0},
+                ],
+            }
+        ],
+    }
 
     tracks: list[Track] = []
     for idx, (layer_name, mg_def) in enumerate(
@@ -1882,7 +1904,13 @@ def make_pure_animation_timeline(
                         start_sec=0.0,
                         duration_sec=duration_sec,
                         text=caption_text,
-                        metadata={"category": "caption", "position": "bottom"},
+                        metadata={
+                            "category": "caption",
+                            "position": "bottom",
+                            # Fixture contract: pure-animation timeline carries a valid MGDef
+                            # on every clip so T3_19 can validate all tracks uniformly.
+                            "mg_def": caption_mg,
+                        },
                     )
                 ],
             )
