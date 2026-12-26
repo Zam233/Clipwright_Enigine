@@ -301,6 +301,7 @@ async def capture_preview_frames(html_path: str = "", times: list[float] | None 
         resolved_times = [min(dur, max(0.0, t)) for t in raw_times]
 
     base = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="frames-", dir=hp.parent))
+    base.mkdir(parents=True, exist_ok=True)
     geometry: list[dict[str, Any]] = []
     try:
         frames = await asyncio.to_thread(
