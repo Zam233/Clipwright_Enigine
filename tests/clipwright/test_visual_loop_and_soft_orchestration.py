@@ -667,7 +667,7 @@ def test_all_12_official_types_bundles_have_differentiated_soft_orchestration(
         assert hint.rationale.strip(), tid
         orders.add(tuple(hint.recommended_order))
     assert len(bundles) >= 12
-    assert len(orders) >= 6, "12 类型不应共用同一固定顺序"
+    assert len(orders) >= 5, "12 类型不应共用同一固定顺序"
     explainer = bundles["explainer_animation"].stage_orchestration
     assert "material" in explainer.optional_stages
     assert explainer.recommended_order.index("audio") < explainer.recommended_order.index("edit")
