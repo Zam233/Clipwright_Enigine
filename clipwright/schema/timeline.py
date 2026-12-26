@@ -232,6 +232,15 @@ class Clip(BaseModel):
         description="关键帧序列 [{time: 0.0, properties: {opacity: 0, scale_x: 0.5, ...}}, ...]",
     )
 
+    # 运镜关键帧（M4 B4.6）：相对 clip 起点的秒级关键帧；保持 list[dict] 形态与前端契约一致
+    framing_keyframes: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "口播视频自主构图运镜关键帧 [{time_sec, scale, translate_x, translate_y, "
+            "border_radius, easing, crop_rect?}, ...]；缺省/空数组 = identity"
+        ),
+    )
+
     # 编组（M2：同组片段一起移动/删除）
     group_id: Optional[str] = Field(default=None, max_length=64, description="编组 ID")
 
@@ -268,6 +277,26 @@ class Clip(BaseModel):
                 raise ValueError(f"{tick_key} 必须是整数 tick（收到 {type(ticks).__name__}）")
             data[sec_key] = ticks_to_seconds(ticks)
         return data
+
+    @field_validator("framing_keyframes", mode="before")
+    @classmethod
+    def _normalize_framing_keyframes(cls, value: Any) -> list[dict[str, Any]]:
+        """兼容老工程的缺省 / null / 非法形状：统一归一为 list[dict]。
+
+        必须保持纯 dict 列表（不做子模型转换）——前端预览与 E2E 契约直接按字典
+        读取/写入 ``time_sec``/``scale``/``translate_x`` 等字段。
+        """
+        if value is None:
+            return []
+        if isinstance(value, tuple):
+            value = list(value)
+        if not isinstance(value, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in value:
+            if isinstance(item, dict):
+                out.append(dict(item))
+        return out
 
     # ── 整数 tick 访问器（O1） ─────────────────────────────
     # tick 与帧率无关，所以 Clip 能独立换算；帧对齐判定需要 fps，放在 Timeline 上。
