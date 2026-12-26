@@ -1035,6 +1035,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     "video_path": target["video_path"],
                     "start_sec": target["start_sec"],
                     "end_sec": target["end_sec"],
+                    "hints": {"clip_id": target["clip_id"]},
                 }
                 if ws_root:
                     kwargs["workspace_root"] = ws_root
@@ -2424,9 +2425,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         elif marker_type == "logic":
                             if self._retry_clip_ids and str(clip.id) not in self._retry_clip_ids:
                                 continue
-                            anim_track = anim_track or self._ensure_anim_track(timeline)
+                            _layer = self._marker_animation_layer(marker, str(anim_id))
+                            job_track = self._ensure_anim_track(timeline, layer=_layer)
+                            anim_track = anim_track or job_track
                             logic_jobs.append(
-                                (anim_track, clip, anim_id, anim_name, marker, persona_style)
+                                (job_track, clip, anim_id, anim_name, marker, persona_style)
                             )
                             # §7.3-3：入队≠完成——计数移到 gather 之后按真实新增 clip 统计，
                             # 否则「窗口不足跳过 / 生成失败 / Hyperframes 不可用」都会被算作已完成。
@@ -2542,7 +2545,10 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 sem = asyncio.Semaphore(max(1, int(_conc)))
                 _total_jobs = len(logic_jobs)
                 _done_jobs = {"n": 0}
-                _logic_baseline = len(anim_track.clips) if anim_track is not None else 0
+                _logic_baseline = sum(
+                    len(t.clips or []) for t in timeline.tracks
+                    if str(getattr(t, "kind", "")) == ClipKind.ANIMATION.value
+                )
 
                 async def _run_logic(job):
                     async with sem:
@@ -2588,8 +2594,11 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
                 await asyncio.gather(*(_run_logic(j) for j in logic_jobs))
                 # §7.3-3：只统计真正新增到动画轨的 clip（跳过/失败不计）
-                if anim_track is not None:
-                    logic_anim_count = max(0, len(anim_track.clips) - _logic_baseline)
+                _logic_total_after = sum(
+                    len(t.clips or []) for t in timeline.tracks
+                    if str(getattr(t, "kind", "")) == ClipKind.ANIMATION.value
+                )
+                logic_anim_count = max(0, _logic_total_after - _logic_baseline)
 
             summary = (
                 f"AnimationAgent: 文字动画={text_anim_count}, 逻辑动画={logic_anim_count}, "
@@ -3663,6 +3672,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             scene_meta = vid_clip.metadata or {}
             scene_context: dict[str, Any] = {
                 "clip_id": clip_id,
+                "animation_mode": "overlay",
+                "animation_layer": str((getattr(anim_track, "metadata", None) or {}).get("layer") or "main_anim"),
                 "title": scene_meta.get("title", ""),
                 "keywords": scene_meta.get("keywords", []),
                 "description": scene_meta.get("description", ""),
@@ -4475,7 +4486,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             if _comp_fields:
                 scene_ctx.update(_comp_fields)
             scene_ctx["animation_mode"] = "overlay"
-            scene_ctx["animation_layer"] = "main_anim"
+            scene_ctx["animation_layer"] = str((getattr(_track, "metadata", None) or {}).get("layer") or "main_anim")
             _bg_ctx = await self._clip_background_context(c, dur_s)
             if _bg_ctx:
                 scene_ctx.update(_bg_ctx)
@@ -4583,7 +4594,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             if _comp_fields:
                 scene_ctx.update(_comp_fields)
             scene_ctx["animation_mode"] = "overlay"
-            scene_ctx["animation_layer"] = "main_anim"
+            scene_ctx["animation_layer"] = str((getattr(_track, "metadata", None) or {}).get("layer") or "main_anim")
             _bg_ctx = await self._clip_background_context(c, dur_s)
             if _bg_ctx:
                 scene_ctx.update(_bg_ctx)
@@ -4715,7 +4726,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
 
         # SceneGraph authoring belongs to the normal generator, not only the preview API.
         scene_context["animation_mode"] = "talking_head" if _comp_fields.get("recommended_avoid_boxes") else "overlay"
-        scene_context["animation_layer"] = "main_anim"
+        scene_context["animation_layer"] = str((getattr(anim_track, "metadata", None) or {}).get("layer") or "main_anim")
         _bg_ctx = await self._clip_background_context(vid_clip, duration)
         if _bg_ctx:
             scene_context.update(_bg_ctx)
@@ -5288,14 +5299,41 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         return track
 
     @staticmethod
-    def _ensure_anim_track(timeline: object) -> Track:
+    def _marker_animation_layer(marker: dict[str, Any], anim_id: str = "") -> str:
+        payload = marker.get("payload") if isinstance(marker, dict) else None
+        if isinstance(payload, dict):
+            explicit = payload.get("layer") or payload.get("animation_layer")
+            if not explicit and isinstance(payload.get("style"), dict):
+                explicit = payload["style"].get("layer")
+            if str(explicit or "").strip().lower() in ("bg_anim", "main_anim", "accent_anim"):
+                return str(explicit).strip().lower()
+        ident = f"{anim_id or ''} {marker.get('anim_id') or ''}".lower()
+        if any(term in ident for term in ("background", "bg_particles", "ambient", "底纹", "背景")):
+            return "bg_anim"
+        if any(term in ident for term in ("accent", "underline", "emphasize", "emphasis", "badge", "spotlight", "强调")):
+            return "accent_anim"
+        return "main_anim"
+
+    @classmethod
+    def _ensure_anim_track(cls, timeline: object, layer: str = "main_anim") -> Track:
+        layer_name = str(layer or "main_anim").strip().lower()
+        if layer_name not in ("bg_anim", "main_anim", "accent_anim"):
+            layer_name = "main_anim"
         for t in timeline.tracks:
-            if str(t.kind) == ClipKind.ANIMATION.value:
+            if str(t.kind) != ClipKind.ANIMATION.value:
+                continue
+            meta = getattr(t, "metadata", None) or {}
+            existing_layer = str(meta.get("layer") or "").strip().lower()
+            if existing_layer == layer_name:
+                return t
+            if layer_name == "main_anim" and not existing_layer and not meta.get("pure_animation"):
                 return t
         max_idx = max((t.index for t in timeline.tracks), default=0)
+        names = {"bg_anim": "背景动画轨", "main_anim": "主体动画轨", "accent_anim": "强调动画轨"}
         track = Track(
-            id=_uid("t"), name="动画轨",
+            id=_uid("t"), name=names[layer_name],
             kind=ClipKind.ANIMATION, index=max_idx + 1,
+            metadata={"layer": layer_name},
         )
         timeline.tracks.append(track)
         return track
