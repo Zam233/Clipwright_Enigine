@@ -1,5 +1,6 @@
 """Offline scene compilation, preview and random-access frame regression tests."""
 import itertools
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
