@@ -1265,7 +1265,16 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
         return issues
 
     async def _check_visual_judge_clips(self, timeline: Timeline) -> list[QualityIssue]:
-        """能力可用时经语义能力 visual_judge 抽检带 mg_def 的动画片段。"""
+        """能力可用时经语义能力 visual_judge 抽检带 mg_def 的动画片段。
+
+        生产生成链已落盘的 `visual_review`（绑定当前 mg_def 指纹）优先：
+        - failed：直接作为 error，绝不让失败片段被静态回退误判为通过；
+        - degraded：保留降级事实并上报警告，不伪装成完整视觉验证；
+        - ok：已有真实像素证据，不再用静态 judge 覆盖。
+        仅当缺少可用持久化证据（或指纹已过期）时才回退静态规则检查。
+        """
+        from clipwright.animation.agentic_runtime import mg_fingerprint
+
         mg_clips: list[tuple[Any, dict[str, Any]]] = []
         for track in timeline.tracks or []:
             for clip in track.clips or []:
@@ -1276,6 +1285,52 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             return []
         issues: list[QualityIssue] = []
         for clip, mg_def in mg_clips:
+            meta = getattr(clip, "metadata", None) or {}
+            review = meta.get("visual_review") if isinstance(meta, dict) else None
+            persisted_status = ""
+            persisted_findings: list[Any] = []
+            persisted_reasons: list[str] = []
+            if isinstance(review, dict):
+                review_fp = str(review.get("mg_fingerprint") or "").strip()
+                current_fp = mg_fingerprint(mg_def)
+                if not review_fp or review_fp == current_fp:
+                    persisted_status = str(review.get("status") or "").strip().lower()
+                    raw_findings = meta.get("visual_findings") or []
+                    persisted_findings = raw_findings if isinstance(raw_findings, list) else []
+                    raw_reasons = review.get("degraded_reasons") or []
+                    if isinstance(raw_reasons, list):
+                        persisted_reasons = [str(x) for x in raw_reasons if str(x).strip()]
+                    if not persisted_reasons and review.get("evidence_status") == "incomplete_background":
+                        persisted_reasons = ["incomplete_background"]
+            elif isinstance(meta, dict):
+                persisted_status = str(meta.get("visual_status") or "").strip().lower()
+
+            if persisted_status == "failed":
+                observations = [
+                    str(item.get("observation") or item.get("message") or "")
+                    for item in persisted_findings
+                    if isinstance(item, dict)
+                    and str(item.get("severity") or "error").strip().lower()
+                    in ("error", "blocking", "fatal", "critical", "high")
+                ]
+                detail = "；".join(x for x in observations if x) or "视觉质检未通过"
+                issues.append(QualityIssue(
+                    severity="error", category="animation",
+                    message=f"持久视觉质检失败（{getattr(clip, 'id', '')}）: {detail}",
+                    location=getattr(clip, "id", None),
+                ))
+                continue
+            if persisted_status == "degraded":
+                detail = ", ".join(persisted_reasons) or "visual_evidence_degraded"
+                issues.append(QualityIssue(
+                    severity="warning", category="animation",
+                    message=f"视觉质检降级（{getattr(clip, 'id', '')}）: {detail}",
+                    location=getattr(clip, "id", None),
+                ))
+                continue
+            if persisted_status == "ok":
+                continue
+
             try:
                 res = await self.call_tool(
                     "visual_judge",
@@ -1292,6 +1347,7 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             verdict = getattr(res, "output", None) or {}
             if not isinstance(verdict, dict):
                 continue
+            added_blocking = False
             for it in verdict.get("issues") or []:
                 if not isinstance(it, dict):
                     continue
@@ -1307,6 +1363,7 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                     category = "material"
                 else:
                     category = "animation"
+                added_blocking = True
                 issues.append(QualityIssue(
                     severity="error",
                     category=category,
@@ -1314,6 +1371,19 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                         f"[{it.get('failure_id') or code or 'visual'}] "
                         f"{it.get('message') or it.get('code') or '视觉体检未通过'}"
                     ),
+                    location=getattr(clip, "id", None),
+                ))
+            verdict_status = str(verdict.get("status") or "").strip().lower()
+            if verdict.get("passed") is False and not added_blocking:
+                issues.append(QualityIssue(
+                    severity="error", category="animation",
+                    message=f"视觉体检未通过（status={verdict_status or 'failed'}）",
+                    location=getattr(clip, "id", None),
+                ))
+            elif verdict_status == "degraded":
+                issues.append(QualityIssue(
+                    severity="warning", category="animation",
+                    message=f"视觉体检降级（{getattr(clip, 'id', '')}）: {verdict.get('degraded_reasons') or 'visual_evidence_degraded'}",
                     location=getattr(clip, "id", None),
                 ))
         return issues
