@@ -160,12 +160,12 @@ def _renderable_animation(track: Track, clip: Any) -> bool:
 
 def animation_coverage_required(timeline: Timeline, category_id: str = "") -> bool:
     from clipwright.animation.catalog import AnimationCatalog
-    from clipwright.services.type_spec_runtime import required_animation_markers
+    from clipwright.services.type_spec_runtime import required_markers
 
     meta = timeline.metadata or {}
     if meta.get("pure_animation") or meta.get("mode") == "full_animation":
         return True
-    if category_id and required_animation_markers(category_id):
+    if category_id and required_markers(category_id):
         return True
     for track, clip in _enabled_clips(timeline):
         if track.kind not in (ClipKind.VIDEO, ClipKind.IMAGE):
