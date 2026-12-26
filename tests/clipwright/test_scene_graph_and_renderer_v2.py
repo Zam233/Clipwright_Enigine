@@ -403,6 +403,8 @@ async def test_browser_pool_idle_reclaim_and_idempotent_close(tmp_path) -> None:
 
 
 async def test_hyperframes_renderer_uses_resident_browser_pool(tmp_path) -> None:
+    import io
+    import json
     import shutil
     import subprocess
 
@@ -485,6 +487,8 @@ def _fastpath_static_frame(mg_def: dict, tmp_path, name: str, size=(640, 360)):
 
 
 def test_fastpath_whitelist_expansion_and_chrome_fallback(tmp_path) -> None:
+    import json
+
     from clipwright.animation import mg_fastpath
 
     good = {
