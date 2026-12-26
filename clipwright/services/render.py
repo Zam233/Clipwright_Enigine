@@ -30,7 +30,12 @@ from typing import Any, Callable, Optional
 from clipwright.config import logger
 from clipwright.schema.timeline import Timeline
 from clipwright.tool.design import color_to_drawtext, escape_drawtext_text
-from clipwright.utils.keyframes_expr import normalize_keyframe_times, property_expression
+from clipwright.utils.keyframes_expr import (
+    EASING_EXPR,
+    easing_u,
+    normalize_keyframe_times,
+    property_expression,
+)
 from clipwright.utils.timebase import (
     FrameRate,
     TimebaseError,
@@ -1247,13 +1252,297 @@ _prune_trim_cache_dir()
 
 def _trim_cache_key(src: str, offset: float, dur: float, width: int, height: int,
                     speed: float = 1.0, image_fit: str = "", transform: str = "",
-                    kfs: str = "", kb: str = "", mask: str = "", frames: int = 0) -> str:
+                    kfs: str = "", kb: str = "", mask: str = "", frames: int = 0,
+                    framing: str = "") -> str:
     # /D2/V4/V3: 速度、填充模式、静态变换与关键帧都影响输出内容，必须进缓存键
     # 轮 85: kenburns 改变画面（图片推近），同样必须进键
     # O-遮罩升级: 蒙版（类型/区域/羽化/反相/点数/旋转）同样改变像素，**必须进键**——
     # 否则同一素材换个蒙版会命中上一版缓存，表现为"蒙版没生效"
-    raw = f"{src}|{offset:.2f}|{dur:.2f}|{width}x{height}|{speed:.3f}|{image_fit}|{transform}|{kfs}|{kb}|{mask}|{frames}"
+    # M4/B4.6: framing_keyframes 改变缩放/平移/圆角/裁切像素，同样必须进键
+    raw = (
+        f"{src}|{offset:.2f}|{dur:.2f}|{width}x{height}|{speed:.3f}|{image_fit}|"
+        f"{transform}|{kfs}|{kb}|{mask}|{frames}|{framing}"
+    )
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# ── M4/B4.6: 口播视频自主构图运镜（framing_keyframes → FFmpeg 滤镜） ──────────
+
+_FRAMING_EASING_DIRECT: dict[str, str] = {
+    "ease": "ease-in-out",
+    "back-out": "ease-out-back",
+    "backout": "ease-out-back",
+    "elastic-out": "ease-out-elastic",
+    "elasticout": "ease-out-elastic",
+    "bounce": "ease-out-bounce",
+    "bounce-out": "ease-out-bounce",
+    "bouncein": "ease-out-bounce",
+}
+
+
+def _framing_finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _framing_num(value: float) -> str:
+    """数值 → FFmpeg 表达式字面量（定点格式，避免科学计数法）。"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return "0"
+    if not math.isfinite(f):
+        f = 0.0
+    s = f"{f:.6f}".rstrip("0").rstrip(".")
+    return s if s not in ("", "-0") else "0"
+
+
+def _framing_easing_key(raw: Any) -> str:
+    """把 framing easing 归一为 `keyframes_expr.EASING_EXPR` 可用的名字。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return "linear"
+    low = raw.strip().lower().replace("_", "-").replace(" ", "")
+    direct = _FRAMING_EASING_DIRECT.get(low)
+    if direct and direct in EASING_EXPR:
+        return direct
+    try:
+        from clipwright.animation.mg.validator import normalize_easing
+
+        normalized = normalize_easing(raw.strip())
+    except Exception:  # noqa: BLE001 — 校验器不可用时直接按原始串匹配
+        normalized = raw.strip()
+    key = str(normalized or "linear").strip().lower().replace("_", "-")
+    key = _FRAMING_EASING_DIRECT.get(key, key)
+    if key.startswith("cubic-bezier("):
+        # 常见 CSS 预设 + 平滑兜底（前端可精确解贝塞尔，后端只负责平滑运镜）
+        compact = key.replace(" ", "")
+        if compact in ("cubic-bezier(0.42,0,0.58,1)", "cubic-bezier(0.42,0,0.58,1.0)"):
+            return "ease-in-out"
+        if compact in ("cubic-bezier(0.25,0.1,0.25,1)",):
+            return "ease-in-out"
+        if compact in ("cubic-bezier(0,0,0.58,1)", "cubic-bezier(0,0,0.58,1.0)"):
+            return "ease-out"
+        return "ease-in-out"
+    return key if key in EASING_EXPR else "linear"
+
+
+def _normalize_framing_keyframes(raw: Any) -> list[dict[str, Any]]:
+    """容错归一 clip.framing_keyframes（与前端 normalizeFramingKeyframes 同语义）。
+
+    旧工程/手工编辑可含非法条目：跳过无合法 time_sec 的项，缺省 scale/translate/
+    radius/crop 按 identity 补齐；永不抛异常（framing 为空时调用方走原路径）。
+    """
+    if isinstance(raw, tuple):
+        raw = list(raw)
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        t_val = _framing_finite(item.get("time_sec"))
+        if t_val is None or t_val < 0.0:
+            continue
+        scale = _framing_finite(item.get("scale"))
+        scale = scale if scale is not None and scale > 0.0 else 1.0
+        tx = _framing_finite(item.get("translate_x"))
+        ty = _framing_finite(item.get("translate_y"))
+        br_raw = _framing_finite(item.get("border_radius"))
+        br = max(0.0, br_raw if br_raw is not None else 0.0)
+        ease_key = _framing_easing_key(item.get("easing"))
+        has_crop = False
+        cx = cy = 0.0
+        cw = ch = 1.0
+        crop = item.get("crop_rect")
+        if isinstance(crop, dict):
+            cx_r = _framing_finite(crop.get("x"))
+            cy_r = _framing_finite(crop.get("y"))
+            cw_r = _framing_finite(crop.get("w"))
+            ch_r = _framing_finite(crop.get("h"))
+            if (
+                cx_r is not None and cy_r is not None
+                and cw_r is not None and ch_r is not None
+                and cw_r > 1e-4 and ch_r > 1e-4
+            ):
+                cx = max(0.0, min(0.999, cx_r))
+                cy = max(0.0, min(0.999, cy_r))
+                cw = max(0.001, min(1.0 - cx, cw_r))
+                ch = max(0.001, min(1.0 - cy, ch_r))
+                has_crop = True
+        out.append({
+            "time_sec": float(t_val),
+            "scale": float(scale),
+            "translate_x": float(tx) if tx is not None else 0.0,
+            "translate_y": float(ty) if ty is not None else 0.0,
+            "border_radius": float(br),
+            "easing": ease_key,
+            "cx": cx,
+            "cy": cy,
+            "cw": cw,
+            "ch": ch,
+            "has_crop": has_crop,
+        })
+    out.sort(key=lambda kf: float(kf["time_sec"]))
+    return out
+
+
+def _framing_prop_expr(
+    kfs: list[dict[str, Any]],
+    key: str,
+    default: float,
+    var: str = "t",
+) -> str:
+    """构造单属性分段缓动表达式（窗口外钳位端点；纯常量直接化简）。"""
+    pts: list[tuple[float, float, str]] = []
+    is_crop = key in ("cx", "cy", "cw", "ch")
+    for kf in kfs:
+        if is_crop:
+            if kf.get("has_crop"):
+                val = float(kf.get(key, default))
+            else:
+                val = 0.0 if key in ("cx", "cy") else 1.0
+        else:
+            val = float(kf.get(key, default))
+        pts.append((float(kf["time_sec"]), val, str(kf.get("easing") or "linear")))
+    if not pts:
+        return _framing_num(default)
+    if all(abs(v - pts[0][1]) <= 1e-9 for _, v, _ in pts):
+        return _framing_num(pts[0][1])
+    expr = _framing_num(pts[-1][1])
+    for i in range(len(pts) - 2, -1, -1):
+        t0, v0, e0 = pts[i]
+        t1, v1, _ = pts[i + 1]
+        if abs(v1 - v0) <= 1e-9:
+            seg = _framing_num(v0)
+        else:
+            span = t1 - t0
+            if span <= 1e-9:
+                seg = _framing_num(v1)
+            else:
+                u = f"(({var}-{_framing_num(t0)})/{_framing_num(span)})"
+                e = easing_u(e0, u)
+                seg = (
+                    f"{_framing_num(v0)}+({_framing_num(v1)}-"
+                    f"{_framing_num(v0)})*({e})"
+                )
+        expr = f"if(lt({var},{_framing_num(t1)}),{seg},{expr})"
+    if pts[0][0] > 1e-9:
+        expr = (
+            f"if(lt({var},{_framing_num(pts[0][0])}),"
+            f"{_framing_num(pts[0][1])},{expr})"
+        )
+    return expr
+
+
+def _build_framing_filter_chains(
+    kfs: list[dict[str, Any]],
+    width: int,
+    height: int,
+    fps: float,
+    dur: float,
+    *,
+    input_label: str = "segv",
+    tag: str = "frm",
+) -> tuple[list[str], str]:
+    """生成 framing 的 filter_complex 链（zoompan 平滑插值 + 可选圆角 alpha mask）。
+
+    设计要点：
+    - 始终输出固定画布 ``WxH``（避免 ``scale=eval=frame`` 动态改帧尺寸导致
+      下游 encoder/overlay 链接口错乱）；
+    - ``pad`` 整数倍扩展画布，保证 ``zoompan`` 的 zoom 恒 ≥ 1（支持 scale<1
+      的缩小侧移分屏）；
+    - 平移/缩放/裁切/圆角全部按 clip-local 秒逐帧缓动；圆角用 ``geq`` 在
+      画布坐标做圆角矩形 alpha，再 overlay 到黑底，真实改变成片像素；
+    - 单独裁剪缓存键（``framing`` 摘要）保证不同运镜不会复用旧 trim 产物。
+    """
+    w = max(2, int(width) // 2 * 2)
+    h = max(2, int(height) // 2 * 2)
+    fps_val = max(1.0, float(fps or 30.0))
+    fps_lit = _framing_num(fps_val)
+    min_scale = min((float(kf["scale"]) for kf in kfs), default=1.0)
+    factor = max(1, int(math.ceil(1.0 / max(min_scale, 1e-6) - 1e-9)))
+    pw, ph = w * factor, h * factor
+    t_var = f"(on/{fps_lit})"
+    s_expr = _framing_prop_expr(kfs, "scale", 1.0, t_var)
+    tx_expr = _framing_prop_expr(kfs, "translate_x", 0.0, t_var)
+    ty_expr = _framing_prop_expr(kfs, "translate_y", 0.0, t_var)
+    any_crop = any(bool(kf.get("has_crop")) for kf in kfs)
+    if any_crop:
+        cx_expr = _framing_prop_expr(kfs, "cx", 0.0, t_var)
+        cy_expr = _framing_prop_expr(kfs, "cy", 0.0, t_var)
+        cw_expr = _framing_prop_expr(kfs, "cw", 1.0, t_var)
+        ch_expr = _framing_prop_expr(kfs, "ch", 1.0, t_var)
+        m_expr = (
+            "1" if cw_expr == "1" and ch_expr == "1"
+            else f"min({cw_expr},{ch_expr})"
+        )
+    else:
+        cx_expr = cy_expr = "0"
+        cw_expr = ch_expr = "1"
+        m_expr = "1"
+    z_expr = f"max(1,{_framing_num(factor)}*({s_expr})/({m_expr}))"
+    x_expr = (
+        f"max(0,min(iw-iw/zoom,{_framing_num(w * (factor - 1) / 2.0)}+"
+        f"{_framing_num(w)}*(({cx_expr})+({cw_expr})/2-({m_expr})*"
+        f"(0.5+({tx_expr}))/({s_expr}))))"
+    )
+    y_expr = (
+        f"max(0,min(ih-ih/zoom,{_framing_num(h * (factor - 1) / 2.0)}+"
+        f"{_framing_num(h)}*(({cy_expr})+({ch_expr})/2-({m_expr})*"
+        f"(0.5+({ty_expr}))/({s_expr}))))"
+    )
+
+    chains: list[str] = []
+    pre = ""
+    if factor > 1:
+        pre += f"pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black,"
+    pre += (
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:fps={_ffmpeg_fps(fps)}:"
+        f"s={w}x{h}"
+    )
+    max_br = max((float(kf["border_radius"]) for kf in kfs), default=0.0)
+    final_label = f"{tag}_out"
+    if max_br > 0.01:
+        # geq 的时间变量是 T（秒）；与 zoompan 输出帧时间戳一致
+        s_t = _framing_prop_expr(kfs, "scale", 1.0, "T")
+        tx_t = _framing_prop_expr(kfs, "translate_x", 0.0, "T")
+        ty_t = _framing_prop_expr(kfs, "translate_y", 0.0, "T")
+        br_t = _framing_prop_expr(kfs, "border_radius", 0.0, "T")
+        cx_c = f"({_framing_num(w / 2.0)}+({tx_t})*{_framing_num(w)})"
+        cy_c = f"({_framing_num(h / 2.0)}+({ty_t})*{_framing_num(h)})"
+        hx = f"({_framing_num(w / 2.0)}*({s_t}))"
+        hy = f"({_framing_num(h / 2.0)}*({s_t}))"
+        radius = f"min({br_t},min({hx},{hy}))"
+        qx = (
+            f"max(({cx_c})-({hx})+({radius}),"
+            f"min(({cx_c})+({hx})-({radius}),X))"
+        )
+        qy = (
+            f"max(({cy_c})-({hy})+({radius}),"
+            f"min(({cy_c})+({hy})-({radius}),Y))"
+        )
+        cond = f"lte(hypot(X-({qx}),Y-({qy})),({radius})+0.5)"
+        mid_label = f"{tag}_mask"
+        chains.append(
+            f"[{input_label}]{pre},format=rgba,"
+            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*if({cond},1,0)'"
+            f"[{mid_label}]"
+        )
+        chains.append(
+            f"color=c=black:size={w}x{h}:r={_ffmpeg_fps(fps)}:"
+            f"d={max(0.1, float(dur) + 1.0):.4f}[{tag}_bg]"
+        )
+        chains.append(
+            f"[{tag}_bg][{mid_label}]overlay=0:0:shortest=1[{final_label}]"
+        )
+    else:
+        chains.append(f"[{input_label}]{pre}[{final_label}]")
+    return chains, final_label
 
 
 class RenderResult:
@@ -1870,7 +2159,15 @@ class RenderService:
                              # 关键帧变换与 opacity 关键帧全部**静默不生效**（画面与无动画一致）。
                              # 两者是 trim 滤镜链的直接输入，必须在提取阶段带上。
                              metadata=dict(clip.metadata or {}),
-                             keyframes=list(clip.keyframes or []))
+                             keyframes=list(clip.keyframes or []),
+                             # M4/B4.6：顶层 framing_keyframes 一等公民；缺省/空时兼容
+                             # metadata.framing_keyframes（老时间线/夹具）
+                             framing_keyframes=(
+                                 [dict(kf) for kf in getattr(clip, "framing_keyframes", None) or []
+                                  if isinstance(kf, dict)]
+                                 or [dict(kf) for kf in ((clip.metadata or {}).get("framing_keyframes") or [])
+                                     if isinstance(kf, dict)]
+                             ))
                 if k in ("video", "image"):
                     entry["source_path"] = _media_source(clip)
                     # 轮 84（数码评测专项）：LUT 调色入口——clip.metadata.lut_path
@@ -2212,6 +2509,16 @@ class RenderService:
             if _kfs_raw:
                 _kfs_digest = hashlib.sha256(
                     json.dumps(_kfs_raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
+            # M4/B4.6：framing_keyframes 归一化 + 缓存键摘要（不同运镜不复用旧 trim 缓存）
+            _framing_raw = seg.get("framing_keyframes")
+            if not _framing_raw:
+                _framing_raw = (seg.get("metadata") or {}).get("framing_keyframes")
+            _framing_kfs = _normalize_framing_keyframes(_framing_raw)
+            _framing_digest = ""
+            if _framing_kfs:
+                _framing_digest = hashlib.sha256(
+                    json.dumps(_framing_kfs, sort_keys=True, default=str).encode()
+                ).hexdigest()[:16]
             cache_key = _trim_cache_key(src, seg.get("source_offset", 0), dur, width, height,
                                         speed, image_fit,
                                         transform=f"{_tx:.4f},{_ty:.4f},{_ts:.4f},{_tr:.4f}" if _has_transform else "",
@@ -2227,7 +2534,8 @@ class RenderService:
                                             "rot": seg.get("mask_rotation"),
                                             "op": bool(_kfs_raw and any(
                                                 "opacity" in (kf.get("properties") or {}) for kf in _kfs_raw)),
-                                        }, sort_keys=True, default=str) if seg.get("mask_type") else "")
+                                        }, sort_keys=True, default=str) if seg.get("mask_type") else "",
+                                        framing=_framing_digest)
             if seg.get("fade_in_sec"):
                 cache_key = hashlib.sha256(f"{cache_key}|fade:{seg['fade_in_sec']}".encode()).hexdigest()
             with _trim_cache_lock:
@@ -2415,7 +2723,8 @@ class RenderService:
                             pieces.append((src_pos, src_pos + v_avg * (t1 - t0), v_avg))
                             src_pos += v_avg * (t1 - t0)
 
-                _needs_fc = _has_transform or _has_kf_transform or pieces or _mask_alpha_pending
+                _needs_fc = (_has_transform or _has_kf_transform or pieces
+                             or _mask_alpha_pending or bool(_framing_kfs))
                 if _needs_fc:
                     body = vf
                     overlay_spec: tuple[str, str, str] | None = None
@@ -2480,11 +2789,21 @@ class RenderService:
                             chains.append(f"[bg][segv]overlay=x='{a}':y='{b}':eof_action=pass[vout]")
                         else:
                             chains.append(f"[bg][segv]overlay=x={a}:y={b}:eof_action=pass[vout]")
+                    final_label = "vout" if overlay_spec else "segv"
+                    if _framing_kfs:
+                        # M4/B4.6：在裁剪阶段直接合成 framing（缩放/平移/裁切/圆角），
+                        # 不新增时间线级重编码 pass（仍 <=2 lossy reencodes）。
+                        _f_chains, _f_label = _build_framing_filter_chains(
+                            _framing_kfs, width, height, fps, dur,
+                            input_label=final_label, tag="frm",
+                        )
+                        chains.extend(_f_chains)
+                        final_label = _f_label
                     fc = ";".join(chains)
                     cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
                            "-ss", str(seg.get("source_offset", 0)),
                            "-stream_loop", "-1", "-i", src, "-t", str(dur),
-                           "-filter_complex", fc, "-map", "[vout]", "-r", _ffmpeg_fps(fps),
+                           "-filter_complex", fc, "-map", f"[{final_label}]", "-r", _ffmpeg_fps(fps),
                            "-frames:v", str(_target_frames),
                            *_encoder_stage_args(encoder, preset),
                            *video_rate_args(encoder, bitrate), "-an", out_tmp]
@@ -4057,7 +4376,12 @@ class RenderService:
     @staticmethod
     def _build_kf_drawtext(text, ts, start_sec, duration_sec, keyframes, font_arg="",
                            marker: str | None = None, frame_w: int = 0, frame_h: int = 0):
-        from clipwright.utils.keyframes_expr import normalize_keyframe_times, property_expression
+        from clipwright.utils.keyframes_expr import (
+    EASING_EXPR,
+    easing_u,
+    normalize_keyframe_times,
+    property_expression,
+)
         if not keyframes: return ""
         # 时间基归一化（前端 clip_local / 管线 absolute → 片段相对秒），
         # 表达式以成片时间轴 t 求值，整体偏移 +start_sec；easing 按段携带生效
