@@ -174,7 +174,7 @@ def _component(node, rect, duration, start, span, align, canvas_width, canvas_he
     output = []
     accent = style.get('accent_color') or style.get('primary_color') or '#52d9ff'
     text_color = style.get('font_color') or style.get('text_color') or '#ffffff'
-    font = style.get('font_family') or style.get('font_stack')
+    font = style.get('font_family') or style.get('font_stack') or style.get('font')
 
     def add(kind, box, tween=None, **attrs):
         left, top, width, height = box
@@ -305,8 +305,12 @@ class LayoutSolver:
         background = {'transparent': 'transparent', 'procedural_grid': 'repeating-linear-gradient(90deg,#18243a 0 1px,transparent 1px 40px),repeating-linear-gradient(#18243a 0 1px,#101828 1px 40px)',
                       'paper_grain': 'radial-gradient(#d9d2c8 1px,transparent 1px) 0 0/5px 5px #faf5eb'}.get(bg.mode, bg.value)
         mg = dict(animation_id=f'scene_{digest}', version=2, width=width, height=height,
-                  duration_sec=duration, layer=graph.layer, mode=graph.mode, elements=elements,
-                  style={'background': background})
+                  duration_sec=duration, layer=graph.layer, mode=graph.mode, elements=elements)
+        mg_style = {'background': background}
+        _font = style.get('font_family') or style.get('font_stack') or style.get('font')
+        if isinstance(_font, str) and _font.strip():
+            mg_style['font_family'] = _font.strip()
+        mg['style'] = mg_style
         if graph.camera:
             c = graph.camera
             mg['camera'] = {'keyframes': [dict(time=0., zoom=c.zoom_from, pan_x=0, pan_y=0, easing=c.easing),
