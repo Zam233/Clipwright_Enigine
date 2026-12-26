@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 _CAPTION_TRACK_KINDS = ("caption", "text")
@@ -189,11 +190,12 @@ def _parse_words_from_clip(
             "emphasis": emphasis,
             "_idx": idx,
         })
-    # 兼容"相对 clip 起点"的 words：全部起点都早于 clip 起点时补偏移
-    if parsed and clip_start > 1e-6:
+    # 兼容"相对 clip 起点"的 words：仅无显式时间基准且起点落在 clip 内时补偏移。
+    timebase = str(meta.get("words_timebase") or "").strip().lower()
+    if parsed and clip_start > 1e-6 and timebase != "timeline":
         min_start = min(w["start"] for w in parsed)
         max_start = max(w["start"] for w in parsed)
-        if min_start < clip_start - 1e-6 and max_start <= clip_dur + 1e-6:
+        if min_start < clip_start - 1e-6 or max_start <= clip_dur + 1e-6:
             for w in parsed:
                 w["start"] += clip_start
                 w["end"] += clip_start
@@ -359,6 +361,25 @@ def extract_speech_beats(timeline: Any) -> list[dict[str, Any]]:
 def caption_band_from_timeline(timeline: Any) -> dict[str, Any]:
     """计算动态字幕带真实高度与归一化位置（默认底部 → y > 0.5）。"""
     width, height = _canvas_size(timeline)
+    sub_cfg = _get(timeline, "subtitle_config", None)
+    if sub_cfg is not None and not _truthy(_get(sub_cfg, "enabled", True)):
+        return {
+            "present": False,
+            "track_kind": "",
+            "position": str(_get(sub_cfg, "position", "bottom") or "bottom"),
+            "y": 0.94,
+            "height": 0.0,
+            "top": 0.94,
+            "bottom": 1.0,
+            "height_px": 0.0,
+            "y_px": round(height * 0.94, 1),
+            "bottom_px": round(height, 1),
+            "font_size": 0.0,
+            "canvas_width": int(round(width)),
+            "canvas_height": int(round(height)),
+            "clips": [],
+            "windows": [],
+        }
     tracks = _collect_candidate_tracks(timeline)
     clip_bands: list[dict[str, Any]] = []
     chosen_kind = ""
@@ -378,39 +399,79 @@ def caption_band_from_timeline(timeline: Any) -> dict[str, Any]:
                 if val is not None and val > 0:
                     font_size = val
                     break
-            height_px = 0.0
-            for cand in (
-                meta.get("caption_height"),
-                meta.get("box_height"),
-                meta.get("height"),
-                style.get("height"),
-            ):
-                val = _num(cand)
-                if val is not None and val > 0:
-                    height_px = val
-                    break
-            if height_px <= 0.0:
-                if font_size > 0.0:
-                    height_px = font_size * 1.25 * lines
+            use_subtitle_config = sub_cfg is not None and (
+                _get(sub_cfg, "position", None) is not None
+                or _get(sub_cfg, "offset_y_px", None) is not None
+                or _get(sub_cfg, "font_size", None) is not None
+            )
+            if use_subtitle_config:
+                scale = min(width, height) / 1080.0
+                cfg_font = _num(_get(sub_cfg, "font_size", None)) or font_size or 60.0
+                font_size = cfg_font
+                font_px = max(1.0, font_size * scale)
+                max_chars = int(_num(_get(sub_cfg, "max_chars_per_line", None)) or 18)
+                wrapped_lines = sum(
+                    max(1, math.ceil(len(part) / max(1, max_chars))) for part in text.split("\n")
+                )
+                bilingual_lang = str(_get(sub_cfg, "bilingual_lang", "off") or "off").strip().lower()
+                bilingual_map = meta.get("bilingual") if isinstance(meta.get("bilingual"), dict) else {}
+                bilingual_text = (
+                    str(bilingual_map.get(bilingual_lang) or "").strip()
+                    if bilingual_lang != "off" else ""
+                )
+                bi_font_scale = _num(_get(sub_cfg, "bilingual_font_scale", 0.72)) or 0.72
+                bi_lines = 0
+                if bilingual_text:
+                    bi_lines = max(1, math.ceil(len(bilingual_text) / max(1, max_chars)))
+                line_h = font_px * 1.25
+                height_px = line_h * (wrapped_lines + bi_lines * bi_font_scale) + max(4.0, 8.0 * scale)
+                position = str(_get(sub_cfg, "position", "bottom") or "bottom").strip().lower()
+                offset_scaled = (_num(_get(sub_cfg, "offset_y_px", 0)) or 0.0) * scale
+                mid = font_px / 2.0
+                if position == "top":
+                    anchor_y = 64.0 * scale + mid + offset_scaled
+                elif position == "high":
+                    anchor_y = height - 200.0 * scale - mid + offset_scaled
                 else:
-                    height_px = height * 0.08 * lines
-            position = str(
-                meta.get("position") or style.get("position") or "bottom"
-            ).strip().lower() or "bottom"
-            if position not in ("top", "center", "bottom", "lower_third"):
-                position = "bottom"
-            if position == "bottom":
-                bottom_px = height * (1.0 - _BOTTOM_MARGIN_RATIO)
-                top_px = max(0.0, bottom_px - height_px)
-            elif position == "top":
-                top_px = height * _TOP_MARGIN_RATIO
-                bottom_px = min(height, top_px + height_px)
-            elif position == "center":
-                top_px = max(0.0, (height - height_px) / 2.0)
-                bottom_px = min(height, top_px + height_px)
-            else:  # lower_third
-                top_px = max(0.0, height * 0.66)
-                bottom_px = min(height, top_px + height_px)
+                    position = "bottom"
+                    anchor_y = height - 48.0 * scale - mid + offset_scaled
+                anchor_y = max(mid + 8.0, min(height - mid - 8.0, anchor_y))
+                top_px = max(0.0, anchor_y - height_px / 2.0)
+                bottom_px = min(height, anchor_y + height_px / 2.0)
+            else:
+                height_px = 0.0
+                for cand in (
+                    meta.get("caption_height"),
+                    meta.get("box_height"),
+                    meta.get("height"),
+                    style.get("height"),
+                ):
+                    val = _num(cand)
+                    if val is not None and val > 0:
+                        height_px = val
+                        break
+                if height_px <= 0.0:
+                    if font_size > 0.0:
+                        height_px = font_size * 1.25 * lines
+                    else:
+                        height_px = height * 0.08 * lines
+                position = str(
+                    meta.get("position") or style.get("position") or "bottom"
+                ).strip().lower() or "bottom"
+                if position not in ("top", "center", "bottom", "lower_third"):
+                    position = "bottom"
+                if position == "bottom":
+                    bottom_px = height * (1.0 - _BOTTOM_MARGIN_RATIO)
+                    top_px = max(0.0, bottom_px - height_px)
+                elif position == "top":
+                    top_px = height * _TOP_MARGIN_RATIO
+                    bottom_px = min(height, top_px + height_px)
+                elif position == "center":
+                    top_px = max(0.0, (height - height_px) / 2.0)
+                    bottom_px = min(height, top_px + height_px)
+                else:  # lower_third
+                    top_px = max(0.0, height * 0.66)
+                    bottom_px = min(height, top_px + height_px)
             y_norm = max(0.0, min(1.0, top_px / height))
             h_norm = max(0.0, min(1.0, height_px / height))
             bottom_norm = max(y_norm, min(1.0, bottom_px / height))
