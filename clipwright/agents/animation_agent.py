@@ -3741,7 +3741,6 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 raw = obs.data if hasattr(obs, "data") else (obs if isinstance(obs, dict) else {})
                 if raw.get("mg_def"):
                     mg = raw
-                    mg["mg_def"]["agentic"] = True
                     from clipwright.animation.qa import qa_report
                     # 审美判断交给 vision inspect；这里只保留 schema/工具返回的硬错误。
                     errors = [str(x) for x in (mg.get("qa_errors") or [])]
@@ -3847,6 +3846,8 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                         mg["success"] = False
                         mg["qa_errors"] = list(mg.get("qa_errors") or []) + [
                             "使用了不透明背景但没有 background_reason"]
+                    if isinstance(mg.get("mg_def"), dict):
+                        mg["mg_def"]["agentic"] = True
                     return mg
         except Exception as exc:  # noqa: BLE001 — agentic loop 失败必须回退旧引擎
             logger.warning("AnimationAgent: agentic loop 失败，回退 MGGenerator: %s", exc)
