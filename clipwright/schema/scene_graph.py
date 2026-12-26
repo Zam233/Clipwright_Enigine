@@ -46,6 +46,9 @@ class BeatTrigger(Spec):
     at_sec: float | None = Field(default=None, ge=0)
     time_sec: float | None = Field(default=None, ge=0)
     event: str = ''
+    # M4/B4.7：口播词级节拍（SpeechBeat）携带的文本与强调标记；可选，老场景不受影响
+    text: str = ''
+    emphasis: bool = False
 
     @model_validator(mode='before')
     @classmethod
