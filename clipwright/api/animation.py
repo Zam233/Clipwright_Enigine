@@ -210,7 +210,13 @@ async def preview_mg(body: MgPreviewRequest) -> dict:
 
     mg_def, dur, html, width, height = _resolve_preview_mg(body)
 
-    if not await HyperframesRenderer.ais_available():
+    from clipwright.animation.mg.validator import is_v2
+
+    # A cold cache returns False while the background version check is running.
+    available = await HyperframesRenderer.ais_available()
+    if not available and is_v2(mg_def):
+        available = await HyperframesRenderer.await_available(timeout=10)
+    if not available:
         raise HTTPException(status_code=503, detail="Hyperframes 渲染器不可用，无法预览")
 
     name = f"preview_{uuid.uuid4().hex[:12]}"
