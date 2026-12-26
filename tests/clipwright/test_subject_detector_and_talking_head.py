@@ -13,9 +13,11 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,6 +31,11 @@ from e2e_animation_harness import (  # noqa: E402
     REPO_ROOT,
     StubLLMRouter,
     SyntheticMediaFactory,
+    assert_av_sync,
+    boxes_intersection_area,
+    make_talking_head_timeline,
+    make_valid_mg_v1,
+    probe_mp4,
 )
 
 
@@ -68,6 +75,22 @@ def _isolate_m4_registries():
 @pytest.fixture
 def synthetic_media(tmp_path: Path) -> SyntheticMediaFactory:
     return SyntheticMediaFactory(tmp_path / "media")
+
+
+@pytest.fixture
+def render_tmp_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """让 RenderService 的素材/输出路径落在本用例 tmp_path 白名单内。"""
+    from clipwright import config
+    from clipwright.services import render as render_mod
+
+    trim_dir = tmp_path / "trim_cache"
+    video_dir = tmp_path / "video_cache"
+    trim_dir.mkdir(exist_ok=True)
+    video_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(config.settings, "workspace_roots", [tmp_path])
+    monkeypatch.setattr(render_mod, "_TRIM_CACHE_DIR", trim_dir)
+    monkeypatch.setattr(render_mod, "_VIDEO_CACHE_DIR", video_dir)
+    yield
 
 
 @pytest.fixture
@@ -804,3 +827,872 @@ def test_all_m4_plugin_manifests_parse_and_declare_contributions() -> None:
             pid,
             decls,
         )
+
+
+# ── B4.6/B4.7 口播自主构图、渲染运镜、词级节拍与字幕带 ──────────────────
+
+
+def _caption_clip(tl: Any) -> Any:
+    for tr in getattr(tl, "tracks", None) or []:
+        raw_kind = getattr(tr, "kind", "")
+        kind = str(getattr(raw_kind, "value", raw_kind)).lower()
+        if kind == "caption":
+            clips = list(getattr(tr, "clips", None) or [])
+            if clips:
+                return clips[0]
+    raise AssertionError("timeline missing caption clip")
+
+
+def _extract_frame_rgb(video_path: Path, time_sec: float, out_png: Path) -> Any:
+    from PIL import Image
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{max(0.0, float(time_sec)):.3f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            str(out_png),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return Image.open(out_png).convert("RGB")
+
+
+def test_set_clip_framing_registered_and_closeout_filtered() -> None:
+    from clipwright.services.agent_loop import build_tools
+    from clipwright.services.capability_matrix import TIER_MAP
+    from clipwright.tool import register_builtin_tools
+    from clipwright.tool.clip_framing_tool import SetClipFramingTool
+    from clipwright.tool.registry import ToolRegistry
+
+    assert TIER_MAP == {}
+    register_builtin_tools()
+    tool = ToolRegistry.get("set_clip_framing")
+    assert isinstance(tool, SetClipFramingTool)
+    assert tool.capability == "set_clip_framing"
+    assert tool.permission_tier == "write_local"
+    assert tool.dry_run_capable is True
+    assert {"master", "edit", "animation"} <= set(tool.supported_agents)
+    assert ToolRegistry.resolve_capability("set_clip_framing") is tool
+
+    normal_names = {t["function"]["name"] for t in build_tools(closeout=False)}
+    closeout_names = {t["function"]["name"] for t in build_tools(closeout=True)}
+    assert "set_clip_framing" in normal_names
+    assert "set_clip_framing" not in closeout_names
+
+
+async def test_set_clip_framing_validates_normalizes_sorts_and_attaches() -> None:
+    from clipwright.schema.tool import ToolStatus
+    from clipwright.tool.clip_framing_tool import SetClipFramingTool
+
+    tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=3.0, framing_keyframes=[])
+    clip_id = tl.tracks[0].clips[0].id
+    tool = SetClipFramingTool()
+    raw = [
+        {
+            "time_sec": 2.0,
+            "scale": 0.65,
+            "translate_x": -0.25,
+            "translate_y": 0.05,
+            "border_radius": 18,
+            "easing": "ease_in_out",
+            "crop_rect": {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.9},
+            "crop_zoom": 1.25,
+        },
+        {"time_sec": 0.0, "easing": "ease-out"},
+    ]
+
+    dry = await tool.execute(clip_id=clip_id, framing_keyframes=raw, timeline=tl, dry_run=True)
+    assert dry.status == ToolStatus.SUCCESS
+    assert dry.output["dry_run"] is True and dry.output["count"] == 2
+    assert tl.tracks[0].clips[0].framing_keyframes == []
+    normalized = dry.output["framing_keyframes"]
+    assert [kf["time_sec"] for kf in normalized] == [0.0, 2.0]
+    assert normalized[0]["scale"] == pytest.approx(1.0)
+    assert normalized[0]["translate_x"] == pytest.approx(0.0)
+    assert normalized[0]["translate_y"] == pytest.approx(0.0)
+    assert normalized[0]["border_radius"] == pytest.approx(0.0)
+    assert normalized[0]["easing"] == "ease-out"
+    assert normalized[1]["scale"] == pytest.approx(0.65)
+    assert normalized[1]["translate_x"] == pytest.approx(-0.25)
+    assert normalized[1]["border_radius"] == pytest.approx(18.0)
+    assert normalized[1]["easing"] == "ease-in-out"
+    assert normalized[1]["crop_rect"] == {"x": 0.1, "y": 0.05, "w": 0.8, "h": 0.9}
+    assert normalized[1]["crop_zoom"] == pytest.approx(1.25)
+
+    attached_res = await tool.execute(clip_id=clip_id, framing_keyframes=raw, timeline=tl)
+    assert attached_res.status == ToolStatus.SUCCESS
+    attached = tl.tracks[0].clips[0].framing_keyframes
+    assert attached == attached_res.output["framing_keyframes"]
+    assert all(isinstance(kf, dict) for kf in attached)
+
+    tl_dict = tl.model_dump()
+    tl_dict["tracks"][0]["clips"][0]["framing_keyframes"] = []
+    dict_res = await tool.execute(clip_id=clip_id, framing_keyframes=raw, timeline=tl_dict)
+    assert dict_res.status == ToolStatus.SUCCESS
+    assert len(tl_dict["tracks"][0]["clips"][0]["framing_keyframes"]) == 2
+
+
+async def test_set_clip_framing_rejects_invalid_inputs_without_raising() -> None:
+    from clipwright.schema.tool import ToolStatus
+    from clipwright.tool.clip_framing_tool import SetClipFramingTool
+
+    tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=3.0, framing_keyframes=[])
+    clip_id = tl.tracks[0].clips[0].id
+    tool = SetClipFramingTool()
+    invalid_cases: list[tuple[str, Any, Any]] = [
+        ("missing_clip", [{"time_sec": 0.0}], None),
+        ("", [{"time_sec": 0.0}], None),
+        (clip_id, [{"time_sec": 0.0}], None),
+        (clip_id, {"time_sec": 0.0}, tl),
+        (clip_id, [{"scale": 1.0}], tl),
+        (clip_id, [{"time_sec": -0.1}], tl),
+        (clip_id, [{"time_sec": 3.5}], tl),
+        (clip_id, [{"time_sec": 0.0, "scale": 0}], tl),
+        (clip_id, [{"time_sec": 0.0, "scale": -1.0}], tl),
+        (clip_id, [{"time_sec": 0.0, "scale": float("nan")}], tl),
+        (clip_id, [{"time_sec": 0.0, "scale": float("inf")}], tl),
+        (clip_id, [{"time_sec": 0.0, "translate_x": float("nan")}], tl),
+        (clip_id, [{"time_sec": 0.0, "border_radius": -2}], tl),
+        (clip_id, [{"time_sec": 0.0, "easing": "wobble"}], tl),
+        (clip_id, [{"time_sec": 0.0, "easing": "cubic-bezier(1.5, 0, 0.5, 1)"}], tl),
+        (clip_id, [{"time_sec": 0.0, "x_offset": 0.1}], tl),
+        (clip_id, [{"time_sec": 0.0, "crop_rect": {"x": 0.6, "y": 0.0, "w": 0.5, "h": 1.0}}], tl),
+        (clip_id, [{"time_sec": 0.0, "crop_rect": {"x": 0.1, "y": 0.1, "w": 0.2}}], tl),
+        (clip_id, [{"time_sec": 0.0, "crop_zoom": 0.0}], tl),
+        (clip_id, ["not-a-dict"], tl),
+        (clip_id, [], "not-a-timeline-object"),
+    ]
+    for cid, kfs, timeline_arg in invalid_cases:
+        res = await tool.execute(clip_id=cid, framing_keyframes=kfs, timeline=timeline_arg)
+        assert res.status == ToolStatus.ERROR, (cid, kfs)
+        assert res.error and (res.output or {}).get("success") is False
+
+
+def test_layout_solver_solve_tracks_and_avoid_boxes_zero_overlap() -> None:
+    from clipwright.animation.layout_solver import LayoutSolver
+    from clipwright.schema.scene_graph import AnimationSceneGraph
+    from clipwright.schema.timeline import Clip, Timeline, Track
+
+    solver = LayoutSolver()
+    tl_static = make_talking_head_timeline(
+        video_path="speaker.mp4", duration_sec=3.0, framing_keyframes=[]
+    )
+    static_layout = solver.solve_tracks(tl_static)
+    assert static_layout["clip_count"] >= 2
+    static_box = static_layout["boxes"][0]
+    assert static_box["identity"] is True
+    assert (static_box["x"], static_box["y"], static_box["w"], static_box["h"]) == (0.0, 0.0, 1.0, 1.0)
+
+    kfs = [
+        {
+            "time_sec": 0.0, "scale": 1.0, "translate_x": 0.0,
+            "translate_y": 0.0, "border_radius": 0.0, "easing": "ease-in-out",
+        },
+        {
+            "time_sec": 1.5, "scale": 0.55, "translate_x": -0.25,
+            "translate_y": 0.0, "border_radius": 18.0, "easing": "ease-in-out",
+        },
+    ]
+    tl_framed = Timeline(
+        id="tl_framed_layout", width=1920, height=1080, fps=30, duration_sec=2.0,
+        tracks=[
+            Track(
+                id="t_v", name="video", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_v", kind="video", asset_id="speaker.mp4", track_id="t_v",
+                        start_sec=0.0, duration_sec=2.0, framing_keyframes=kfs,
+                    )
+                ],
+            )
+        ],
+    )
+    framed_layout = solver.solve_tracks(tl_framed)
+    assert len(framed_layout["framing_boxes"]) == 2
+    last_box = framed_layout["boxes"][-1]
+    assert last_box["time_sec"] == pytest.approx(1.5)
+    assert last_box["w"] == pytest.approx(0.55)
+    assert last_box["h"] == pytest.approx(0.55)
+    assert last_box["x"] == pytest.approx(0.5 - 0.25 - 0.55 / 2.0)
+    assert last_box["y"] == pytest.approx(0.5 - 0.55 / 2.0)
+
+    avoid = [{"x": 0.04, "y": 0.12, "w": 0.36, "h": 0.62, "label": "face"}]
+    graph = AnimationSceneGraph.model_validate(
+        {
+            "mode": "talking_head",
+            "duration_sec": 2.0,
+            "layer": "main_anim",
+            "avoid_boxes": avoid,
+            "nodes": [{"kind": "bullet_list", "items": ["侧边论点1", "侧边论点2"]}],
+        }
+    )
+    mg_def = solver.solve(graph, width=1280, height=720)
+
+    def _iter_boxes(node: Any, ox: float = 0.0, oy: float = 0.0) -> list[tuple[float, float, float, float]]:
+        x = ox + float(node.get("x", 0) or 0)
+        y = oy + float(node.get("y", 0) or 0)
+        w = float(node.get("width", 0) or 0)
+        h = float(node.get("height", 0) or 0)
+        out = [(x, y, x + w, y + h)] if w > 0 and h > 0 else []
+        for child in node.get("children") or []:
+            out.extend(_iter_boxes(child, x, y))
+        return out
+
+    av = avoid[0]
+    avoid_px = (
+        float(av["x"]) * 1280.0,
+        float(av["y"]) * 720.0,
+        (float(av["x"]) + float(av["w"])) * 1280.0,
+        (float(av["y"]) + float(av["h"])) * 720.0,
+    )
+    boxes = []
+    for element in mg_def.get("elements") or []:
+        boxes.extend(_iter_boxes(element))
+    assert boxes, "solver 应产出至少一个带坐标的 MG 元素"
+    for box in boxes:
+        assert boxes_intersection_area(box, avoid_px) == 0.0
+
+
+async def test_render_framing_pixel_shift_audio_sync_and_color(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+    render_tmp_isolation: Any,
+) -> None:
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services.render import RenderService
+
+    vid = synthetic_media.make_talking_head_video("m4_framing_shift.mp4", duration=1.6)
+    wav = synthetic_media.make_audio_wav("m4_framing_shift.wav", duration=1.6)
+    kfs = [
+        {
+            "time_sec": 0.0, "scale": 1.0, "translate_x": 0.0,
+            "translate_y": 0.0, "border_radius": 0.0, "easing": "ease-out",
+        },
+        {
+            "time_sec": 0.4, "scale": 0.72, "translate_x": -0.22,
+            "translate_y": 0.0, "border_radius": 24.0, "easing": "ease-out",
+        },
+        {
+            "time_sec": 1.6, "scale": 0.72, "translate_x": -0.22,
+            "translate_y": 0.0, "border_radius": 24.0, "easing": "ease-out",
+        },
+    ]
+    tl = Timeline(
+        id="tl_m4_framing_render", width=640, height=360, fps=12, duration_sec=1.6,
+        tracks=[
+            Track(
+                id="t_video", name="video", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_video_0", kind="video", asset_id=str(vid), track_id="t_video",
+                        start_sec=0.0, duration_sec=1.6, framing_keyframes=kfs,
+                        metadata={"local_path": str(vid)},
+                    )
+                ],
+            )
+        ],
+    )
+    svc = RenderService(work_dir=str(tmp_path / "wd_m4_framing"))
+    out_mp4 = tmp_path / "m4_framed.mp4"
+    res = await svc.render(
+        tl, str(out_mp4), width=640, height=360, fps=12,
+        audio_file_path=str(wav), force_render=True,
+    )
+    assert res.success is True, res.error
+    target = Path(res.output_path or out_mp4)
+    info = probe_mp4(target)
+    assert info["video"] is not None
+    assert info.get("has_audio") is True
+    assert info.get("color_space") == "bt709"
+    assert_av_sync(info, max_drift_sec=0.15, expected_duration=1.6)
+
+    f0 = _extract_frame_rgb(target, 0.05, tmp_path / "m4_f0.png")
+    f1 = _extract_frame_rgb(target, 1.3, tmp_path / "m4_f1.png")
+
+    def _warm_centroid_x(img: Any) -> float:
+        w, h = img.size
+        xs: list[int] = []
+        for y in range(0, h, 8):
+            for x in range(0, w, 8):
+                r, g, b = img.getpixel((x, y))[:3]
+                if r > 180 and r - b > 35:
+                    xs.append(x)
+        return sum(xs) / len(xs) if xs else w / 2.0
+
+    assert _warm_centroid_x(f1) < _warm_centroid_x(f0) - 40.0
+
+
+async def test_render_framing_rounded_corners_and_legacy_empty_compat(
+    tmp_path: Path,
+    synthetic_media: SyntheticMediaFactory,
+    render_tmp_isolation: Any,
+) -> None:
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services.render import RenderService
+
+    bright_vid = synthetic_media.make_bg_video(
+        "m4_bright.mp4", duration=0.8, size=(320, 180), fps=8,
+        color="#e8e8e8", with_audio=False,
+    )
+    kfs = [
+        {
+            "time_sec": 0.0, "scale": 0.9, "translate_x": 0.0,
+            "translate_y": 0.0, "border_radius": 60.0, "easing": "linear",
+        },
+        {
+            "time_sec": 0.8, "scale": 0.9, "translate_x": 0.0,
+            "translate_y": 0.0, "border_radius": 60.0, "easing": "linear",
+        },
+    ]
+    tl = Timeline(
+        id="tl_m4_round", width=320, height=180, fps=8, duration_sec=0.8,
+        tracks=[
+            Track(
+                id="t_v", name="video", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_round", kind="video", asset_id=str(bright_vid), track_id="t_v",
+                        start_sec=0.0, duration_sec=0.8, framing_keyframes=kfs,
+                        metadata={"local_path": str(bright_vid)},
+                    )
+                ],
+            )
+        ],
+    )
+    svc = RenderService(work_dir=str(tmp_path / "wd_m4_round"))
+    out_round = tmp_path / "m4_round.mp4"
+    res = await svc.render(tl, str(out_round), width=320, height=180, fps=8, force_render=True)
+    assert res.success is True, res.error
+    img = _extract_frame_rgb(Path(res.output_path or out_round), 0.4, tmp_path / "m4_round.png")
+    center = img.getpixel((160, 90))[:3]
+    corner = img.getpixel((24, 16))[:3]
+    assert min(center) >= 150
+    assert max(corner) <= 48
+
+    legacy_vid = synthetic_media.make_bg_video(
+        "m4_legacy_bg.mp4", duration=0.6, size=(320, 180), fps=8, with_audio=False
+    )
+    legacy_tl = Timeline(
+        id="tl_m4_legacy", width=320, height=180, fps=8, duration_sec=0.6,
+        tracks=[
+            Track(
+                id="t_v", name="video", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_legacy", kind="video", asset_id=str(legacy_vid), track_id="t_v",
+                        start_sec=0.0, duration_sec=0.6,
+                        metadata={"local_path": str(legacy_vid)},
+                    )
+                ],
+            )
+        ],
+    )
+    assert legacy_tl.tracks[0].clips[0].framing_keyframes == []
+    out_legacy = tmp_path / "m4_legacy.mp4"
+    res_legacy = await svc.render(
+        legacy_tl, str(out_legacy), width=320, height=180, fps=8, force_render=True
+    )
+    assert res_legacy.success is True, res_legacy.error
+    assert probe_mp4(res_legacy.output_path or out_legacy)["video"] is not None
+
+
+def test_extract_segments_framing_fallback_and_trim_cache_key(
+    tmp_path: Path, render_tmp_isolation: Any
+) -> None:
+    from clipwright.schema.timeline import Clip, Timeline, Track
+    from clipwright.services.render import (
+        RenderService,
+        _normalize_framing_keyframes,
+        _trim_cache_key,
+    )
+
+    dummy = tmp_path / "a.mp4"
+    dummy.write_bytes(b"dummy-media")
+    kfs = [
+        {
+            "time_sec": 0.0, "scale": 0.8, "translate_x": -0.1,
+            "translate_y": 0.0, "border_radius": 12.0, "easing": "ease_in_out",
+        },
+        {
+            "time_sec": 1.0, "scale": 0.8, "translate_x": -0.1,
+            "translate_y": 0.0, "border_radius": 12.0, "easing": "ease_in_out",
+        },
+    ]
+    tl_top = Timeline(
+        id="tl_top_kf", width=640, height=360, fps=25, duration_sec=1.0,
+        tracks=[
+            Track(
+                id="t_v", name="v", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_top", kind="video", asset_id=str(dummy), track_id="t_v",
+                        start_sec=0.0, duration_sec=1.0, framing_keyframes=kfs,
+                        metadata={"local_path": str(dummy)},
+                    )
+                ],
+            )
+        ],
+    )
+    tl_meta = Timeline(
+        id="tl_meta_kf", width=640, height=360, fps=25, duration_sec=1.0,
+        tracks=[
+            Track(
+                id="t_v", name="v", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_meta", kind="video", asset_id=str(dummy), track_id="t_v",
+                        start_sec=0.0, duration_sec=1.0,
+                        metadata={"local_path": str(dummy), "framing_keyframes": kfs},
+                    )
+                ],
+            )
+        ],
+    )
+    svc = RenderService(work_dir=str(tmp_path / "wd_m4_extract"))
+    top_video = svc._extract_segments(tl_top)[0]
+    meta_video = svc._extract_segments(tl_meta)[0]
+    assert len(top_video[0]["framing_keyframes"]) == 2
+    assert len(meta_video[0]["framing_keyframes"]) == 2
+    assert meta_video[0]["framing_keyframes"][0]["time_sec"] == pytest.approx(0.0)
+
+    base = _trim_cache_key("a.mp4", 0.0, 1.0, 640, 360, framing="")
+    framed = _trim_cache_key("a.mp4", 0.0, 1.0, 640, 360, framing="digest_a")
+    framed_other = _trim_cache_key("a.mp4", 0.0, 1.0, 640, 360, framing="digest_b")
+    assert base != framed and framed != framed_other
+    assert framed == _trim_cache_key("a.mp4", 0.0, 1.0, 640, 360, framing="digest_a")
+
+    assert _normalize_framing_keyframes(None) == []
+    norm = _normalize_framing_keyframes(
+        [
+            None,
+            {"time_sec": -1.0},
+            {"time_sec": 0.25, "scale": 0, "easing": "ease_in_out"},
+            {
+                "time_sec": 0.1, "scale": 0.8, "translate_x": -0.2,
+                "border_radius": 10.0, "easing": "ease-out",
+            },
+        ]
+    )
+    assert len(norm) == 2
+    assert norm[0]["time_sec"] == pytest.approx(0.1)
+    assert norm[1]["scale"] == pytest.approx(1.0)
+    assert norm[1]["easing"] == "ease-in-out"
+
+
+def test_speech_beats_word_triggers_caption_band_and_empty_tracks() -> None:
+    from clipwright.animation.speech_beats import (
+        caption_band_from_timeline,
+        extract_speech_beats,
+        extract_speech_context,
+    )
+    from clipwright.schema.scene_graph import AnimationSceneGraph
+    from clipwright.schema.timeline import Timeline
+
+    empty = Timeline(id="empty_speech", width=640, height=360, fps=25, duration_sec=2.0, tracks=[])
+    assert extract_speech_beats(empty) == []
+    assert caption_band_from_timeline(empty)["present"] is False
+    empty_ctx = extract_speech_context(empty)
+    assert empty_ctx["speech_beat_count"] == 0
+    assert empty_ctx["caption_band"]["present"] is False
+
+    tl_empty_words = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=2.0)
+    cap_empty = _caption_clip(tl_empty_words)
+    cap_empty.metadata = {**(cap_empty.metadata or {}), "words": []}
+    assert extract_speech_beats(tl_empty_words) == []
+
+    tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=4.0)
+    cap = _caption_clip(tl)
+    cap.metadata = {
+        **(cap.metadata or {}),
+        "font_size": 44,
+        "position": "bottom",
+        "words": [
+            {"text": "第一点", "start": 0.2, "end": 0.6, "is_emphasis": False},
+            {"text": "核心重点", "start": 0.2, "end": 0.9, "is_emphasis": True},
+            {"text": "收束", "start": 1.8, "end": 2.2, "is_emphasis": False},
+        ],
+    }
+    beats = extract_speech_beats(tl)
+    assert len(beats) >= 3
+    times = [float(b["time_sec"]) for b in beats]
+    assert all(nxt > prev + 1e-9 for prev, nxt in zip(times, times[1:]))
+    for beat in beats:
+        assert {"time_sec", "trigger_sec", "text", "emphasis", "role", "action"} <= set(beat)
+        assert beat["time_sec"] == beat["trigger_sec"]
+    assert any(b["emphasis"] for b in beats)
+
+    graph = AnimationSceneGraph.model_validate(
+        {
+            "mode": "talking_head",
+            "duration_sec": 4.0,
+            "layer": "main_anim",
+            "beats": beats,
+            "nodes": [{"kind": "bullet_list", "items": ["要点一", "要点二"]}],
+        }
+    )
+    assert len(graph.beats) == len(beats)
+
+    band = caption_band_from_timeline(tl)
+    assert band["present"] is True
+    assert band["position"] == "bottom"
+    assert band["y"] > 0.5 and band["height"] > 0.0
+    assert band["y"] + band["height"] <= 1.0 + 1e-6
+    assert band["font_size"] == pytest.approx(44.0)
+    assert band["height_px"] > 44.0
+
+    speech_ctx = extract_speech_context(tl)
+    assert speech_ctx["speech_beat_count"] == len(beats)
+    assert speech_ctx["emphasis_beat_count"] >= 1
+    assert speech_ctx["caption_band"]["present"] is True
+    assert speech_ctx["caption_height_px"] > 44.0
+
+    tl_anim_words = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=4.0)
+    anim_clip = tl_anim_words.tracks[1].clips[0]
+    anim_clip.metadata = {
+        **(anim_clip.metadata or {}),
+        "words": [
+            {"text": "要点一", "start": 0.2, "end": 0.8, "is_emphasis": True},
+            {"text": "要点二", "start": 1.8, "end": 2.6},
+        ],
+    }
+    anim_beats = extract_speech_beats(tl_anim_words)
+    assert len(anim_beats) >= 2 and any(b["emphasis"] for b in anim_beats)
+
+    tl_text = make_talking_head_timeline(
+        video_path="speaker.mp4", duration_sec=2.0, caption_text="这是字幕文本回退"
+    )
+    text_beats = extract_speech_beats(tl_text)
+    assert len(text_beats) >= 1 and "字幕文本回退" in text_beats[0]["text"]
+
+    tl_top = make_talking_head_timeline(
+        video_path="speaker.mp4", duration_sec=2.0, caption_text="顶部字幕"
+    )
+    cap_top = _caption_clip(tl_top)
+    cap_top.metadata = {**(cap_top.metadata or {}), "position": "top", "font_size": 36}
+    top_band = caption_band_from_timeline(tl_top)
+    assert top_band["position"] == "top" and top_band["y"] < 0.5
+
+
+def test_autonomous_composition_prompts_guide_without_fixed_split_thresholds() -> None:
+    from clipwright.animation.prompting import build_animation_plan, compose_mg_system_prompt
+    from clipwright.prompts import (
+        ANIMATION_AUTONOMOUS_COMPOSITION_GUIDE,
+        COMPOSITION_AUTONOMY_HARNESS_GUIDE,
+        LOOP_NORMAL_SYSTEM,
+        LOOP_PLAN_ONLY_SYSTEM,
+    )
+    from clipwright.prompts.engine.animation_prompt import ANIMATION_PROMPT_BASE
+
+    guide = ANIMATION_AUTONOMOUS_COMPOSITION_GUIDE
+    assert "不写死分屏条件" in guide
+    assert "自主决定" in guide and "set_clip_framing" in guide
+    for token in ("侧栏伴随", "平滑侧移分屏", "肩部", "短时全屏"):
+        assert token in guide, token
+    assert "禁止写死" in guide and "50%" not in guide
+    assert guide in ANIMATION_PROMPT_BASE
+    assert "frame_subject_detect" in COMPOSITION_AUTONOMY_HARNESS_GUIDE
+    assert "set_clip_framing" in COMPOSITION_AUTONOMY_HARNESS_GUIDE
+    assert COMPOSITION_AUTONOMY_HARNESS_GUIDE in LOOP_NORMAL_SYSTEM
+    assert COMPOSITION_AUTONOMY_HARNESS_GUIDE in LOOP_PLAN_ONLY_SYSTEM
+
+    plan = build_animation_plan("口播要点讲解", duration_sec=3.0)
+    prompt = compose_mg_system_prompt(plan)
+    assert guide in prompt and "set_clip_framing" in prompt
+    assert "generate_mg_batch" not in prompt
+
+
+async def test_animation_agent_composition_context_injection_and_autonomous_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.schema.tool import ToolStatus
+
+    agent_src = (REPO_ROOT / "clipwright" / "agents" / "animation_agent.py").read_text(
+        encoding="utf-8"
+    )
+    assert "import cv2" not in agent_src
+    assert "import mediapipe" not in agent_src
+    assert "frame_subject_detect" in agent_src
+
+    tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=3.0)
+    cap = _caption_clip(tl)
+    cap.metadata = {
+        **(cap.metadata or {}),
+        "position": "bottom",
+        "font_size": 40,
+        "words": [
+            {"text": "要点一", "start": 0.2, "end": 0.8, "is_emphasis": True},
+            {"text": "要点二", "start": 1.6, "end": 2.3},
+        ],
+    }
+    agent = AnimationAgent()
+    calls: dict[str, Any] = {}
+
+    async def fake_call_tool(capability: str, **kwargs: Any) -> Any:
+        calls["capability"] = capability
+        calls["kwargs"] = kwargs
+        return SimpleNamespace(
+            status=ToolStatus.SUCCESS,
+            output={
+                "available": True,
+                "provider": "cv_local",
+                "subject_anchor": "left",
+                "safe_zones": {
+                    "right": {"x": 0.48, "y": 0.1, "w": 0.48, "h": 0.55},
+                    "left": {"x": 0.0, "y": 0.1, "w": 0.36, "h": 0.55},
+                },
+                "recommended_avoid_boxes": [
+                    {"x": 0.04, "y": 0.12, "w": 0.36, "h": 0.62, "label": "face"}
+                ],
+                "segments": [{"subject_anchor": "left"}],
+            },
+        )
+
+    agent.call_tool = fake_call_tool
+    comp = await agent._assemble_composition_context(tl, None, None)
+    assert calls["capability"] == "frame_subject_detect"
+    assert str(calls["kwargs"]["video_path"]).endswith("speaker.mp4")
+    assert comp["autonomous"] is True
+    assert {
+        "sidebar_companion",
+        "smooth_pan_split_screen",
+        "shoulder_floating_card",
+        "brief_fullscreen_cutout",
+    } <= set(comp["available_composition_modes"])
+    assert len(comp["beats"]) >= 2
+    assert comp["caption_band"]["y"] > 0.5 and comp["caption_band"]["height"] > 0.0
+    assert comp["subject_anchor"] == "left"
+    assert comp["safe_zones"]["right"]["w"] > 0.4
+    assert comp["recommended_avoid_boxes"]
+    assert AnimationAgent._has_meaningful_composition_context(comp) is True
+
+    agent._composition_context = comp
+    fields = agent._composition_scene_context_fields()
+    for key in (
+        "speech_beats",
+        "caption_band",
+        "subject_anchor",
+        "safe_zones",
+        "recommended_avoid_boxes",
+        "composition_context",
+    ):
+        assert key in fields
+    prompt = agent._format_composition_context_prompt(comp)
+    for token in (
+        "自主构图与口播节拍上下文",
+        "subject_anchor=left",
+        "caption_band",
+        "speech_beats",
+        "recommended_avoid_boxes",
+        "set_clip_framing",
+        "禁止写死分屏条件",
+    ):
+        assert token in prompt, token
+
+    agent_unavailable = AnimationAgent()
+    monkeypatch.setattr(
+        "clipwright.tool.capabilities.resolve", lambda _capability: None
+    )
+    comp_unavailable = await agent_unavailable._assemble_composition_context(tl, None, None)
+    assert comp_unavailable["subject_detection"]["reason"] == "capability_unavailable"
+    assert comp_unavailable["recommended_avoid_boxes"] == []
+    assert comp_unavailable["speech_beat_count"] >= 2
+    assert AnimationAgent._format_composition_context_prompt({}) == ""
+
+
+async def test_animation_agent_execute_injects_composition_context_into_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.schema.agent import AgentContext, AgentDecision, AnimationInput
+    from clipwright.schema.timeline import Clip, Timeline, Track
+
+    marker = (
+        '【逻辑动画】mg_dynamic:{"description":"口播要点展示",'
+        '"text":"要点一|要点二","style":"tech_dark"}'
+    )
+    video_path = str(tmp_path / "speaker_exec.mp4")
+    tl = Timeline(
+        id="tl_m4_agent_exec", width=640, height=360, fps=25, duration_sec=3.0,
+        tracks=[
+            Track(
+                id="t_v", name="video", kind="video", index=0,
+                clips=[
+                    Clip(
+                        id="clip_v", kind="video", asset_id=video_path, track_id="t_v",
+                        start_sec=0.0, duration_sec=3.0,
+                        metadata={"local_path": video_path, "description": marker},
+                    )
+                ],
+            ),
+            Track(
+                id="t_cap", name="caption", kind="caption", index=1,
+                clips=[
+                    Clip(
+                        id="clip_cap", kind="caption", asset_id="", track_id="t_cap",
+                        start_sec=0.0, duration_sec=3.0, text="要点一和要点二",
+                        metadata={
+                            "category": "caption",
+                            "position": "bottom",
+                            "font_size": 36,
+                            "words": [
+                                {"text": "要点一", "start": 0.2, "end": 0.8, "is_emphasis": True},
+                                {"text": "要点二", "start": 1.4, "end": 2.1},
+                            ],
+                        },
+                    )
+                ],
+            ),
+        ],
+    )
+    captured: dict[str, Any] = {}
+
+    class _FakeMG:
+        def __init__(self) -> None:
+            self.generate_count = 0
+
+        async def generate(self, **kwargs: Any) -> dict[str, Any]:
+            self.generate_count += 1
+            captured.update(kwargs)
+            return {
+                "success": True,
+                "html": "<div class='mg-anim'></div>",
+                "mg_def": make_valid_mg_v1(
+                    animation_id="m4_comp", duration_sec=3.0, width=640, height=360
+                ),
+                "method": "llm",
+                "fallback_template": None,
+                "generation_id": "gen_m4_comp",
+            }
+
+        async def generate_best(self, **kwargs: Any) -> dict[str, Any]:
+            return await self.generate(**kwargs)
+
+        def _ensure_no_background(self, mg_def: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return mg_def
+
+    fake_mg = _FakeMG()
+    calls = {"subject": 0}
+
+    async def fake_call_tool(capability: str, **kwargs: Any) -> Any:
+        assert capability == "frame_subject_detect"
+        calls["subject"] += 1
+        return SimpleNamespace(
+            status="success",
+            output={
+                "available": True,
+                "provider": "cv_local",
+                "subject_anchor": "left",
+                "safe_zones": {"right": {"x": 0.5, "y": 0.1, "w": 0.45, "h": 0.6}},
+                "recommended_avoid_boxes": [
+                    {"x": 0.04, "y": 0.12, "w": 0.36, "h": 0.62, "label": "face"}
+                ],
+                "segments": [],
+            },
+        )
+
+    class _BoomVision:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("无 image_assets 时不应实例化 VisionService")
+
+    agent = AnimationAgent()
+    agent.call_tool = fake_call_tool
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(AnimationAgent, "_resolve_style", AsyncMock(return_value={}))
+    monkeypatch.setattr(AnimationAgent, "_search_library_images", AsyncMock(return_value=[]))
+    monkeypatch.setattr(AnimationAgent, "_prefetch_mg_dynamic", _noop)
+    monkeypatch.setattr(AnimationAgent, "_prefetch_typed_mg", _noop)
+    monkeypatch.delenv("CLIPWRIGHT_ANIMATION_AGENTIC_LOOP", raising=False)
+    monkeypatch.setattr("clipwright.services.vision.VisionService", _BoomVision)
+    monkeypatch.setattr("clipwright.animation.mg.MGGenerator", lambda *a, **k: fake_mg)
+
+    ctx = AgentContext(
+        pipeline_id="p_m4_comp",
+        persona_id="",
+        category_plugin_id="",
+        topic="口播构图测试",
+        extra_params={},
+    )
+    inp = AnimationInput(context=ctx, timeline=tl)
+    out = await agent.execute(inp, ctx)
+    assert out.decision == AgentDecision.PASS
+    assert out.generated_mg_count >= 1
+    assert calls["subject"] >= 1
+
+    description = str(captured.get("description") or "")
+    assert "自主构图与口播节拍上下文（M4）" in description
+    assert "set_clip_framing" in description and "禁止写死分屏条件" in description
+    assert "要点一" in description and "要点二" in description
+    scene_ctx = captured.get("scene_context") or {}
+    assert scene_ctx.get("speech_beats")
+    assert scene_ctx.get("caption_band", {}).get("y", 0.0) > 0.5
+    assert scene_ctx.get("subject_anchor") == "left"
+    assert scene_ctx.get("recommended_avoid_boxes")
+    assert scene_ctx.get("safe_zones")
+
+
+def test_context_loader_injects_composition_context_for_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipwright.services import context_loader, task_blackboard
+
+    monkeypatch.setattr(task_blackboard, "get", lambda _task_id: None)
+    empty_task = SimpleNamespace(id="task_m4_empty", request=SimpleNamespace(topic="", extra={}))
+    assert context_loader._composition_context_digest(empty_task, None) == ("", None)
+
+    tl = make_talking_head_timeline(video_path="speaker.mp4", duration_sec=3.0)
+    cap = _caption_clip(tl)
+    cap.metadata = {
+        **(cap.metadata or {}),
+        "font_size": 42,
+        "position": "bottom",
+        "words": [
+            {"text": "第一要点", "start": 0.2, "end": 0.8, "is_emphasis": True},
+            {"text": "第二要点", "start": 1.5, "end": 2.2},
+        ],
+    }
+    task = SimpleNamespace(
+        id="task_m4_composition",
+        request=SimpleNamespace(
+            topic="口播自主构图",
+            extra={
+                "workspace_root": str(tmp_path),
+                "timeline": tl.model_dump(mode="json"),
+                "subject_detection": {
+                    "available": True,
+                    "provider": "cv_local",
+                    "subject_anchor": "left",
+                    "safe_zones": {"right": {"x": 0.48, "y": 0.1, "w": 0.48, "h": 0.55}},
+                    "recommended_avoid_boxes": [
+                        {"x": 0.04, "y": 0.12, "w": 0.36, "h": 0.62, "label": "face"}
+                    ],
+                },
+            },
+        ),
+        plan=None,
+    )
+    loaded = context_loader.load(task)
+    text = loaded["text"]
+    assert "## 口播节拍与自主构图上下文（M4）" in text
+    assert "caption_band" in text and "speech_beats" in text
+    assert "subject_anchor=left" in text
+    assert "recommended_avoid_boxes" in text
+    assert "set_clip_framing" in text and "禁止写死分屏条件" in text
+    src = next(s for s in loaded["sources"] if s["name"] == "composition_context")
+    assert src["speech_beats"] >= 2
+    assert src["caption_band"] is True
+    assert src["subject_available"] is True
+
