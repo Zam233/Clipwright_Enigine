@@ -1087,10 +1087,16 @@ async def test_b013_capture_preview_frames_scaling_viewport_and_json_resilience(
     captured: dict = {}
 
     def fake_capture(html_path, times, out_dir=None, background="#111111", width=None, height=None):
+        from PIL import Image
         captured["times"] = list(times)
         captured["width"] = width
         captured["height"] = height
-        return [tmp_path / "f0.png"]
+        result = []
+        for idx, _t in enumerate(times):
+            frame = tmp_path / f"f0_{idx}.png"
+            Image.new("RGBA", (16, 16), (20, 40, 60, 255)).save(frame)
+            result.append(frame)
+        return result
 
     monkeypatch.setattr(frames_mod, "capture_frames", fake_capture)
     res = await agent_tool_impl.capture_preview_frames(
@@ -1366,8 +1372,14 @@ async def test_b013_capture_preview_frames_parses_data_duration_after_large_styl
     captured: dict = {}
 
     def fake_capture(html_path, times, out_dir=None, background="#111111", width=None, height=None):
+        from PIL import Image
         captured["times"] = list(times)
-        return [tmp_path / "f0.png"]
+        result = []
+        for idx, _t in enumerate(times):
+            frame = tmp_path / f"large_style_{idx}.png"
+            Image.new("RGBA", (16, 16), (20, 40, 60, 255)).save(frame)
+            result.append(frame)
+        return result
 
     monkeypatch.setattr(frames_mod, "capture_frames", fake_capture)
     res = await agent_tool_impl.capture_preview_frames(
