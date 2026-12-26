@@ -1345,20 +1345,46 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 f"height_px={band.get('height_px')}（动效与人物构图不得遮挡）"
             )
         beats = comp.get("beats") or []
+        beats_per_sec = comp.get("beats_per_sec", 0.0)
+        if isinstance(active, dict) and active:
+            try:
+                clip_start = float(active.get("timeline_start_sec"))
+                clip_end = float(active.get("timeline_end_sec"))
+            except (TypeError, ValueError):
+                clip_start = clip_end = None
+            if clip_start is not None and clip_end is not None and clip_end > clip_start:
+                local_beats: list[dict[str, Any]] = []
+                for beat in beats:
+                    if not isinstance(beat, dict):
+                        continue
+                    try:
+                        trig = float(beat.get("trigger_sec", beat.get("time_sec", 0.0)))
+                    except (TypeError, ValueError):
+                        continue
+                    if trig < clip_start - 1e-6 or trig > clip_end + 1e-6:
+                        continue
+                    item = dict(beat)
+                    local_trig = round(max(0.0, trig - clip_start), 6)
+                    item["trigger_sec"] = local_trig
+                    item["time_sec"] = local_trig
+                    item["at_sec"] = local_trig
+                    local_beats.append(item)
+                beats = local_beats
+                beats_per_sec = round(len(beats) / max(clip_end - clip_start, 1e-6), 3)
         if beats:
-            emphasis_n = int(
-                comp.get("emphasis_beat_count")
-                if comp.get("emphasis_beat_count") is not None
-                else sum(1 for b in beats if b.get("emphasis"))
-            )
+            emphasis_n = sum(1 for b in beats if isinstance(b, dict) and b.get("emphasis"))
             lines.append(
                 f"- 口播词级节拍 speech_beats: 共 {len(beats)} 个，强调 {emphasis_n} 个，"
-                f"密度 {comp.get('beats_per_sec', 0.0)}/s"
+                f"密度 {beats_per_sec}/s"
             )
             for beat in beats[:12]:
+                if not isinstance(beat, dict):
+                    continue
                 mark = "强调" if beat.get("emphasis") else "常规"
+                beat_id = str(beat.get("id") or "").strip()
+                id_note = f" id={beat_id}" if beat_id else ""
                 lines.append(
-                    f"  - [{beat.get('trigger_sec', beat.get('time_sec', 0.0))}s] "
+                    f"  - [{beat.get('trigger_sec', beat.get('time_sec', 0.0))}s]{id_note} "
                     f"({mark}) {str(beat.get('text') or '')[:40]}"
                 )
         lines.append(
