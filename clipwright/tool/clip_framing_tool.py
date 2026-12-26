@@ -7,14 +7,18 @@
 
 关键帧字段契约（与前端 ``FramingKeyframe`` 一致，保持纯 ``list[dict]``）：
 ``time_sec``（相对 clip 起点秒）、``scale``、``translate_x``、``translate_y``、
-``border_radius``、``easing``，可选 ``crop_rect``（归一化 x/y/w/h）与 ``crop_zoom``。
+``border_radius``、``easing``，可选 ``crop_rect``（归一化 x/y/w/h）。
+
+真实主 Agent 通常不持有内存中的 timeline：传入 ``task_id`` 时工具从
+``task_blackboard`` 读取当前 ``timeline``/``final_timeline``，修改 clip.framing_keyframes
+后以 CAS 语义写回；单元/E2E 仍可显式传 ``timeline`` dict（不传 ``task_id``）。
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
-from pathlib import Path
 from typing import Any
 
 from clipwright.animation.mg.validator import VALID_EASINGS, normalize_easing
@@ -32,7 +36,6 @@ ALLOWED_KEYFRAME_KEYS: frozenset[str] = frozenset(
         "border_radius",
         "easing",
         "crop_rect",
-        "crop_zoom",
     }
 )
 _CROP_KEYS: frozenset[str] = frozenset({"x", "y", "w", "h"})
@@ -194,13 +197,6 @@ def _normalize_keyframes(
             if err or crop is None:
                 return None, err
             normalized["crop_rect"] = crop
-        if "crop_zoom" in item and item.get("crop_zoom") is not None:
-            zoom = _as_finite_number(item.get("crop_zoom"))
-            if zoom is None:
-                return None, f"keyframe[{idx}].crop_zoom 必须是有限数值"
-            if zoom <= 0.0:
-                return None, f"keyframe[{idx}].crop_zoom 必须 > 0，收到 {zoom}"
-            normalized["crop_zoom"] = float(zoom)
         out.append(normalized)
 
     # 稳定按时间排序（同一时间保持原始输入顺序）
@@ -219,13 +215,11 @@ def _coerce_timeline(raw: Any) -> dict[str, Any] | None:
             return None
     if isinstance(raw, str):
         text = raw.strip()
-        if not text:
+        # 只接受内联 JSON 对象；绝不按本地文件路径读取（避免任意文件读取/路径探测）
+        if not text.startswith("{"):
             return None
         try:
-            if Path(text).is_file():
-                raw = json.loads(Path(text).read_text(encoding="utf-8"))
-            else:
-                raw = json.loads(text)
+            raw = json.loads(text)
         except (OSError, json.JSONDecodeError, ValueError):
             return None
     return raw if isinstance(raw, dict) else None
@@ -271,6 +265,37 @@ def _find_clip(
     return None, None, None
 
 
+def _load_board_timelines(
+    task_id: str,
+) -> tuple[int, list[tuple[str, dict[str, Any]]], str]:
+    """从 task_blackboard 读取内联 timeline/final_timeline 候选（深拷贝，不读本地文件指针）。
+
+    返回 ``(revision, [(key, timeline_dict), ...], error)``。
+    """
+    from clipwright.services import task_blackboard as bb
+
+    tid = str(task_id or "").strip()
+    if not tid:
+        return 0, [], "缺少 task_id"
+    snapshot, rev = bb.snapshot_with_revision(tid, ("final_timeline", "timeline"))
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    pointer_keys: list[str] = []
+    for key in ("final_timeline", "timeline"):
+        raw = snapshot.get(key)
+        if isinstance(raw, dict) and isinstance(raw.get("tracks"), list):
+            candidates.append((key, copy.deepcopy(raw)))
+        elif isinstance(raw, dict) and str(raw.get("path") or "").strip():
+            pointer_keys.append(key)
+    if not candidates:
+        if pointer_keys:
+            return rev, [], (
+                f"任务 {tid} 黑板里的 {','.join(pointer_keys)} 是本地文件指针；"
+                "set_clip_framing 不接受文件路径读取，请先将内联 timeline 写入黑板"
+            )
+        return rev, [], f"任务 {tid} 黑板里没有 timeline/final_timeline（先跑 edit）"
+    return rev, candidates, ""
+
+
 class SetClipFramingTool(BaseTool):
     """校验并设置 video clip 的 framing_keyframes（capability=set_clip_framing）。"""
 
@@ -284,6 +309,7 @@ class SetClipFramingTool(BaseTool):
     description = (
         "校验并设置 video clip 的自主构图运镜关键帧 framing_keyframes（缩放 scale、"
         "归一化平移 translate_x/translate_y、圆角 border_radius、crop_rect、easing）。"
+        "真实任务传 task_id 即可从 task_blackboard 读取并写回当前时间线；"
         "不写死任何分屏条件：由调用方根据 frame_subject_detect 的 safe_zones / "
         "recommended_avoid_boxes、口播要点密度、字幕带高度与视觉风格，自主决定是侧栏伴随、"
         "人物平滑侧移分屏、肩部浮窗还是短时全屏动画切出。"
@@ -296,13 +322,20 @@ class SetClipFramingTool(BaseTool):
                 "type": "array",
                 "description": (
                     "运镜关键帧数组；每项 {time_sec, scale, translate_x, translate_y, "
-                    "border_radius, easing, crop_rect?, crop_zoom?}"
+                    "border_radius, easing, crop_rect?}；必填（清空请显式传 []）"
                 ),
                 "items": {"type": "object"},
             },
+            "task_id": {
+                "type": "string",
+                "description": (
+                    "任务 ID；未显式传 timeline 时从 task_blackboard 读取当前 "
+                    "timeline/final_timeline 并在修改后写回"
+                ),
+            },
             "timeline": {
                 "type": "object",
-                "description": "当前时间线（dict 或 Timeline 模型）；用于定位 clip 及其时长",
+                "description": "显式时间线（dict/Timeline 模型；单元测试/无黑板场景可选）",
             },
             "dry_run": {"type": "boolean", "description": "仅校验并返回标准化结果，不写回"},
         },
@@ -314,6 +347,7 @@ class SetClipFramingTool(BaseTool):
         clip_id: str = "",
         framing_keyframes: list[dict[str, Any]] | None = None,
         timeline: Any = None,
+        task_id: str = "",
         dry_run: bool = False,
         **kwargs: Any,
     ) -> ToolExecResult:
@@ -321,30 +355,99 @@ class SetClipFramingTool(BaseTool):
             cid = str(clip_id or "").strip()
             if not cid:
                 return self._error("缺少 clip_id")
-            clip_ref, clip_dict, clip_duration = _find_clip(timeline, cid)
-            if clip_ref is None or clip_dict is None:
-                if timeline is None:
-                    msg = f"缺少 timeline，无法定位 clip_id={cid!r}"
-                else:
-                    msg = f"未找到 clip_id={cid!r}（时间线中不存在）"
-                return self._error(msg, clip_id=cid)
+            if framing_keyframes is None:
+                return self._error(
+                    "framing_keyframes 不能为空或 null；清空运镜请显式传 []", clip_id=cid
+                )
+            tid = str(task_id or "").strip()
 
+            # ① 显式 timeline（单元/E2E 兼容路径）：保持原有就地修改语义
+            if timeline is not None:
+                clip_ref, clip_dict, clip_duration = _find_clip(timeline, cid)
+                if clip_ref is None or clip_dict is None:
+                    return self._error(
+                        f"未找到 clip_id={cid!r}（时间线中不存在或 timeline 非法）",
+                        clip_id=cid,
+                    )
+                normalized, err = _normalize_keyframes(
+                    framing_keyframes, clip_duration=clip_duration
+                )
+                if err or normalized is None:
+                    return self._error(err or "framing_keyframes 校验失败", clip_id=cid)
+                if not dry_run:
+                    if hasattr(clip_ref, "framing_keyframes"):
+                        try:
+                            clip_ref.framing_keyframes = [dict(item) for item in normalized]
+                        except Exception:  # noqa: BLE001 — 模型不可写时不阻断返回
+                            pass
+                    elif isinstance(clip_ref, dict):
+                        clip_ref["framing_keyframes"] = [dict(item) for item in normalized]
+                return ToolExecResult(
+                    status=ToolStatus.SUCCESS,
+                    tool_name=self.name,
+                    output={
+                        "success": True,
+                        "clip_id": cid,
+                        "framing_keyframes": normalized,
+                        "count": len(normalized),
+                        "duration_sec": clip_duration,
+                        "dry_run": bool(dry_run),
+                        "task_id": tid or None,
+                        "timeline_source": "explicit",
+                        "written": not bool(dry_run),
+                    },
+                )
+
+            # ② 无显式 timeline：真实任务从 task_blackboard 读取并 CAS 写回
+            if not tid:
+                return self._error(
+                    "缺少 timeline 或 task_id：真实任务请传 task_id 从黑板读取时间线",
+                    clip_id=cid,
+                )
+            try:
+                rev, candidates, board_err = _load_board_timelines(tid)
+            except Exception as exc:  # noqa: BLE001
+                return self._error(f"读取任务黑板失败: {exc}", clip_id=cid)
+            if board_err or not candidates:
+                return self._error(board_err or f"任务 {tid} 黑板里没有 timeline", clip_id=cid)
+
+            matches: list[tuple[str, dict[str, Any], dict[str, Any], float | None]] = []
+            for key, data in candidates:
+                _ref, clip_dict, dur = _find_clip(data, cid)
+                if clip_dict is not None:
+                    matches.append((key, data, clip_dict, dur))
+            if not matches:
+                return self._error(f"未找到 clip_id={cid!r}（黑板时间线中不存在）", clip_id=cid)
+
+            clip_duration = matches[0][3]
             normalized, err = _normalize_keyframes(
                 framing_keyframes, clip_duration=clip_duration
             )
             if err or normalized is None:
                 return self._error(err or "framing_keyframes 校验失败", clip_id=cid)
 
+            updates: dict[str, dict[str, Any]] = {}
+            for key, data, clip_dict, _dur in matches:
+                clip_dict["framing_keyframes"] = [dict(item) for item in normalized]
+                updates[key] = data
+
+            new_rev = rev
+            written_keys = list(updates.keys()) if dry_run else []
             if not dry_run:
-                if hasattr(clip_ref, "framing_keyframes"):
-                    try:
-                        clip_ref.framing_keyframes = [
-                            dict(item) for item in normalized
-                        ]
-                    except Exception:  # noqa: BLE001 — 模型不可写时不阻断返回
-                        pass
-                elif isinstance(clip_ref, dict):
-                    clip_ref["framing_keyframes"] = [dict(item) for item in normalized]
+                from clipwright.services import task_blackboard as bb
+
+                try:
+                    ok, new_rev, written = bb.commit(
+                        tid, updates, by="animation", expect_revision=rev
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return self._error(f"写回任务黑板失败: {exc}", clip_id=cid)
+                if not ok:
+                    return self._error(
+                        f"时间线版本已变化（CAS 冲突，当前 revision={new_rev}），请重读时间线后重试",
+                        clip_id=cid,
+                    )
+                written_keys = list(written)
 
             return ToolExecResult(
                 status=ToolStatus.SUCCESS,
@@ -356,6 +459,11 @@ class SetClipFramingTool(BaseTool):
                     "count": len(normalized),
                     "duration_sec": clip_duration,
                     "dry_run": bool(dry_run),
+                    "task_id": tid,
+                    "revision": new_rev,
+                    "timeline_keys": written_keys,
+                    "timeline_source": "task_blackboard",
+                    "written": not bool(dry_run),
                 },
             )
         except Exception as exc:  # noqa: BLE001 — 工具永不向调用方抛异常
