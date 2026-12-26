@@ -85,14 +85,18 @@ def _font(size):
     return ImageFont.load_default(size=size)
 
 
+@lru_cache(maxsize=16384)
+def _advance(ch, size):
+    return max(_font(size).getlength(ch), size if ord(ch) > 255 else 0)
+
+
 def _fit(text, width, height, maximum, wrap=True):
     # Leave room for browser shaping/kerning differences. Never discard overflow text.
     for size in range(min(maximum, int(height / 1.3)), 5, -2):
-        font = _font(size)
         lines = ['']
         used = 0
         for ch in text:
-            advance = max(font.getlength(ch), size if ord(ch) > 255 else 0)
+            advance = _advance(ch, size)
             if advance > width * .95:
                 break
             if ch == '\n' or used + advance > width * .95:
@@ -129,7 +133,8 @@ def _curve(recipe, p):
 
 def _motion(node, duration, beat, delay, inherited):
     enter = node.enter or inherited or MotionPreset(preset='ease_out_expo')
-    start = min(duration*.9, delay + (beat.trigger_sec if beat else 0))
+    # Respect late in-range cues; reserve only a final frame for out-of-range triggers.
+    start = min(duration - min(duration*.1, 1/30), delay + (beat.trigger_sec if beat else 0))
     end = duration
     if beat and beat.exit_sec is not None:
         end = min(end, max(start + (end-start)*.1, beat.exit_sec))
@@ -140,8 +145,9 @@ def _motion(node, duration, beat, delay, inherited):
     frames = {}
 
     def phase(recipe, begin, length, reverse=False, pulse=False):
-        for i in range(25):
-            p = i/24
+        samples = min(240, max(24, math.ceil(length*60)))
+        for i in range(samples+1):
+            p = i/samples
             v = _curve(recipe, 1-p if reverse else p)
             # Reserve headroom for overshoot within the assigned cell.
             f = {'opacity': min(1, max(0, v)), 'scale': .86 + .10*min(1.4, v)}
@@ -162,7 +168,7 @@ def _motion(node, duration, beat, delay, inherited):
     return [dict(time=t, **f) for t, f in sorted(frames.items()) if t <= duration], start, span
 
 
-def _component(node, rect, duration, start, span, align, _width, _height):
+def _component(node, rect, duration, start, span, align, canvas_width, canvas_height):
     x, y, w, h = rect
     output = []
     accent = '#52d9ff'
@@ -193,7 +199,7 @@ def _component(node, rect, duration, start, span, align, _width, _height):
     elif kind == 'kpi_counter':
         digits = node.decimals
         if digits is None:
-            digits = max(len(str(v).partition('.')[2].rstrip('0')) for v in (node.from_val, node.to_val))
+            digits = min(10, max(len(f'{v:.10f}'.partition('.')[2].rstrip('0')) for v in (node.from_val, node.to_val)))
         sample = max((f'{v:.{digits}f}' for v in (node.from_val, node.to_val)), key=len)
         _, size, block = _fit(node.prefix+sample+node.suffix, w, h, 112, False)
         add('counter', (0, (h-block)//2, w, block), lambda p: {'progress': p},
@@ -229,7 +235,7 @@ def _component(node, rect, duration, start, span, align, _width, _height):
         text(f'“{node.quote}”' + ('\n— '+node.author if node.author else ''), whole)
     elif kind == 'annotation_pointer':
         tx, ty = node.target
-        a, b = max(.05*w, min(.95*w, tx*_width-x)), max(.05*h, min(.95*h, ty*_height-y))
+        a, b = max(.05*w, min(.95*w, tx*canvas_width-x)), max(.05*h, min(.95*h, ty*canvas_height-y))
         top = 0 if b >= h/2 else h*.65
         text(node.label, (0, top, w, h*.35))
         origin = h*.35 if top == 0 else h*.65
@@ -246,7 +252,14 @@ class LayoutSolver:
         duration = graph.duration_sec
         elements = []
         beats = {b.id: b for b in graph.beats if b.id}
-        sequential = iter(graph.beats)
+        def references(nodes):
+            for node in nodes:
+                if node.beat_id:
+                    yield node.beat_id
+                yield from references(node.children)
+
+        reserved = set(references(graph.nodes))
+        sequential = iter(b for b in graph.beats if b.id not in reserved)
 
         def layout(parent, area, delay=0, recipe=None, beat=None):
             x, y, w, h = area
@@ -267,14 +280,20 @@ class LayoutSolver:
                 if node.children:
                     layout(node, box, offset, node.enter or recipe, trigger)
                     continue
-                frames, start, span = _motion(node, duration, trigger or next(sequential, None), offset, recipe)
+                cue = trigger or next(sequential, None)
+                motion_node = node.model_copy(update={
+                    'exit': node.exit or parent.exit,
+                    'emphasis': node.emphasis or parent.emphasis,
+                })
+                frames, start, span = _motion(motion_node, duration, cue, offset, recipe)
                 align = parent.align if parent.align != 'stretch' else 'center'
                 children = _component(node, box, duration, start, span, align, width, height)
                 elements.append(dict(type='group', id=node.id or f'component_{len(elements)}',
                                      x=box[0], y=box[1], width=cw, height=ch, children=children, keyframes=frames))
 
         layout(SceneNode(kind='vstack', children=graph.nodes), _safe_area(graph, width, height))
-        digest = hashlib.sha256(graph.model_dump_json().encode()).hexdigest()[:16]
+        identity = f'{width}x{height}:{graph.model_dump_json()}'
+        digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
         bg = graph.background
         background = {'transparent': 'transparent', 'procedural_grid': 'repeating-linear-gradient(90deg,#18243a 0 1px,transparent 1px 40px),repeating-linear-gradient(#18243a 0 1px,#101828 1px 40px)',
                       'paper_grain': 'radial-gradient(#d9d2c8 1px,transparent 1px) 0 0/5px 5px #faf5eb'}.get(bg.mode, bg.value)
