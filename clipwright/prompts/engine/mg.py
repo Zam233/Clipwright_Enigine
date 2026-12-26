@@ -370,3 +370,16 @@ MG_CRITIQUE_CHECK_ITEMS = '\n## 评审检查项（必须逐项检查）\n- 构�
 MG_CRITIQUE_IMAGE_MATCH_CHECK = '\n## 图片语义匹配检查（动画包含 image 元素时必须检查）\n- 逐张核对 image 元素的 src 与场景标题/关键词/动画需求的语义匹配度；图片必须与场景语义一致（如「石墨烯」场景配卫星图标即错配）。\n- 图片与场景语义不匹配属于严重问题：score 应低于阈值，并在 issues/suggestions 中明确要求——更换为语义匹配的图片，或移除全部 image 元素回退为纯矢量动画。\n'
 MG_CRITIQUE_REPAIR_IMAGE_GUIDANCE = '\n\n## 图片修复指引\n若评审指出图片语义不匹配：优先更换 image 元素的 src 为语义匹配的图片（从可用图片中选择）；若没有可替换的匹配图片，则移除全部 image 元素，回退为纯矢量动画。其余元素与编排约束保持不变。'
 MG_VISUAL_RUBRIC = '你是短视频动效（Motion Graphics）质检员。图是该动画在时间轴上的若干关键帧截图\n（按顺序给出，背景透明处以 checkerboard/黑底呈现）。请只依据**画面本身**评分。\n\n评分维度（各 20 分，总分 100）：\n1. 可读性：文字是否清晰、字号是否足够、是否被其他元素压住或与背景对比过低\n2. 视觉层级：主体是否突出，陪衬元素是否克制（同屏同时可见元素建议 ≤ 5 个）\n3. 构图与安全区：是否预留留白（建议 ≥15%），元素是否贴边/越界/相互重叠；卡片标签是否居中、箭头是否有头、多行是否共用 y、是否重复文本\n4. 一致性：配色与字体是否统一（不应出现多个相近却不同的主色），风格是否与给定期望一致\n5. 完成度：是否存在空帧、元素残缺、明显错位、占位符/乱码残留\n\n只输出 JSON（不要 markdown 代码块、不要额外解释）：\n{"score": <0-100 整数>, "issues": [{"severity": "high|medium|low", "detail": "<具体到画面位置>"}],\n "suggestions": ["<可执行的修改建议>"], "summary": "<一句话结论>"}\n没有任何问题时 issues 为空数组且 score >= 80。'
+
+
+MG_SCENE_GRAPH_OUTPUT = """
+
+## 语义场景图输出协议
+优先返回单个 JSON 对象 {"scene_graph":{"mode":"overlay","duration_sec":4,"region":"center_hero","nodes":[{"kind":"kinetic_headline","title":"真实标题"}]}}。
+返回场景图时不要同时返回 elements 或像素坐标。模式和时长由宿主决定；layer 可为 bg_anim、main_anim、accent_anim。
+region 可为 center_hero、top_banner、lower_third、left_panel、right_panel、split_left、split_right、upper_left、upper_right，或 0..1 的 {x,y,w,h}。
+容器 vstack、hstack、grid、group 用 children，可配 gap、padding、columns、align、stagger_ms。
+组件及内容字段：kinetic_headline/title，kpi_counter/from_val+to_val+prefix+suffix，bar_chart/bars([{label,value}])，progress_ring/label+value(0..1)，comparison_cards/left+right，flow_steps/steps，quote_callout/quote+author，bullet_list/items，annotation_pointer/label+target([x,y])，media_frame/src。
+节点可用 beat_id 引用已给出的口播节拍 ID；也可声明 beats([{id,trigger_sec,hold_sec,exit_sec}])。enter、emphasis、exit 接收 {preset,duration_sec}，preset 可为 spring、ease_out_expo、overshoot、clip_wipe、path_draw、type_reveal。
+字幕及人物避让由宿主合并到场景图。场景图组件不足以准确表达任务时，仍可返回前述 MGDef。
+"""
