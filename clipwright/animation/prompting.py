@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from clipwright.prompts.engine.animation_prompt import (
+    ANIMATION_AUTONOMOUS_COMPOSITION_GUIDE,
     ANIMATION_CONTINUITY_CHECK_ITEMS,
     ANIMATION_EXAMPLE,
     ANIMATION_MOTION_CONTRACT,
@@ -232,6 +233,7 @@ def compose_mg_system_prompt(
     body = "\n\n".join([
         ANIMATION_PROMPT_CORE, ANIMATION_SCHEMA_CONTRACT, ANIMATION_MOTION_CONTRACT,
         skill_block, brief_block, plan_block, rules, style, caps,
+        ANIMATION_AUTONOMOUS_COMPOSITION_GUIDE,
         ANIMATION_SELF_CHECK, ANIMATION_EXAMPLE,
     ])
     return body + MG_ORCHESTRATION_CONSTRAINTS + MG_STRICT_JSON_OUTPUT
