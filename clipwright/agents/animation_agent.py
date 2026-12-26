@@ -3699,6 +3699,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
             _comp_fields = self._composition_scene_context_fields(vid_clip)
             if _comp_fields:
                 scene_context.update(_comp_fields)
+            _bg_ctx = await self._clip_background_context(vid_clip, duration)
+            if _bg_ctx:
+                scene_context.update(_bg_ctx)
             _comp_prompt = self._format_composition_context_prompt(
                 getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(vid_clip, "id", "") or "")
             )
@@ -3754,6 +3757,31 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 )
                 return True
             clip_dur = min(mg_dur, window_dur)
+            _reviewed_visual: dict[str, Any] | None = None
+            _reviewed_findings: list[dict[str, Any]] = []
+            if self._visual_gate_enabled():
+                reviewed = await self._generate_mg_via_agentic(
+                    description=text_content, text_content=text_content,
+                    persona_style=effective_persona_style, scene_context=scene_context,
+                    category_context=getattr(self, "_mg_category_context", {}) or {},
+                    vision_prompt=getattr(self, "_vision_prompt", "") or "",
+                    web_context=web_context, duration_s=duration,
+                    seed_mg={
+                        "success": True, "mg_def": result.mg_def,
+                        "html": result.html,
+                        "params": (result.raw or {}).get("params") or {},
+                    },
+                )
+                if reviewed.get("mg_def"):
+                    result.mg_def = reviewed["mg_def"]
+                    result.html = str(reviewed.get("html") or result.html or "")
+                    if isinstance(reviewed.get("motion"), dict):
+                        result.motion = reviewed["motion"]
+                    _reviewed_visual = reviewed.get("visual_review")
+                    _reviewed_findings = list(reviewed.get("visual_findings") or [])
+                    if reviewed.get("success") is False:
+                        self._last_typed_error = str(reviewed.get("error") or "visual_review_failed")
+                        return False
             anim_clip = Clip(
                 id=_uid("tmg"),
                 kind=ClipKind.ANIMATION,
@@ -3776,6 +3804,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                     "type_issues": result.issues[:6],
                     # 可读性硬门禁的自动修复记录（补了哪些 text_shadow）
                     "readability_fix": getattr(result, "readability_fix", []) or [],
+                    "visual_review": _reviewed_visual,
+                    "visual_findings": _reviewed_findings,
+                    "visual_status": (_reviewed_visual or {}).get("status"),
                     "persona_fingerprint": effective_persona_style.get("persona_fingerprint"),
                     "persona_source": effective_persona_style.get("persona_source"),
                     "position": "center",
