@@ -1,4 +1,6 @@
 """Regression coverage for production gates missed by the milestone fixtures."""
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -55,3 +57,274 @@ async def test_quality_accepts_native_animation_as_visual_content():
         context=context, timeline=timeline, constraints={"quality_depth": "basic"},
     ), context)
     assert output.passed, output.issues
+
+
+@pytest.mark.asyncio
+async def test_stage_inputs_animation_accepts_storyboard_and_merges_anchor_away():
+    from clipwright.services import stage_inputs, stage_merge
+
+    ctx = make_context(width=640, height=360)
+    ctx.category_plugin_id = "talking_head"
+    skeleton = {"scenes": [
+        {"title": "开场", "description": "【动画】要点", "duration_sec": 2.0,
+         "transition_intent": {"type": "wipe_left"}},
+        {"title": "结尾", "description": "收束", "duration_sec": 1.5},
+    ]}
+    assert stage_inputs.validate("animation", {"script_skeleton": skeleton}, {}) == []
+    timeline = stage_inputs._synthetic_animation_timeline(
+        {"script_skeleton": skeleton}, ctx, {"width": 640, "height": 360}, {},
+    )
+    assert timeline.duration_sec == pytest.approx(3.5)
+    anchors = [t for t in timeline.tracks if (t.metadata or {}).get("storyboard_anchor")]
+    assert len(anchors) == 1 and anchors[0].clips[0].metadata["description"] == "【动画】要点"
+    merged = stage_merge._merge_timeline_tracks(
+        "animation", {"tracks": []}, timeline.model_dump(mode="json"),
+    )
+    assert not [t for t in merged["tracks"] if (t.get("metadata") or {}).get("storyboard_anchor")]
+
+    existing = {"tracks": [{"id": "v", "kind": "video", "index": 0, "clips": [{
+        "id": "v1", "kind": "video", "track_id": "v", "start_sec": 0, "duration_sec": 2,
+        "framing_keyframes": [], "metadata": {"source": "keep"},
+    }]}]}
+    incoming = {"tracks": [{"id": "v_new", "kind": "video", "index": 0, "clips": [{
+        "id": "v1", "kind": "video", "track_id": "v", "start_sec": 0, "duration_sec": 2,
+        "framing_keyframes": [{"time_sec": 0, "scale": 0.8}], "metadata": {},
+    }]}]}
+    framed = stage_merge._merge_timeline_tracks("animation", existing, incoming)
+    assert framed["tracks"][0]["clips"][0]["metadata"]["source"] == "keep"
+    assert framed["tracks"][0]["clips"][0]["framing_keyframes"][0]["scale"] == 0.8
+
+
+def test_kernel_animation_gate_detects_unplayable_animation_only_when_required():
+    from clipwright.services.agent_kernel import _animation_gate_missing
+
+    request = SimpleNamespace(category_plugin_id="explainer_animation")
+    task = SimpleNamespace(id="task_anim_gate", request=request)
+    timeline = Timeline(id="t", duration_sec=2, metadata={"mode": "full_animation"}, tracks=[
+        Track(id="a", kind=ClipKind.ANIMATION, index=0, clips=[
+            Clip(id="bad", kind=ClipKind.ANIMATION, track_id="a", asset_id="",
+                 start_sec=0, duration_sec=2, metadata={}),
+        ]),
+    ])
+    board = {"final_timeline": timeline.model_dump(mode="json")}
+    assert _animation_gate_missing(task, board) is True
+    timeline.tracks[0].clips[0].metadata = {"mg_def": {"elements": [{"type": "text"}]}}
+    board["final_timeline"] = timeline.model_dump(mode="json")
+    assert _animation_gate_missing(task, board) is False
+    assert _animation_gate_missing(SimpleNamespace(request=SimpleNamespace(category_plugin_id="vlog")),
+                                  {"final_timeline": {"tracks": []}}) is False
+
+
+def test_speech_timing_timebase_and_subtitle_config_layout():
+    from clipwright.animation.speech_beats import caption_band_from_timeline, extract_speech_beats
+    from clipwright.schema.subtitle import SubtitleProductionConfig
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
+
+    cap_clip = Clip(
+        id="cap", kind=ClipKind.CAPTION, track_id="c", asset_id="",
+        start_sec=1.0, duration_sec=4.0,
+        text="Hello world", metadata={
+            "words_timebase": "timeline",
+            "words": [{"text": "Hello", "start": 1.5, "end": 1.8},
+                      {"text": "world", "start": 2.6, "end": 3.0}],
+        },
+    )
+    tl = Timeline(
+        id="speech_cfg", width=1920, height=1080, fps=30, duration_sec=5,
+        subtitle_config=SubtitleProductionConfig(
+            enabled=True, position="top", offset_y_px=40, font_size=60,
+            bilingual_lang="en", max_chars_per_line=10,
+        ),
+        tracks=[Track(id="c", kind=ClipKind.CAPTION, index=0, clips=[cap_clip])],
+    )
+    beats = extract_speech_beats(tl)
+    assert [b["trigger_sec"] for b in beats] == [1.5, 2.6]
+    band = caption_band_from_timeline(tl)
+    assert band["position"] == "top" and band["y"] < 0.5
+
+    cap_clip.metadata = {
+        "words": [{"text": "Hello", "start": 0.5, "end": 0.8},
+                  {"text": "world", "start": 1.6, "end": 2.0}],
+    }
+    cap_clip.start_sec = 1.0
+    rel_beats = extract_speech_beats(tl)
+    assert [b["trigger_sec"] for b in rel_beats] == [1.5, 2.6]
+    tl.subtitle_config = tl.subtitle_config.model_copy(update={"enabled": False})
+    assert caption_band_from_timeline(tl)["present"] is False
+
+
+def test_subject_cache_requires_current_media_and_runtime_config(tmp_path: Path, monkeypatch):
+    from clipwright.services import context_loader, provider_sources
+    from clipwright.providers.subject_base import (
+        SubjectDetectorProvider, SubjectDetectorRegistry, FrameSubjectObservation,
+    )
+
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(b"video")
+    stat = media.stat()
+    cache_dir = tmp_path / ".clipwright_cache" / "subject_detector"
+    cache_dir.mkdir(parents=True)
+    before = cache_dir / "before.json"
+    before.write_text(json.dumps({
+        "subject_anchor": "left", "video_path": str(media),
+        "source_mtime_ns": stat.st_mtime_ns - 1, "source_size": stat.st_size,
+        "start_sec": 0.0, "end_sec": 2.0,
+    }), encoding="utf-8")
+    timeline = {"tracks": [{"kind": "video", "clips": [{
+        "id": "v1", "asset_id": str(media), "source_offset_sec": 0, "duration_sec": 2,
+        "metadata": {},
+    }]}]}
+    assert context_loader._latest_subject_cache(tmp_path, timeline) is None
+    after = cache_dir / "after.json"
+    after.write_text(json.dumps({
+        "subject_anchor": "right", "video_path": str(media),
+        "source_mtime_ns": stat.st_mtime_ns, "source_size": stat.st_size,
+        "start_sec": 0.0, "end_sec": 2.0,
+    }), encoding="utf-8")
+    assert context_loader._latest_subject_cache(tmp_path, timeline)["subject_anchor"] == "right"
+
+    monkeypatch.setattr(provider_sources, "_STORE_PATH", tmp_path / "providers.json")
+    created = provider_sources.create_source({
+        "kind": "subject_detector", "name": "Audit", "provider": "audit_cv",
+        "config": {"min_confidence": "0.73"},
+    })
+    assert created["kind"] == "subject_detector"
+    assert provider_sources.subject_detector_sources()["audit_cv"]["config"]["min_confidence"] == "0.73"
+
+    class _Provider(SubjectDetectorProvider):
+        provider_id = "audit_cv"
+        display_name = "Audit"
+        priority = 10
+        is_local = True
+        config_schema = {"min_confidence": {"type": "number"}}
+
+        def __init__(self):
+            self.min_confidence = 0.5
+
+        def configure(self, config):
+            self.min_confidence = float(config.get("min_confidence", self.min_confidence))
+
+        def cache_config(self):
+            return {"min_confidence": self.min_confidence}
+
+        def is_available(self):
+            return True
+
+        async def detect_frames(self, frames, hints):
+            return [FrameSubjectObservation() for _ in frames]
+
+    provider = _Provider()
+    SubjectDetectorRegistry.register(provider, owner="audit_test")
+    try:
+        candidates, preferred, signature = SubjectDetectorRegistry.detection_candidates("audit_cv")
+        assert preferred == "audit_cv" and signature
+        assert candidates[0] is not provider
+        assert candidates[0].min_confidence == pytest.approx(0.73)
+        assert provider.min_confidence == pytest.approx(0.5)
+    finally:
+        SubjectDetectorRegistry.unregister_owner("audit_test")
+
+
+@pytest.mark.asyncio
+async def test_visual_review_default_policy_and_framing_artifacts(tmp_path: Path, monkeypatch):
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.animation import agentic_runtime as rt_mod
+    from clipwright.services import stage_merge, task_blackboard as bb
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
+    from clipwright.schema.tool import ToolStatus
+    from clipwright.tool.clip_framing_tool import SetClipFramingTool
+    from clipwright.tool import surface
+
+    monkeypatch.setattr("clipwright.services.workspace.workspace_root", lambda: tmp_path)
+    tid = "task_framing_spill_repair"
+    bb.reset(tid)
+    try:
+        timeline = Timeline(id="t", duration_sec=3, tracks=[Track(
+            id="v", kind=ClipKind.VIDEO, index=0, clips=[Clip(
+                id="v1", kind=ClipKind.VIDEO, track_id="v", asset_id="a.mp4",
+                start_sec=0, duration_sec=3, metadata={},
+            )],
+        )])
+        raw = timeline.model_dump(mode="json")
+        pointer = stage_merge.write_task_timeline_pointer(tid, raw)
+        bb.put(tid, "final_timeline", pointer, by="edit")
+        kfs = [{"time_sec": 0, "scale": 1.0, "easing": "linear"},
+               {"time_sec": 1.5, "scale": 0.7, "translate_x": -0.2, "easing": "linear"}]
+        result = await SetClipFramingTool().execute(task_id=tid, clip_id="v1", framing_keyframes=kfs)
+        assert result.status == ToolStatus.SUCCESS
+        updated_pointer = bb.get(tid)["final_timeline"]
+        assert updated_pointer["path"] != pointer["path"]
+        loaded, err = stage_merge.read_task_timeline_pointer(tid, updated_pointer)
+        assert not err and loaded["tracks"][0]["clips"][0]["framing_keyframes"][1]["scale"] == 0.7
+        outside = tmp_path.parent / "outside_timeline.json"
+        outside.write_text(json.dumps(raw), encoding="utf-8")
+        loaded_bad, err_bad = stage_merge.read_task_timeline_pointer(
+            tid, {"path": str(outside)},
+        )
+        assert loaded_bad is None and "缓存" in err_bad
+        task = SimpleNamespace(id=tid, request=SimpleNamespace(topic="", extra={"workspace_root": str(tmp_path)}))
+        payload = await surface.execute(
+            "set_clip_framing", {"clip_id": "v1", "framing_keyframes": kfs,
+                                 "task_id": "evil", "workspace_root": "C:\\"}, task=task,
+        )
+        assert payload["status"] == "ok"
+        assert bb.get("evil") == {}
+    finally:
+        bb.reset(tid)
+
+    calls: list[str] = []
+    frame_path = tmp_path / "f.png"
+    from PIL import Image
+    Image.new("RGBA", (64, 36), (20, 120, 220, 255)).save(frame_path)
+    async def fake_tool(name: str, **kwargs):
+        calls.append(name)
+        if name == "preview_html":
+            return {"success": True, "path": str(tmp_path / "p.html")}
+        if name == "capture_preview_frames":
+            return {"success": True, "frames": [str(frame_path)],
+                    "evidence_status": "complete", "times": [0.0, 1.0]}
+        if name == "visual_judge":
+            return {"success": True, "passed": True, "status": "ok", "issues": [],
+                    "findings": [], "checked_frames": 2, "mode": "fast_deterministic"}
+        raise AssertionError(name)
+    monkeypatch.setattr(rt_mod, "call_animation_tool", fake_tool)
+    mg = {"animation_id": "a", "duration_sec": 2, "elements": [{"type": "text", "content": "x"}]}
+    agent = AnimationAgent()
+    class _NoLLM:
+        async def generate(self, **kwargs):
+            raise AssertionError("seeded review must not invoke the LLM")
+    agent._llm = _NoLLM()
+    reviewed = await agent._generate_mg_via_agentic(
+        description="x", text_content="x", persona_style={}, scene_context={},
+        category_context={}, vision_prompt="", web_context="", duration_s=2.0,
+        seed_mg={"success": True, "mg_def": mg, "html": "<html></html>"},
+    )
+    assert "visual_judge" in calls and "generate_mg" not in calls
+    assert reviewed["visual_review"]["status"] == "ok"
+    assert reviewed["success"] is True
+
+    # Missing visual evidence in seeded mode must degrade honestly, not start a second LLM loop.
+    calls.clear()
+    async def fake_missing_frames(name: str, **kwargs):
+        calls.append(name)
+        if name == "preview_html":
+            return {"success": True, "path": str(tmp_path / "p2.html")}
+        if name == "capture_preview_frames":
+            return {"success": False, "frames": []}
+        raise AssertionError(name)
+    monkeypatch.setattr(rt_mod, "call_animation_tool", fake_missing_frames)
+    degraded = await agent._generate_mg_via_agentic(
+        description="x", text_content="x", persona_style={}, scene_context={},
+        category_context={}, vision_prompt="", web_context="", duration_s=2.0,
+        seed_mg={"success": True, "mg_def": mg, "html": "<html></html>"},
+    )
+    assert "generate_mg" not in calls
+    assert degraded["visual_review"]["status"] == "degraded"
+    assert degraded["visual_status"] == "degraded"
+
+    from clipwright.animation.speech_beats import _parse_words_from_clip
+    parsed, _ = _parse_words_from_clip(
+        {"start_sec": 1.0, "duration_sec": 4.0},
+        {"words": [{"text": "a", "start": 1.5, "end": 1.8}]},
+    )
+    assert parsed[0]["start"] == pytest.approx(2.5)
