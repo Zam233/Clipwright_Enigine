@@ -421,9 +421,12 @@ async def revise_mg(mg_def: dict | None = None, findings: list[dict] | None = No
     findings = norm_findings
     base_mg = dict(mg_def or {})
     system = ("你是 MG 动画修复器。根据视觉质检 findings 修改完整 mg_def。"
-              "只输出完整合法 JSON；必须保留 animation_id/duration/elements/params/style。"
+              "只输出完整合法 JSON；必须保留 animation_id/duration_sec/width/height/elements/params/style。"
               "不要输出解释、markdown、diff。视觉问题优先用设计手段解决，不要只改一个字段。"
-              "elements[].type 只能是 text/shape/line/circle/ring/arc/bg/image；矩形必须是 type=shape, shape=rect，不能写 type=rect。"
+              "elements[].type 支持 text/shape/line/circle/ring/arc/bg/image/group/counter/svg_path/clip_wipe/backdrop_card；"
+              "矩形必须是 type=shape, shape=rect，不能写 type=rect。"
+              "若 findings 提示 low_contrast 且背景偏亮，优先将文字 font_color 改为高对比深色（如 #0f172a / #1e293b），"
+              "或在文字区域下方放置深色半透明衬底卡片（type=shape/backdrop_card, background=\"rgba(15,23,42,0.84)\"）配浅色文字，保证对比度 >= 4.5。"
               "每个 element 至少 2 个 keyframes，第一帧 time=0，time 严格递增；"
               "keyframes 禁止 x/y/content，位移用 translate_x/translate_y；shape 只能是 rect/ellipse。")
     user = json.dumps(
