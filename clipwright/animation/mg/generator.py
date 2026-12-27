@@ -563,6 +563,12 @@ class MGGenerator:
                         "MG JSON 自动修复",
                         {"fixes": fixes},
                     )
+                elif self._has_counter_missing_progress(mg_def):
+                    # 首轮合法输出也可能遗漏 counter 的显式 progress（导致数字一直线性滚到末帧）；
+                    # 统一交由 repair_mg_json 补齐「前半段 ease-out 滚到位 + 后半段稳态停留」。
+                    mg_def, fixes = repair_mg_json(mg_def)
+                    if fixes:
+                        logger.info("MGGenerator counter settle fixes: %s", fixes)
 
                 ok, errors = validate_mg_json(mg_def)
                 if ok:
@@ -771,6 +777,30 @@ ision_prompt
         return mg_def
 
     @staticmethod
+    def _has_counter_missing_progress(mg_def: dict[str, Any] | None) -> bool:
+        """检查 mg_def（含嵌套 group.children）是否存在缺少显式 progress 关键帧的 counter。"""
+        if not isinstance(mg_def, dict):
+            return False
+
+        def _scan(nodes: Any) -> bool:
+            if not isinstance(nodes, list):
+                return False
+            for el in nodes:
+                if not isinstance(el, dict):
+                    continue
+                if el.get("type") == "counter":
+                    kfs = el.get("keyframes")
+                    if not isinstance(kfs, list) or not any(
+                        isinstance(kf, dict) and "progress" in kf for kf in kfs
+                    ):
+                        return True
+                if isinstance(el.get("children"), list) and _scan(el["children"]):
+                    return True
+            return False
+
+        return _scan(mg_def.get("elements"))
+
+    @staticmethod
     def _has_image_elements(mg_def: dict[str, Any]) -> bool:
         """判断 mg_def 是否包含 image 元素（A8 图片语义匹配检查的前置条件）。"""
         elements = mg_def.get("elements")
@@ -959,7 +989,7 @@ ision_prompt
                 content, finish_reason=_finish_reason_of(getattr(response, "raw_response", None)))
             if repaired:
                 ok, _ = validate_mg_json(repaired)
-                if not ok:
+                if not ok or self._has_counter_missing_progress(repaired):
                     repaired, _ = repair_mg_json(repaired)
                     ok, _ = validate_mg_json(repaired)
                 if ok:
@@ -1491,7 +1521,7 @@ ision_prompt
                 content, finish_reason=_finish_reason_of(getattr(response, "raw_response", None)))
             if repaired:
                 ok, _ = validate_mg_json(repaired)
-                if not ok:
+                if not ok or self._has_counter_missing_progress(repaired):
                     repaired, _ = repair_mg_json(repaired)
                     ok, _ = validate_mg_json(repaired)
                 if ok:
@@ -1884,6 +1914,20 @@ ision_prompt
             comp_prompt = str(scene_context.get("composition_prompt") or "").strip()
             if comp_prompt and comp_prompt not in description:
                 user_parts.append(comp_prompt)
+            raw_lum = scene_context.get("luminance")
+            if isinstance(raw_lum, (int, float)):
+                lum_norm = float(raw_lum) / 255.0 if float(raw_lum) > 1.5 else float(raw_lum)
+                dom = scene_context.get("dominant_colors") or []
+                dom_str = ", ".join(str(c) for c in dom[:4]) if isinstance(dom, list) and dom else ""
+                if lum_norm >= 0.55:
+                    user_parts.append(
+                        "## 实拍底片明暗与对比度约束（重要）\n"
+                        f"- 实拍背景偏亮（平均亮度 {lum_norm:.2f}"
+                        + (f"，主色 {dom_str}" if dom_str else "")
+                        + "），**禁止**在透明底上直接放白色/浅色文字（会导致 WCAG 对比度 < 4.5 被视觉质检拦截）。\n"
+                        "- 必须二选一：① 为文字/对比卡片配深色半透明衬底卡片（`backdrop_card` 或 `shape`，`background: \"rgba(15,23,42,0.84)\"`）配合高对比浅色文字；"
+                        "或 ② 全部文字与数据标注改用深色高对比文字（`#0f172a` / `#1e293b`），确保实际对比度 >= 4.5。"
+                    )
 
         user_prompt = "\n\n".join(user_parts)
 
