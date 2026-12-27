@@ -815,6 +815,49 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             kfs.append({"time": _dur, **end_props})
             fixes.append(f"elements[{i}]: added time={_dur} end keyframe")
 
+        # C3: counter 未声明显式 progress 时，自动补齐「前半段 ease-out 滚到位 + 后半段稳态停留」关键帧，
+        # 避免数字一直线性滚到 96% 还没显示目标值（同时保证前后端渲染器 1:1 一致）。
+        if elem.get("type") == "counter" and _dur > 0.2 and not any("progress" in kf for kf in kfs):
+            start_t = 0.0
+            for idx_kf, kf in enumerate(kfs[:-1]):
+                op = kf.get("opacity")
+                if _is_num(op) and float(op) <= 0.01:
+                    next_op = kfs[idx_kf + 1].get("opacity")
+                    if not _is_num(next_op) or float(next_op) > 0.01:
+                        start_t = float(kf["time"])
+                        break
+            active_span = max(0.2, _dur - start_t)
+            settle_t = round(min(_dur * 0.68, start_t + min(2.2, max(0.45, active_span * 0.5))), 3)
+            if settle_t > start_t + 0.05 and settle_t < _dur - 0.05:
+                def _ease_prog(t_val: float) -> float:
+                    if t_val <= start_t + 1e-6:
+                        return 0.0
+                    if t_val >= settle_t - 1e-6:
+                        return 1.0
+                    u = (t_val - start_t) / max(1e-6, settle_t - start_t)
+                    return round(1.0 - (1.0 - u) ** 3, 4)
+
+                has_settle = any(abs(float(kf["time"]) - settle_t) <= 0.12 for kf in kfs)
+                for kf in kfs:
+                    kf["progress"] = _ease_prog(float(kf["time"]))
+                if not has_settle:
+                    prev_kf = max(
+                        (kf for kf in kfs if float(kf["time"]) < settle_t),
+                        key=lambda item: float(item["time"]),
+                        default=kfs[0],
+                    )
+                    hold_props = {
+                        k: v for k, v in prev_kf.items()
+                        if k not in ("time", "easing", "progress")
+                    }
+                    if not hold_props:
+                        hold_props = {"opacity": 1}
+                    if _is_num(hold_props.get("opacity")) and float(hold_props["opacity"]) <= 0.01:
+                        hold_props["opacity"] = 1
+                    kfs.append({"time": settle_t, **hold_props, "progress": 1.0, "easing": "ease-out"})
+                    kfs.sort(key=lambda item: float(item["time"]))
+                fixes.append(f"elements[{i}]: added counter settle progress keyframes (settle={settle_t}s)")
+
         elem["keyframes"] = kfs
 
     return repaired, fixes
