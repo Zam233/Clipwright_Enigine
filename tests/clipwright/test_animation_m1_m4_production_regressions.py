@@ -1179,3 +1179,229 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
     ok2, errs2 = validate_mg_json(repaired, strict_endpoints=True)
     assert ok2, errs2
     assert float(repaired["elements"][0]["children"][0]["keyframes"][-1]["time"]) == pytest.approx(6.0)
+
+
+@pytest.mark.asyncio
+async def test_render_service_defaults_dimensions_and_fps_to_timeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipwright.schema.timeline import Timeline
+    from clipwright.services import render as render_mod
+
+    captured: list[tuple[int, int, float]] = []
+
+    async def fake_render_inner(self, timeline, output, width, height, fps, *args, **kwargs):
+        captured.append((int(width), int(height), float(fps)))
+        return render_mod.RenderResult(True, output_path=str(output), duration_sec=4.5)
+
+    monkeypatch.setattr(render_mod, "ffmpeg_available", lambda: (True, "ok"))
+    monkeypatch.setattr(render_mod.RenderService, "_render_inner", fake_render_inner)
+
+    tl = Timeline(id="tl_vert", width=1080, height=1920, fps=24, tracks=[])
+    svc = render_mod.RenderService()
+    res1 = await svc.render(tl, str(tmp_path / "vert.mp4"), force_render=True)
+    assert res1.success is True
+    assert captured[-1] == (1080, 1920, 24.0)
+
+    # Explicit overrides still take precedence over timeline defaults.
+    res2 = await svc.render(
+        tl, str(tmp_path / "override.mp4"), width=720, height=1280, fps=30.0, force_render=True
+    )
+    assert res2.success is True
+    assert captured[-1] == (720, 1280, 30.0)
+
+
+def test_mg_fastpath_scales_from_authored_mg_def_canvas_to_target_frame_size(
+    tmp_path: Path,
+) -> None:
+    from clipwright.animation.mg_fastpath import render_frames
+
+    # Full-width centered bar authored for 1280x720, rendered at 1920x1080 target.
+    mg_def = {
+        "animation_id": "scale_parity_test",
+        "width": 1280,
+        "height": 720,
+        "duration_sec": 0.2,
+        "elements": [
+            {
+                "type": "shape",
+                "shape": "rect",
+                "x": 128,
+                "y": 180,
+                "width": 1024,
+                "height": 360,
+                "background": "#22d3ee",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1.0},
+                    {"time": 0.2, "opacity": 1.0},
+                ],
+            }
+        ],
+    }
+    paths, _ = render_frames(mg_def, tmp_path / "frames", (1920, 1080), fps=5.0)
+    assert paths and paths[0].is_file()
+    with Image.open(paths[0]) as im:
+        assert im.size == (1920, 1080)
+        # Center of 1920x1080 is (960, 540); if shrunk to top-left 1280x720, (1440, 680) would be empty!
+        px_right_lower = im.getpixel((1440, 680))
+        assert px_right_lower[3] > 200, f"expected scaled cyan pixel at (1440, 680), got {px_right_lower}"
+        px_margin = im.getpixel((40, 40))
+        assert px_margin[3] == 0
+
+
+def test_style_bible_explicit_visual_theme_id_overrides_stale_visual_theme_tokens() -> None:
+    from clipwright.animation.style_bible import StyleBible
+    from clipwright.services.blueprint_resolver import BlueprintResolver
+
+    bp = BlueprintResolver().resolve("explainer_animation").model_dump(mode="json")
+    # Blueprint carries warm_paper_handdrawn in visual_theme, but caller overrides visual_theme_id.
+    bp["visual_theme_id"] = "tech_slate_cyan"
+    bible = StyleBible.from_blueprint(bp)
+    assert bible.visual_theme_id == "tech_slate_cyan"
+    assert bible.background_color == "#0b1120"
+    assert bible.accent_color == "#22d3ee"
+    assert bible.text_color == "#f1f5f9"
+
+
+def test_visual_judge_evaluates_contrast_on_visible_frames_and_estimated_text_bbox(
+    tmp_path: Path,
+) -> None:
+    from plugins.visual_judge.judge import evaluate_visual_rules
+
+    # Bright studio frame at t=0.0s (card & text faded out -> pure bright studio)
+    f0 = tmp_path / "frame_00_000000ms.png"
+    Image.new("RGB", (1280, 720), (226, 230, 236)).save(f0)
+
+    # Frame at t=1.5s: bright studio surround, dark scrim card at x=120..560, y=180..420
+    f1 = tmp_path / "frame_01_001500ms.png"
+    im1 = Image.new("RGB", (1280, 720), (226, 230, 236))
+    for y in range(180, 420):
+        for x in range(120, 560):
+            im1.putpixel((x, y), (18, 26, 44))
+    im1.save(f1)
+
+    mg_with_card = {
+        "animation_id": "bright_with_card",
+        "width": 1280,
+        "height": 720,
+        "duration_sec": 3.0,
+        "elements": [
+            {
+                "type": "text",
+                "content": "OLED 纯黑高对比",
+                "x": 150,
+                "y": 230,
+                "width": 360,
+                # Intentionally omit explicit height (common in LLM MG defs)
+                "font_size": 42,
+                "font_color": "#ffffff",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0.0},
+                    {"time": 0.4, "opacity": 1.0},
+                    {"time": 3.0, "opacity": 1.0},
+                ],
+            }
+        ],
+    }
+    verdict_ok = evaluate_visual_rules(
+        mg_def=mg_with_card,
+        frame_paths=[str(f0), str(f1)],
+        frame_times=[0.0, 1.5],
+        mode="fast_deterministic",
+    )
+    low_c_ok = [i for i in verdict_ok["issues"] if i.get("code") == "low_contrast"]
+    assert low_c_ok == [], verdict_ok["issues"]
+
+    # Without dark card (all frames bright), white text when visible MUST still fail low_contrast.
+    f1_no_card = tmp_path / "frame_01_nocard_001500ms.png"
+    Image.new("RGB", (1280, 720), (226, 230, 236)).save(f1_no_card)
+    verdict_fail = evaluate_visual_rules(
+        mg_def=mg_with_card,
+        frame_paths=[str(f0), str(f1_no_card)],
+        frame_times=[0.0, 1.5],
+        mode="fast_deterministic",
+    )
+    assert any(i.get("code") == "low_contrast" for i in verdict_fail["issues"]), verdict_fail
+
+
+@pytest.mark.asyncio
+async def test_mg_generator_bright_bg_prompt_and_valid_first_pass_counter_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from clipwright.animation.mg.generator import MGGenerator, _mg_cache_clear
+
+    _mg_cache_clear()
+    gen = MGGenerator()
+    captured_prompts: list[str] = []
+
+    async def fake_llm_generate(messages, **_kwargs):
+        captured_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
+        return SimpleNamespace(
+            success=True,
+            content=json.dumps({
+                "animation_id": "mg_first_pass_counter",
+                "duration_sec": 4.5,
+                "width": 1280,
+                "height": 720,
+                "params": {},
+                "style": {"background": "transparent", "font_family": "sans-serif"},
+                "elements": [
+                    {
+                        "type": "counter",
+                        "from_val": 20,
+                        "to_val": 0.8,
+                        "decimals": 1,
+                        "prefix": "$",
+                        "x": 400,
+                        "y": 300,
+                        "width": 260,
+                        "font_size": 52,
+                        "font_color": "#0f172a",
+                        "keyframes": [
+                            {"time": 0.0, "opacity": 0},
+                            {"time": 0.4, "opacity": 1},
+                            {"time": 4.5, "opacity": 1},
+                        ],
+                    }
+                ],
+            }),
+        )
+
+    monkeypatch.setattr(gen._llm, "generate", fake_llm_generate)
+    res = await gen.generate(
+        description="成本下降数字",
+        text_content="$0.8",
+        duration_s=4.5,
+        width=1280,
+        height=720,
+        scene_context={"luminance": 215.0, "dominant_colors": ["#e4e7ee"], "disable_scene_graph": True},
+        persist=False,
+    )
+    assert res["success"] is True, res.get("error")
+    assert captured_prompts and "实拍底片明暗与对比度约束" in captured_prompts[0]
+    counter_kfs = res["mg_def"]["elements"][0]["keyframes"]
+    assert any("progress" in kf for kf in counter_kfs), counter_kfs
+    # Must settle at progress=1.0 well before 4.5s and hold through the end.
+    assert any(float(kf["time"]) <= 3.2 and float(kf.get("progress", 0)) >= 0.99 for kf in counter_kfs)
+
+
+def test_qa_text_uses_short_canvas_edge_for_vertical_portrait() -> None:
+    from clipwright.animation.qa import qa_text
+
+    mg_ok = {
+        "width": 1080,
+        "height": 1920,
+        "duration_sec": 4.5,
+        "elements": [{"type": "text", "content": "华为 100W", "font_size": 48}],
+    }
+    assert qa_text(mg_ok) == []
+
+    mg_tiny = {
+        "width": 1080,
+        "height": 1920,
+        "duration_sec": 4.5,
+        "elements": [{"type": "text", "content": "华为 100W", "font_size": 30}],
+    }
+    assert any("4%" in msg for msg in qa_text(mg_tiny))
