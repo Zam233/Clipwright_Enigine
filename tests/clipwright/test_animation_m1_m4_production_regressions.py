@@ -1108,7 +1108,7 @@ def test_scene_graph_sanitizer_and_content_coverage_ignore_extra_fields_and_m4_h
 
 
 def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_grows() -> None:
-    from clipwright.animation.mg.layout import normalize_layout
+    from clipwright.animation.mg.layout import normalize_mg_layout
     from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
 
     mg = {
@@ -1143,7 +1143,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
             },
         ],
     }
-    norm, _warns = normalize_layout(mg, {}, width=1280, height=720)
+    norm, _warns = normalize_mg_layout(mg, {}, width=1280, height=720)
     assert float(norm["duration_sec"]) > 2.0
     ok, errs = validate_mg_json(norm, strict_endpoints=True)
     assert ok, errs
