@@ -315,12 +315,28 @@ def validate_content_coverage(mg_def: dict[str, Any], text_content: str) -> list
     Catches the 04_flow failure: model puts {step3} in params but omits the
     third node from elements, so the rendered flow silently loses a step.
     """
-    tokens = [t.strip() for t in str(text_content or "").split("|") if t.strip()]
+    # Strip any appended system/composition markdown sections before checking on-screen coverage.
+    clean_text = re.split(r"\n\s*##\s+", str(text_content or ""), maxsplit=1)[0]
+    tokens = [t.strip() for t in clean_text.split("|") if t.strip()]
     if not tokens:
         return []
     elements = mg_def.get("elements") or []
     params = mg_def.get("params") or {}
-    element_text = " ".join(str(e.get("content") or "") for e in elements if isinstance(e, dict))
+
+    def _collect_text(nodes: Any) -> list[str]:
+        out: list[str] = []
+        if not isinstance(nodes, list):
+            return out
+        for e in nodes:
+            if not isinstance(e, dict):
+                continue
+            if e.get("content"):
+                out.append(str(e.get("content")))
+            if isinstance(e.get("children"), list):
+                out.extend(_collect_text(e["children"]))
+        return out
+
+    element_text = " ".join(_collect_text(elements))
     errors: list[str] = []
     for token in tokens:
         keys = [
