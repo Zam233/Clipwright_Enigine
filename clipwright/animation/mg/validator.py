@@ -683,8 +683,21 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         if params:
             repaired["params"] = params
 
-    # Phase C: 逐元素关键帧修复（严格先展平 properties / 属性归一，再修时间序列与首尾端点）
-    for i, elem in enumerate(repaired.get("elements", [])):
+    # Phase C: 逐元素关键帧修复（含 group/clip_wipe 嵌套 children；严格先展平 properties / 属性归一，再修时间序列与首尾端点）
+    def _collect_repair_targets(nodes: Any, prefix: str = "") -> list[tuple[str, dict[str, Any]]]:
+        items: list[tuple[str, dict[str, Any]]] = []
+        if not isinstance(nodes, list):
+            return items
+        for idx_n, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                continue
+            label = f"{prefix}elements[{idx_n}]" if not prefix else f"{prefix}.children[{idx_n}]"
+            items.append((label, node))
+            if isinstance(node.get("children"), list):
+                items.extend(_collect_repair_targets(node["children"], label))
+        return items
+
+    for elem_label, elem in _collect_repair_targets(repaired.get("elements", [])):
         raw_kfs = elem.get("keyframes")
         kfs = [kf for kf in raw_kfs if isinstance(kf, dict)] if isinstance(raw_kfs, list) else []
         if not kfs:
@@ -692,7 +705,7 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 {"time": 0, "opacity": 0},
                 {"time": _dur, "opacity": 1},
             ]
-            fixes.append(f"elements[{i}]: added default keyframes")
+            fixes.append(f"{elem_label}: added default keyframes")
             continue
 
         # C1: 逐帧属性展平与归一
@@ -703,7 +716,7 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 for pk, pv in raw_kf_props.items():
                     if pk not in kf:
                         kf[pk] = pv
-                fixes.append(f"elements[{i}]: flattened keyframe properties")
+                fixes.append(f"{elem_label}: flattened keyframe properties")
 
             # 2. 数值 x/y -> translate_x/translate_y
             for _old, _new in (("x", "translate_x"), ("y", "translate_y")):
@@ -711,7 +724,7 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 if _is_num(_v) and _new not in kf:
                     kf[_new] = _v
                     kf.pop(_old, None)
-                    fixes.append(f"elements[{i}]: converted keyframe {_old}->{_new}")
+                    fixes.append(f"{elem_label}: converted keyframe {_old}->{_new}")
 
             # 3. x_offset/y_offset -> translate_x/translate_y
             converted_offsets: list[str] = []
@@ -727,7 +740,7 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                         pass
                     kf.pop(_off, None)
             if converted_offsets:
-                fixes.append(f"elements[{i}]: converted keyframe offsets {converted_offsets}")
+                fixes.append(f"{elem_label}: converted keyframe offsets {converted_offsets}")
 
             # 4. camelCase / 常见别名归一
             for alias_k, canon_k in _KEYFRAME_CAMEL_ALIASES.items():
@@ -735,14 +748,14 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                     val = kf.pop(alias_k)
                     if canon_k not in kf:
                         kf[canon_k] = val
-                    fixes.append(f"elements[{i}]: normalized keyframe {alias_k} -> {canon_k}")
+                    fixes.append(f"{elem_label}: normalized keyframe {alias_k} -> {canon_k}")
 
             # 5. easing 归一化
             if "easing" in kf:
                 fixed_easing = normalize_easing(kf.get("easing"))
                 if fixed_easing != kf.get("easing"):
                     fixes.append(
-                        f"elements[{i}]: easing {kf.get('easing')!r} -> {fixed_easing!r}"
+                        f"{elem_label}: easing {kf.get('easing')!r} -> {fixed_easing!r}"
                     )
                     kf["easing"] = fixed_easing
 
@@ -756,12 +769,12 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                     kf.pop(k, None)
                     removed.append(k)
                 if removed:
-                    fixes.append(f"elements[{i}]: removed unknown keyframe props {removed}")
+                    fixes.append(f"{elem_label}: removed unknown keyframe props {removed}")
 
             # 7. 若关键帧无任何动画属性，补默认 opacity: 1
             if not any(k != "time" for k in kf):
                 kf["opacity"] = 1
-                fixes.append(f"elements[{i}]: added fallback opacity=1 to empty keyframe")
+                fixes.append(f"{elem_label}: added fallback opacity=1 to empty keyframe")
 
         # C2: 时间戳夹取、排序、去重与 [0, _dur] 端点补齐
         _clamped_pos = 0
@@ -779,16 +792,16 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 kf["time"] = _dur
                 _clamped_pos += 1
         if _fixed_missing_time:
-            fixes.append(f"elements[{i}]: synthesized {_fixed_missing_time} missing keyframe time(s)")
+            fixes.append(f"{elem_label}: synthesized {_fixed_missing_time} missing keyframe time(s)")
         if _clamped_neg:
-            fixes.append(f"elements[{i}]: clamped {_clamped_neg} negative keyframe time(s) to 0")
+            fixes.append(f"{elem_label}: clamped {_clamped_neg} negative keyframe time(s) to 0")
         if _clamped_pos:
-            fixes.append(f"elements[{i}]: clamped {_clamped_pos} keyframe time(s) to duration_sec={_dur}")
+            fixes.append(f"{elem_label}: clamped {_clamped_pos} keyframe time(s) to duration_sec={_dur}")
 
         times = [float(kf["time"]) for kf in kfs]
         if times != sorted(times):
             kfs.sort(key=lambda item: float(item["time"]))
-            fixes.append(f"elements[{i}]: sorted out-of-order keyframes")
+            fixes.append(f"{elem_label}: sorted out-of-order keyframes")
 
         deduped: list[dict[str, Any]] = []
         collapsed = 0
@@ -802,18 +815,18 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 deduped.append(kf)
         if collapsed:
             kfs = deduped
-            fixes.append(f"elements[{i}]: merged {collapsed} duplicate-timestamp keyframe(s)")
+            fixes.append(f"{elem_label}: merged {collapsed} duplicate-timestamp keyframe(s)")
 
         if float(kfs[0]["time"]) > 1e-6:
             kfs.insert(0, {"time": 0, "opacity": 0})
-            fixes.append(f"elements[{i}]: added time=0 keyframe")
+            fixes.append(f"{elem_label}: added time=0 keyframe")
 
         if float(kfs[-1]["time"]) < _dur - 1e-6:
             end_props = {k: v for k, v in kfs[-1].items() if k not in ("time", "easing")}
             if not end_props:
                 end_props = {"opacity": 1}
             kfs.append({"time": _dur, **end_props})
-            fixes.append(f"elements[{i}]: added time={_dur} end keyframe")
+            fixes.append(f"{elem_label}: added time={_dur} end keyframe")
 
         # C3: counter 未声明显式 progress 时，自动补齐「前半段 ease-out 滚到位 + 后半段稳态停留」关键帧，
         # 避免数字一直线性滚到 96% 还没显示目标值（同时保证前后端渲染器 1:1 一致）。
@@ -856,7 +869,7 @@ def repair_mg_json(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                         hold_props["opacity"] = 1
                     kfs.append({"time": settle_t, **hold_props, "progress": 1.0, "easing": "ease-out"})
                     kfs.sort(key=lambda item: float(item["time"]))
-                fixes.append(f"elements[{i}]: added counter settle progress keyframes (settle={settle_t}s)")
+                fixes.append(f"{elem_label}: added counter settle progress keyframes (settle={settle_t}s)")
 
         elem["keyframes"] = kfs
 
