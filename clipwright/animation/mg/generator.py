@@ -1575,6 +1575,186 @@ ision_prompt
         )
 
     @staticmethod
+    def _sanitize_scene_graph_payload(raw: dict[str, Any]) -> dict[str, Any]:
+        """容错清洗 LLM 产出的 scene_graph 字典（去额外修饰键 + 常见别名归一），
+        避免模型多写 subtitle/color/unit 等无害字段触发 extra='forbid' 整批失败。
+        """
+        from clipwright.schema.scene_graph import (
+            AnimationSceneGraph,
+            AvoidBox,
+            Background,
+            Bar,
+            BeatTrigger,
+            Box,
+            CameraSpec,
+            MotionPreset,
+            SceneNode,
+        )
+
+        valid_presets = {'spring', 'ease_out_expo', 'overshoot', 'clip_wipe', 'path_draw', 'type_reveal'}
+        valid_regions = {
+            'center_hero', 'top_banner', 'lower_third', 'left_panel', 'right_panel',
+            'split_left', 'split_right', 'upper_left', 'upper_right', 'full_bleed',
+        }
+        valid_aligns = {'start', 'center', 'end', 'stretch', 'left', 'right'}
+        valid_bg_modes = {'transparent', 'solid', 'gradient', 'procedural_grid', 'paper_grain'}
+        valid_layers = {'bg_anim', 'main_anim', 'accent_anim'}
+        valid_modes = {'overlay', 'full_animation', 'motion_fx', 'talking_head'}
+        containers = {'vstack', 'hstack', 'grid', 'group'}
+        valid_kinds = containers | {
+            'kinetic_headline', 'kpi_counter', 'bar_chart', 'progress_ring',
+            'comparison_cards', 'flow_steps', 'quote_callout', 'bullet_list',
+            'annotation_pointer', 'media_frame',
+        }
+
+        def _pick(obj: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
+            return {k: v for k, v in obj.items() if k in allowed and v is not None}
+
+        def _clean_motion(val: Any) -> dict[str, Any] | None:
+            if isinstance(val, str):
+                p = val.strip().lower().replace('-', '_')
+                return {'preset': p if p in valid_presets else 'ease_out_expo'}
+            if not isinstance(val, dict):
+                return None
+            out = _pick(val, set(MotionPreset.model_fields.keys()))
+            p = str(out.get('preset') or val.get('type') or val.get('curve') or 'ease_out_expo').strip().lower().replace('-', '_')
+            out['preset'] = p if p in valid_presets else 'ease_out_expo'
+            if 'duration_sec' in out:
+                try:
+                    if float(out['duration_sec']) <= 0:
+                        out.pop('duration_sec', None)
+                except (TypeError, ValueError):
+                    out.pop('duration_sec', None)
+            return out
+
+        def _clean_bar(val: Any) -> dict[str, Any] | None:
+            if not isinstance(val, dict):
+                return None
+            lbl = val.get('label')
+            if lbl is None:
+                for alt in ('name', 'x', 'year', 'category', 'title'):
+                    if val.get(alt) is not None:
+                        lbl = val[alt]
+                        break
+            raw_num = val.get('value')
+            if raw_num is None:
+                for alt in ('y', 'count', 'val', 'amount', 'score'):
+                    if val.get(alt) is not None:
+                        raw_num = val[alt]
+                        break
+            if lbl is None or raw_num is None:
+                return None
+            try:
+                num = float(str(raw_num).replace(',', '').strip())
+            except (TypeError, ValueError):
+                return None
+            return {'label': str(lbl).strip(), 'value': num}
+
+        def _clean_node(val: Any) -> dict[str, Any] | None:
+            if not isinstance(val, dict):
+                return None
+            kind = str(val.get('kind') or val.get('type') or '').strip().lower()
+            if kind not in valid_kinds:
+                return None
+            d = dict(val)
+            d['kind'] = kind
+            # Common LLM field aliases before strict filtering
+            if kind == 'kinetic_headline' and not d.get('title'):
+                d['title'] = str(d.get('text') or d.get('heading') or d.get('content') or d.get('label') or '').strip()
+            elif kind in ('annotation_pointer', 'progress_ring') and not d.get('label'):
+                d['label'] = str(d.get('title') or d.get('text') or '').strip()
+            elif kind == 'kpi_counter':
+                if 'from_val' not in d and 'from' in d:
+                    d['from_val'] = d['from']
+                if 'to_val' not in d and 'to' in d:
+                    d['to_val'] = d['to']
+                if 'to_val' not in d and 'value' in d:
+                    d['to_val'] = d['value']
+            elif kind == 'bar_chart':
+                raw_bars = d.get('bars') or d.get('data') or d.get('values') or d.get('items') or []
+                if isinstance(raw_bars, list):
+                    d['bars'] = [b for b in (_clean_bar(x) for x in raw_bars) if b is not None]
+            elif kind == 'flow_steps':
+                raw_steps = d.get('steps') or d.get('items') or []
+                if isinstance(raw_steps, list):
+                    d['steps'] = [
+                        str(x.get('label') or x.get('title') or x.get('text') or '')
+                        if isinstance(x, dict) else str(x)
+                        for x in raw_steps
+                    ]
+                    d['steps'] = [s.strip() for s in d['steps'] if s.strip()]
+            elif kind == 'bullet_list':
+                raw_items = d.get('items') or d.get('points') or d.get('bullets') or []
+                if isinstance(raw_items, list):
+                    d['items'] = [
+                        str(x.get('text') or x.get('label') or x.get('title') or '')
+                        if isinstance(x, dict) else str(x)
+                        for x in raw_items
+                    ]
+                    d['items'] = [s.strip() for s in d['items'] if s.strip()]
+            elif kind == 'quote_callout' and not d.get('quote'):
+                d['quote'] = str(d.get('text') or d.get('content') or '').strip()
+
+            out = _pick(d, set(SceneNode.model_fields.keys()))
+            if 'align' in out and out['align'] not in valid_aligns:
+                out['align'] = 'center'
+            for mkey in ('enter', 'emphasis', 'exit'):
+                if mkey in out:
+                    cleaned_m = _clean_motion(out[mkey])
+                    if cleaned_m is None:
+                        out.pop(mkey, None)
+                    else:
+                        out[mkey] = cleaned_m
+            if kind in containers:
+                raw_ch = d.get('children') or []
+                cleaned_ch = [c for c in (_clean_node(ch) for ch in raw_ch) if c is not None] if isinstance(raw_ch, list) else []
+                if not cleaned_ch:
+                    return None
+                out['children'] = cleaned_ch
+            else:
+                out.pop('children', None)
+            return out
+
+        out = _pick(raw, set(AnimationSceneGraph.model_fields.keys()))
+        if 'mode' in out and out['mode'] not in valid_modes:
+            out['mode'] = 'overlay'
+        if 'layer' in out and out['layer'] not in valid_layers:
+            out['layer'] = 'main_anim'
+        if 'region' in out:
+            reg = out['region']
+            if isinstance(reg, str) and reg not in valid_regions:
+                out['region'] = 'center_hero'
+            elif isinstance(reg, dict):
+                out['region'] = _pick(reg, set(Box.model_fields.keys()))
+        if isinstance(out.get('background'), dict):
+            bg_clean = _pick(out['background'], set(Background.model_fields.keys()))
+            if 'mode' in bg_clean and bg_clean['mode'] not in valid_bg_modes:
+                bg_clean['mode'] = 'transparent'
+            out['background'] = bg_clean
+        elif 'background' in out:
+            out.pop('background', None)
+        if isinstance(out.get('camera'), dict):
+            out['camera'] = _pick(out['camera'], set(CameraSpec.model_fields.keys()))
+        elif 'camera' in out:
+            out.pop('camera', None)
+        if isinstance(out.get('avoid_boxes'), list):
+            box_keys = set(AvoidBox.model_fields.keys())
+            out['avoid_boxes'] = [_pick(b, box_keys) for b in out['avoid_boxes'] if isinstance(b, dict)]
+        if isinstance(out.get('beats'), list):
+            beat_keys = set(BeatTrigger.model_fields.keys())
+            cleaned_beats = []
+            for b in out['beats']:
+                if not isinstance(b, dict):
+                    continue
+                cb = _pick(b, beat_keys)
+                if any(cb.get(k) is not None for k in ('trigger_sec', 'time_sec', 'at_sec')):
+                    cleaned_beats.append(cb)
+            out['beats'] = cleaned_beats
+        if isinstance(out.get('nodes'), list):
+            out['nodes'] = [n for n in (_clean_node(x) for x in out['nodes']) if n is not None]
+        return out
+
+    @staticmethod
     def _compile_scene_graph(
         response: dict[str, Any], scene_context: dict[str, Any], *,
         persona_style: dict[str, Any], width: int | None, height: int | None,
@@ -1586,7 +1766,7 @@ ision_prompt
         raw = response.get("scene_graph", response)
         if not isinstance(raw, dict):
             raise ValueError("scene_graph must be an object")
-        data = dict(raw)
+        data = MGGenerator._sanitize_scene_graph_payload(dict(raw))
         data["mode"] = scene_context.get("animation_mode") or data.get("mode") or "overlay"
         if duration_s is not None and duration_s > 0:
             data["duration_sec"] = duration_s
@@ -1616,6 +1796,9 @@ ision_prompt
             if beat_id in trusted_beats and beat_id not in supplied_ids:
                 data["beats"].append(trusted_beats[beat_id])
                 supplied_ids.add(beat_id)
+            elif beat_id and beat_id not in supplied_ids:
+                # 丢弃模型虚构的不存在 beat_id，避免整棵场景图校验失败
+                node.pop("beat_id", None)
             pending.extend(node.get("children") or [])
         graph = AnimationSceneGraph.model_validate(data)
         return LayoutSolver().solve(
@@ -1698,6 +1881,9 @@ ision_prompt
                 user_parts.append(
                     f"## 场景上下文（用户数据）\n标题: {_sanitize_user_data(str(title), 200)}\n关键词: {keywords}"
                 )
+            comp_prompt = str(scene_context.get("composition_prompt") or "").strip()
+            if comp_prompt and comp_prompt not in description:
+                user_parts.append(comp_prompt)
 
         user_prompt = "\n\n".join(user_parts)
 
@@ -2089,13 +2275,36 @@ ision_prompt
         text_keys = [k for k in param_keys if not cls._is_color_param_key(k, param_defs.get(k))]
         color_keys = [k for k in param_keys if cls._is_color_param_key(k, param_defs.get(k))]
 
+        _generic_defaults = {
+            "", "标题", "副标题", "默认标题", "内容", "文案", "主题", "要点",
+            "text", "title", "headline", "subtitle", "label", "content",
+        }
+        raw_text_chars = {ch for ch in str(text_content or "") if not ch.isspace()}
+        preserve_tailored_defaults = (
+            len(text_keys) >= 2
+            and len(parts) == 1
+            and len(parts[0]) > 18
+        )
+
         params: dict[str, str] = {}
         for i, key in enumerate(text_keys):
-            if i < len(parts):
+            default = param_defs.get(key)
+            dval = str(default.get("default", "")).strip() if isinstance(default, dict) else ""
+            # 当 LLM 已把一整段长需求拆解到多个命名 params（如 headline/stat1/stat2）并给出贴合内容的
+            # 精炼 default 时，禁止把整段 45 字长句强塞回第一个 {headline} 撑爆字号并造成叠字。
+            if (
+                i < len(parts)
+                and preserve_tailored_defaults
+                and dval
+                and dval.lower() not in _generic_defaults
+                and len(parts[i]) > max(int(len(dval) * 1.6), 18)
+                and len({ch for ch in dval if not ch.isspace()} & raw_text_chars) >= 2
+            ):
+                params[key] = dval
+            elif i < len(parts):
                 params[key] = parts[i]
             else:
-                default = param_defs.get(key)
-                params[key] = str(default.get("default", "")) if isinstance(default, dict) else ""
+                params[key] = dval
 
         for key in color_keys:
             default = param_defs.get(key)
