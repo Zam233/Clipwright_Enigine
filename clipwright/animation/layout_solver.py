@@ -155,10 +155,14 @@ def _motion(node, duration, beat, delay, inherited):
     # Respect late in-range cues; reserve only a final frame for out-of-range triggers.
     start = min(duration - min(duration*.1, 1/30), delay + (beat.trigger_sec if beat else 0))
     end = duration
+    # Guard against LLM beats mistaking exit_sec/hold_sec for enter-end duration (e.g. 0.45s on a 4.5s clip),
+    # which would fade the whole component to opacity:0 after 10% and leave the rest of the clip blank.
+    min_visible = min(max(0.0, duration - start), max(0.4, duration * 0.55))
     if beat and beat.exit_sec is not None:
-        end = min(end, max(start + (end-start)*.1, beat.exit_sec))
+        if beat.exit_sec >= start + min_visible:
+            end = min(end, beat.exit_sec)
     elif beat and beat.hold_sec is not None:
-        end = min(end, start + enter.duration_sec + beat.hold_sec)
+        end = min(end, max(start + min_visible, start + enter.duration_sec + beat.hold_sec))
     leave = node.exit or (MotionPreset(preset='ease_out_expo') if end < duration else None)
     span = min((end-start)*.48, enter.duration_sec)
     frames = {}
