@@ -1112,6 +1112,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
     from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
 
     mg = {
+        "animation_id": "test_nested_dur",
         "duration_sec": 2.0,
         "width": 1280,
         "height": 720,
@@ -1132,6 +1133,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
                 "children": [
                     {
                         "type": "shape",
+                        "shape": "rect",
                         "x": 200,
                         "y": 300,
                         "width": 120,
@@ -1153,6 +1155,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
 
     # repair_mg_json must also fix stale child keyframe end times directly
     stale = {
+        "animation_id": "test_stale_child",
         "duration_sec": 6.0,
         "width": 1280,
         "height": 720,
@@ -1163,6 +1166,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
             "keyframes": [{"time": 0.0, "opacity": 1}, {"time": 6.0, "opacity": 1}],
             "children": [{
                 "type": "shape",
+                "shape": "rect",
                 "x": 100,
                 "y": 100,
                 "width": 80,
