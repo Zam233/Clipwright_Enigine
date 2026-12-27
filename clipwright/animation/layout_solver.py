@@ -93,6 +93,8 @@ def _advance(ch, size):
 
 def _fit(text, width, height, maximum, wrap=True):
     # Leave room for browser shaping/kerning differences. Never discard overflow text.
+    widow_fallback = None
+    explicit_newline = '\n' in text
     for size in range(min(maximum, int(height / 1.3)), 5, -2):
         lines = ['']
         used = 0
@@ -109,7 +111,23 @@ def _fit(text, width, height, maximum, wrap=True):
                 lines[-1] += ch
                 used += advance
         else:
-            return '\n'.join(lines), size, math.ceil(len(lines)*size*1.3)
+            candidate = ('\n'.join(lines), size, math.ceil(len(lines)*size*1.3))
+            if (
+                wrap
+                and not explicit_newline
+                and len(lines) >= 2
+                and len(lines[-1].strip()) == 1
+                and size >= 24
+            ):
+                if widow_fallback is None:
+                    widow_fallback = candidate
+                # Stop shrinking if we already dropped >28% from the first fitting size.
+                if size <= max(16, int(widow_fallback[1] * 0.72)):
+                    return widow_fallback
+                continue
+            return candidate
+    if widow_fallback is not None:
+        return widow_fallback
     raise ValueError('text cannot fit safe area at readable size')
 
 
@@ -232,7 +250,111 @@ def _component(node, rect, duration, start, span, align, canvas_width, canvas_he
             l, t, cw, ch = box
             text(label, (l+8, t+8, cw-16, ch-16))
     elif kind == 'flow_steps':
-        text((' → ' if w > h else '\n↓\n').join(node.steps), whole)
+        steps = [str(s).strip() for s in node.steps if str(s).strip()]
+        n_steps = len(steps)
+        if n_steps <= 1:
+            text(steps[0] if steps else '', whole)
+        else:
+            horizontal = w >= h and w >= n_steps * 120
+            avail_dur = max(0.25, duration - start)
+            reveal_window = min(avail_dur * 0.65, max(span * 1.4, 0.35 * n_steps))
+            step_interval = reveal_window / max(1, n_steps)
+            step_enter = max(0.16, min(0.42, step_interval * 0.85))
+
+            def _stagger_kfs(t_begin: float, *, with_scale: bool = True) -> list[dict[str, Any]]:
+                t0 = round(max(0.0, min(duration - 0.08, t_begin)), 3)
+                t1 = round(min(duration, t0 + step_enter), 3)
+                kfs_map: dict[float, dict[str, Any]] = {
+                    0.0: {'opacity': 0, **({'scale': 0.9} if with_scale else {})},
+                    t0: {'opacity': 0, **({'scale': 0.9} if with_scale else {}), 'easing': 'ease-out'},
+                    t1: {'opacity': 1, **({'scale': 1.0} if with_scale else {})},
+                    duration: {'opacity': 1, **({'scale': 1.0} if with_scale else {})},
+                }
+                return [dict(time=t, **props) for t, props in sorted(kfs_map.items())]
+
+            if horizontal:
+                arrow_w = max(22, min(42, w // (n_steps * 5)))
+                card_w = max(40, (w - arrow_w * (n_steps - 1)) // n_steps)
+                card_h = max(48, min(h, int(card_w * 0.72), 180))
+                card_y = (h - card_h) // 2
+                for i, step_label in enumerate(steps):
+                    cx0 = i * (card_w + arrow_w)
+                    t_step = start + i * step_interval
+                    is_last = (i == n_steps - 1)
+                    card_bg = 'rgba(0,75,94,.86)' if is_last else 'rgba(19,32,55,.84)'
+                    kfs_card = _stagger_kfs(t_step, with_scale=True)
+                    output.append(dict(
+                        type='backdrop_card', x=cx0, y=card_y, width=card_w, height=card_h,
+                        background=card_bg, border_radius=14,
+                        border_color=accent if is_last else 'rgba(255,255,255,0.18)',
+                        border_width=2 if is_last else 1,
+                        keyframes=kfs_card,
+                    ))
+                    pad_x, pad_y = max(6, card_w // 14), max(6, card_h // 10)
+                    content, size, block = _fit(
+                        step_label, max(16, card_w - 2 * pad_x), max(16, card_h - 2 * pad_y), 36
+                    )
+                    output.append(dict(
+                        type='text', x=cx0 + pad_x, y=card_y + (card_h - block) // 2,
+                        width=max(16, card_w - 2 * pad_x), height=block,
+                        content=content, font_size=size, font_color=text_color,
+                        line_height=1.25, text_align='center',
+                        text_shadow='0 2px 5px #101828',
+                        **({'font_family': font} if isinstance(font, str) else {}),
+                        keyframes=kfs_card,
+                    ))
+                    if not is_last:
+                        ax0 = cx0 + card_w
+                        arrow_size = max(20, min(34, arrow_w - 4))
+                        arrow_h = math.ceil(arrow_size * 1.2)
+                        output.append(dict(
+                            type='text', x=ax0, y=card_y + (card_h - arrow_h) // 2,
+                            width=arrow_w, height=arrow_h,
+                            content='→', font_size=arrow_size, font_color=accent,
+                            line_height=1.2, text_align='center', font_weight='bold',
+                            **({'font_family': font} if isinstance(font, str) else {}),
+                            keyframes=_stagger_kfs(t_step + step_enter * 0.5, with_scale=False),
+                        ))
+            else:
+                arrow_h = max(20, min(36, h // (n_steps * 4)))
+                card_h = max(36, (h - arrow_h * (n_steps - 1)) // n_steps)
+                card_w = w
+                for i, step_label in enumerate(steps):
+                    cy0 = i * (card_h + arrow_h)
+                    t_step = start + i * step_interval
+                    is_last = (i == n_steps - 1)
+                    card_bg = 'rgba(0,75,94,.86)' if is_last else 'rgba(19,32,55,.84)'
+                    kfs_card = _stagger_kfs(t_step, with_scale=True)
+                    output.append(dict(
+                        type='backdrop_card', x=0, y=cy0, width=card_w, height=card_h,
+                        background=card_bg, border_radius=14,
+                        border_color=accent if is_last else 'rgba(255,255,255,0.18)',
+                        border_width=2 if is_last else 1,
+                        keyframes=kfs_card,
+                    ))
+                    pad_x, pad_y = max(10, card_w // 20), max(4, card_h // 10)
+                    content, size, block = _fit(
+                        step_label, max(16, card_w - 2 * pad_x), max(16, card_h - 2 * pad_y), 36
+                    )
+                    output.append(dict(
+                        type='text', x=pad_x, y=cy0 + (card_h - block) // 2,
+                        width=max(16, card_w - 2 * pad_x), height=block,
+                        content=content, font_size=size, font_color=text_color,
+                        line_height=1.25, text_align='center',
+                        text_shadow='0 2px 5px #101828',
+                        **({'font_family': font} if isinstance(font, str) else {}),
+                        keyframes=kfs_card,
+                    ))
+                    if not is_last:
+                        ay0 = cy0 + card_h
+                        arrow_size = max(16, min(28, arrow_h - 2))
+                        output.append(dict(
+                            type='text', x=0, y=ay0, width=card_w, height=arrow_h,
+                            content='↓', font_size=arrow_size, font_color=accent,
+                            line_height=1.1, text_align='center', font_weight='bold',
+                            **({'font_family': font} if isinstance(font, str) else {}),
+                            keyframes=_stagger_kfs(t_step + step_enter * 0.5, with_scale=False),
+                        ))
     elif kind == 'bullet_list':
         text('\n'.join('• '+item for item in node.items), whole, 48)
     elif kind == 'quote_callout':
