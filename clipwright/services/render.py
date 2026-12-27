@@ -2327,7 +2327,8 @@ class RenderService:
         return await loop.run_in_executor(_ffmpeg_pool, ctx.run, partial(sync_fn, *args))
 
     async def render(self, timeline: Timeline, output_path: str | Path = "out.mp4",
-                     *, width=1920, height=1080, fps=30.0, bitrate="5M",
+                     *, width: int | None = None, height: int | None = None,
+                     fps: float | None = None, bitrate="5M",
                      audio_bitrate="192k", audio_file_path="", bgm_file_path="",
                      progress_callback=None, enable_progress=True,
                      cancel_id: str | None = None,
@@ -2337,6 +2338,11 @@ class RenderService:
                      loudnorm_enabled: bool = True,
                      plugin_host: Any = None,
                      plugin_scope: dict[str, Any] | None = None) -> RenderResult:
+        # 缺省宽高/帧率跟随 timeline 自身画布（支持 9:16 竖屏 1080x1920 / 720p 等），
+        # 显式传入 width/height/fps 时仍以调用方参数为准。
+        width = int(width) if width is not None else int(getattr(timeline, "width", 0) or 1920)
+        height = int(height) if height is not None else int(getattr(timeline, "height", 0) or 1080)
+        fps = float(fps) if fps is not None else float(getattr(timeline, "fps", 0) or 30.0)
         # 审计 P0 修复：取消标识注入 context，线程池内 ffmpeg 调用可感知并 terminate
         _CURRENT_CANCEL_ID.set(cancel_id)
         # Phase 3.3: 单次渲染编码器/像素格式覆盖注入 context（随 ctx.run 传播）
