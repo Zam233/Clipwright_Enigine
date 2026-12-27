@@ -401,6 +401,70 @@ def bake_scrim_into_mov(
         return None
 
 
+def sample_overlay_luma(mov: str) -> float:
+    """采样动画 MOV 中段不透明前景像素的平均亮度（0-255）。失败或全透明返回 -1。"""
+    png = None
+    try:
+        import tempfile
+        from PIL import Image
+
+        if not mov or not Path(mov).is_file():
+            return -1.0
+        _w, _h, _fps, dur = probe_frame(mov)
+        at = max(0.0, dur * 0.5) if dur > 0 else 0.0
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            png = fh.name
+        r = _run([
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{at:.3f}", "-i", mov,
+            "-frames:v", "1", "-pix_fmt", "rgba", png,
+        ])
+        if r.returncode != 0:
+            return -1.0
+        with Image.open(png) as im:
+            rgba = im.convert("RGBA")
+            w, h = rgba.size
+            if w > 320:
+                rgba = rgba.resize((320, max(1, int(h * 320 / w))), Image.Resampling.BILINEAR)
+            data = rgba.tobytes()
+        total = 0.0
+        count = 0
+        for idx in range(0, len(data), 4):
+            a = data[idx + 3]
+            if a < 64:
+                continue
+            r_c, g_c, b_c = data[idx], data[idx + 1], data[idx + 2]
+            total += 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+            count += 1
+        return (total / count) if count > 0 else -1.0
+    except Exception:  # noqa: BLE001
+        return -1.0
+    finally:
+        if png:
+            Path(png).unlink(missing_ok=True)
+
+
+def needs_dark_scrim(
+    video: str,
+    mov: str,
+    at_sec: float,
+    light_threshold: float = DEFAULT_LIGHT_THRESHOLD,
+    *,
+    dark_fg_threshold: float = 115.0,
+) -> bool:
+    """判定亮背景上的动画是否真的需要深色底板。
+
+    背景偏亮且前景本身已是深色字/深色图形（如暖纸手绘风深墨文字）时，
+    烘焙黑色 scrim 会把「浅底深字」毁成「黑框黑字」，必须跳过。
+    """
+    if not should_scrim(video, at_sec, light_threshold):
+        return False
+    fg_luma = sample_overlay_luma(mov)
+    if 0.0 <= fg_luma < float(dark_fg_threshold):
+        return False
+    return True
+
+
 __all__ = [
     "DEFAULT_LIGHT_THRESHOLD",
     "DEFAULT_SCRIM_ALPHA",
@@ -408,8 +472,10 @@ __all__ = [
     "DEFAULT_SCRIM_GROW",
     "bake_scrim_into_mov",
     "build_scrim_mov",
+    "needs_dark_scrim",
     "probe_frame",
     "sample_brightness",
+    "sample_overlay_luma",
     "scrim_frame",
     "settings_of",
     "should_scrim",
