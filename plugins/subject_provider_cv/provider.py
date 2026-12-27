@@ -1,7 +1,7 @@
 """OpenCV / MediaPipe 本地主体检测 Provider（M4 B4.4）。
 
 - 懒加载本地视觉依赖：仅在实际可用性探测 / 检测时才导入，模块导入本身零重量级依赖；
-- 优先尝试 MediaPipe（若已安装）与 OpenCV Haar 级联（若当前 OpenCV 版本仍提供），
+- 优先尝试 MediaPipe（FaceDetection + 可选 Pose）与 OpenCV（YuNet FaceDetectorYN / Haar 级联），
   否则以通用像素算法（背景估计 + 前景连通域 + 肤色/轮廓分割）输出归一化 faces/persons；
 - 不依赖文件名或固定坐标特判，纯背景/无主体画面不会误报人物。
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -79,6 +80,13 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
         "local": True,
         "priority": 100,
         "backends": ["mediapipe", "opencv"],
+        "detectors": [
+            "mediapipe_face",
+            "mediapipe_pose",
+            "opencv_yunet",
+            "opencv_haar",
+            "fg_skin",
+        ],
         "supports_frames": True,
     }
 
@@ -89,10 +97,12 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
         backend: str = "auto",
         min_confidence: float = 0.35,
         enable_pose: bool = True,
+        yunet_model_path: str | None = None,
     ) -> None:
         self.backend = str(backend or "auto").strip().lower()
         self.min_confidence = float(min_confidence)
         self.enable_pose = bool(enable_pose)
+        self.yunet_model_path = str(yunet_model_path).strip() if yunet_model_path else ""
         if config:
             self.configure(config)
 
@@ -113,6 +123,8 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
                 self.enable_pose = val.strip().lower() not in ("false", "0", "no", "off")
             else:
                 self.enable_pose = bool(val)
+        if "yunet_model_path" in src and src.get("yunet_model_path") is not None:
+            self.yunet_model_path = str(src.get("yunet_model_path") or "").strip()
 
     def is_available(self) -> bool:
         """动态检测本地依赖：mediapipe 缺失但 cv2 可用仍视为可用；两者皆无则 False。"""
@@ -244,6 +256,81 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
                 )
         return comps
 
+    def _resolve_yunet_model(self, cv2: Any) -> Optional[Path]:
+        """定位本地 OpenCV YuNet ONNX 模型文件（存在即启用，缺省静默回落 Haar）。"""
+        candidates: list[Path] = []
+        for raw in (
+            self.yunet_model_path,
+            os.environ.get("CLIPWRIGHT_YUNET_MODEL_PATH", ""),
+        ):
+            text = str(raw or "").strip()
+            if text:
+                candidates.append(Path(text))
+
+        plugin_models = Path(__file__).resolve().parent / "models"
+        if plugin_models.is_dir():
+            candidates.extend(sorted(plugin_models.glob("face_detection_yunet*.onnx")))
+            candidates.append(plugin_models / "yunet.onnx")
+
+        cv2_data = getattr(cv2, "data", None) if cv2 is not None else None
+        haar_dir = getattr(cv2_data, "haarcascades", None) if cv2_data is not None else None
+        if isinstance(haar_dir, str) and haar_dir:
+            parent = Path(haar_dir).parent
+            if parent.is_dir():
+                candidates.extend(sorted(parent.glob("face_detection_yunet*.onnx")))
+
+        for path in candidates:
+            try:
+                if path.is_file():
+                    return path
+            except OSError:
+                continue
+        return None
+
+    def _detect_yunet_faces(
+        self, cv2: Any, bgr: Any
+    ) -> list[tuple[int, int, int, int, float]]:
+        """若当前 OpenCV 提供 FaceDetectorYN 且本地存在 YuNet 模型，运行 YuNet 人脸检测。"""
+        if cv2 is None:
+            return []
+        yn_cls = getattr(cv2, "FaceDetectorYN", None)
+        creator = getattr(yn_cls, "create", None) if yn_cls is not None else None
+        if creator is None:
+            creator = getattr(cv2, "FaceDetectorYN_create", None)
+        if creator is None:
+            return []
+        model_path = self._resolve_yunet_model(cv2)
+        if model_path is None:
+            return []
+        rects: list[tuple[int, int, int, int, float]] = []
+        try:
+            h, w = bgr.shape[:2]
+            score_thr = max(0.1, min(0.95, float(self.min_confidence)))
+            det = creator(str(model_path), "", (int(w), int(h)), score_thr, 0.3, 5000)
+            if hasattr(det, "setInputSize"):
+                det.setInputSize((int(w), int(h)))
+            res = det.detect(bgr)
+            faces = res[1] if isinstance(res, tuple) and len(res) >= 2 else res
+            if faces is None:
+                return []
+            for row in faces:
+                if len(row) < 4:
+                    continue
+                x, y, bw, bh = int(round(float(row[0]))), int(round(float(row[1]))), int(round(float(row[2]))), int(round(float(row[3])))
+                if bw <= 0 or bh <= 0:
+                    continue
+                if len(row) >= 15:
+                    score = float(row[14])
+                elif len(row) >= 5:
+                    score = float(row[-1])
+                else:
+                    score = 0.90
+                score = max(0.0, min(1.0, score))
+                rects.append((x, y, bw, bh, score))
+        except Exception:  # noqa: BLE001
+            return []
+        return rects
+
     def _detect_haar_faces(self, cv2: Any, bgr: Any) -> list[tuple[int, int, int, int]]:
         """若当前 OpenCV 版本仍提供 CascadeClassifier，则运行 Haar 正面/侧面检测。"""
         classifier_cls = getattr(cv2, "CascadeClassifier", None) if cv2 is not None else None
@@ -273,18 +360,21 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
             return []
         return rects
 
-    def _detect_mediapipe_faces(self, mp: Any, rgb: Any) -> list[tuple[int, int, int, int]]:
+    def _detect_mediapipe_faces(
+        self, mp: Any, rgb: Any
+    ) -> list[tuple[int, int, int, int, float]]:
         """若已安装 MediaPipe，尝试其 FaceDetection 解决方案（失败静默回落）。"""
         if mp is None:
             return []
-        rects: list[tuple[int, int, int, int]] = []
+        rects: list[tuple[int, int, int, int, float]] = []
         try:
             solutions = getattr(mp, "solutions", None)
             face_mod = getattr(solutions, "face_detection", None) if solutions is not None else None
             if face_mod is None:
                 return []
             h, w = rgb.shape[:2]
-            with face_mod.FaceDetection(model_selection=0, min_detection_confidence=0.5) as det:
+            min_det = max(0.1, min(0.95, float(self.min_confidence)))
+            with face_mod.FaceDetection(model_selection=0, min_detection_confidence=min_det) as det:
                 res = det.process(rgb)
                 for d in (getattr(res, "detections", None) or []):
                     box = d.location_data.relative_bounding_box
@@ -292,11 +382,67 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
                     y = int(max(0.0, box.ymin) * h)
                     bw = int(max(0.0, box.width) * w)
                     bh = int(max(0.0, box.height) * h)
+                    scores = getattr(d, "score", None) or []
+                    conf = float(scores[0]) if scores else 0.92
+                    conf = max(0.0, min(1.0, conf))
                     if bw > 0 and bh > 0:
-                        rects.append((x, y, bw, bh))
+                        rects.append((x, y, bw, bh, conf))
         except Exception:  # noqa: BLE001
             return []
         return rects
+
+    def _detect_mediapipe_pose(
+        self, mp: Any, rgb: Any
+    ) -> list[tuple[int, int, int, int, float]]:
+        """若已安装 MediaPipe 且启用 enable_pose，尝试 Pose 估计人物躯干框（失败静默回落）。"""
+        if mp is None or not self.enable_pose:
+            return []
+        try:
+            solutions = getattr(mp, "solutions", None)
+            pose_mod = getattr(solutions, "pose", None) if solutions is not None else None
+            if pose_mod is None:
+                return []
+            h, w = rgb.shape[:2]
+            min_det = max(0.1, min(0.95, float(self.min_confidence)))
+            vis_thr = max(0.25, float(self.min_confidence) * 0.7)
+            with pose_mod.Pose(
+                static_image_mode=True,
+                model_complexity=0,
+                min_detection_confidence=min_det,
+            ) as pose:
+                res = pose.process(rgb)
+                lm_container = getattr(res, "pose_landmarks", None)
+                landmarks = getattr(lm_container, "landmark", None) if lm_container is not None else None
+                if not landmarks:
+                    return []
+                xs: list[float] = []
+                ys: list[float] = []
+                vis_scores: list[float] = []
+                for lm in landmarks:
+                    vis = float(getattr(lm, "visibility", 1.0))
+                    if vis < vis_thr:
+                        continue
+                    lx = max(0.0, min(1.0, float(getattr(lm, "x", 0.0))))
+                    ly = max(0.0, min(1.0, float(getattr(lm, "y", 0.0))))
+                    xs.append(lx * w)
+                    ys.append(ly * h)
+                    vis_scores.append(max(0.0, min(1.0, vis)))
+                if len(xs) < 3:
+                    return []
+                x0, x1 = min(xs), max(xs)
+                y0, y1 = min(ys), max(ys)
+                bw = max(1.0, x1 - x0)
+                bh = max(1.0, y1 - y0)
+                pad_x = bw * 0.06
+                pad_y = bh * 0.06
+                px0 = max(0.0, x0 - pad_x)
+                py0 = max(0.0, y0 - pad_y)
+                px1 = min(float(w), x1 + pad_x)
+                py1 = min(float(h), y1 + pad_y)
+                conf = sum(vis_scores) / float(len(vis_scores))
+                return [(int(round(px0)), int(round(py0)), int(round(px1 - px0)), int(round(py1 - py0)), conf)]
+        except Exception:  # noqa: BLE001
+            return []
 
     def _to_box(
         self,
@@ -357,12 +503,17 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
         backend = str(self.backend or "auto").strip().lower()
 
         raw_faces: list[tuple[int, int, int, int, float, str]] = []
-        # 1) MediaPipe（auto / mediapipe 且有安装）
+        pose_persons: list[tuple[int, int, int, int, float]] = []
+        # 1) MediaPipe FaceDetection + 可选 Pose（auto / mediapipe 且有安装）
         if mp is not None and backend in ("auto", "mediapipe"):
-            for r in self._detect_mediapipe_faces(mp, rgb):
-                raw_faces.append((*r, 0.92, "face"))
-        # 2) OpenCV Haar（auto / opencv 且当前版本提供级联）
+            for (fx, fy, fw, fh, fconf) in self._detect_mediapipe_faces(mp, rgb):
+                raw_faces.append((fx, fy, fw, fh, fconf, "face"))
+            if self.enable_pose:
+                pose_persons.extend(self._detect_mediapipe_pose(mp, rgb))
+        # 2) OpenCV YuNet（优先）+ Haar 级联（auto / opencv 且当前版本提供）
         if cv2 is not None and backend in ("auto", "opencv"):
+            for (fx, fy, fw, fh, fconf) in self._detect_yunet_faces(cv2, bgr):
+                raw_faces.append((fx, fy, fw, fh, fconf, "face"))
             for r in self._detect_haar_faces(cv2, bgr):
                 raw_faces.append((*r, 0.88, "face"))
 
@@ -435,14 +586,49 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
         persons: list[NormalizedBox] = []
         salient: list[NormalizedBox] = []
         used_fg: set[int] = set()
+        used_pose: set[int] = set()
 
-        # 5) 由面部推导人物框（优先合并包含面部的前景连通域）
+        # 5) 由面部推导人物框（优先匹配 MediaPipe Pose 躯干框，其次合并包含面部的前景连通域）
         for (fx, fy, fw, fh, fconf, _label) in face_pixels[:5]:
             fbox = self._to_box(fx, fy, fw, fh, w, h, fconf, "face")
             if fbox is not None:
                 faces.append(fbox)
             f_rect = (float(fx), float(fy), float(fx + fw), float(fy + fh))
             f_cx, f_cy = fx + fw * 0.5, fy + fh * 0.5
+
+            best_pose_idx: Optional[int] = None
+            best_pose_score = 0.0
+            for pidx, (px, py, pw, ph, pconf) in enumerate(pose_persons):
+                if pidx in used_pose:
+                    continue
+                p_rect = (float(px), float(py), float(px + pw), float(py + ph))
+                contains = (px <= f_cx <= px + pw) and (py <= f_cy <= py + ph)
+                overlap = _iou(p_rect, f_rect)
+                if contains or overlap > 0.1:
+                    score = (1.0 if contains else 0.0) + overlap + pconf * 0.2
+                    if score > best_pose_score:
+                        best_pose_score = score
+                        best_pose_idx = pidx
+
+            if best_pose_idx is not None:
+                used_pose.add(best_pose_idx)
+                px, py, pw, ph, pconf = pose_persons[best_pose_idx]
+                ux0 = min(fx, px)
+                uy0 = min(fy, py)
+                ux1 = max(fx + fw, px + pw)
+                uy1 = max(fy + fh, py + ph)
+                pbox = self._to_box(
+                    ux0, uy0, ux1 - ux0, uy1 - uy0, w, h, max(pconf, min(0.95, fconf * 0.95)), "person"
+                )
+                # 同步标记与该人体框重叠的前景块避免重复记为 salient
+                pose_union = (float(ux0), float(uy0), float(ux1), float(uy1))
+                for idx, (cx, cy, cw, ch, _area) in enumerate(fg_comps):
+                    if _iou(pose_union, (float(cx), float(cy), float(cx + cw), float(cy + ch))) > 0.2:
+                        used_fg.add(idx)
+                if pbox is not None:
+                    persons.append(pbox)
+                continue
+
             best_idx: Optional[int] = None
             best_score = 0.0
             for idx, (cx, cy, cw, ch, _area) in enumerate(fg_comps):
@@ -475,6 +661,18 @@ class CvSubjectDetectorProvider(SubjectDetectorProvider):
                 pbox = self._to_box(px0, py0, pw, ph, w, h, min(0.88, fconf * 0.9), "person")
             if pbox is not None:
                 persons.append(pbox)
+
+        # 5b) 未匹配到人脸但 MediaPipe Pose 检出的人体框（如侧身/背身口播镜头）
+        for pidx, (px, py, pw, ph, pconf) in enumerate(pose_persons):
+            if pidx in used_pose:
+                continue
+            pbox = self._to_box(px, py, pw, ph, w, h, pconf, "person")
+            if pbox is not None:
+                persons.append(pbox)
+                p_rect = (float(px), float(py), float(px + pw), float(py + ph))
+                for idx, (cx, cy, cw, ch, _area) in enumerate(fg_comps):
+                    if _iou(p_rect, (float(cx), float(cy), float(cx + cw), float(cy + ch))) > 0.2:
+                        used_fg.add(idx)
 
         # 6) 剩余大块前景作为显著区域（如白板/道具）；纯背景无前景则列表为空
         for idx, (cx, cy, cw, ch, area) in enumerate(fg_comps):
