@@ -894,11 +894,19 @@ class StyleBible(BaseModel):
         resolved_theme_id = (resolved_theme_id or DEFAULT_VISUAL_THEME_ID).strip().lower()
 
         spec = _theme_spec(resolved_theme_id)
-        theme_name = theme_obj_name or str(spec.get("name") or resolved_theme_id)
+        # 当上层显式覆盖 visual_theme_id（与旧 blueprint 里附带的 visual_theme.id 不同）时，
+        # 丢弃旧 theme 对象的名称与 tokens，避免旧主题色板回灌覆盖新主题。
+        theme_obj_matches = (not theme_obj_id) or (
+            theme_obj_id.strip().lower() == resolved_theme_id
+        )
+        theme_name = (
+            (theme_obj_name if theme_obj_matches else "")
+            or str(spec.get("name") or resolved_theme_id)
+        )
 
         # ── 1. 色板：主题基线 → tokens → 显式 palette ────────────
         palette = dict(spec.get("palette") or {})
-        if theme_tokens:
+        if theme_tokens and theme_obj_matches:
             palette = _merge_tokens_into_palette(palette, theme_tokens)
         # 若传入的是已知内置 warm_paper_handdrawn，锁定 #f5efe6 暖纸底（不被 CSS
         # token 的旧 #FAF6EE 或任何 #111111 默认劫持）；显式 palette 覆盖时除外。
