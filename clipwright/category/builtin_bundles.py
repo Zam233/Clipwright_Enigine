@@ -225,20 +225,20 @@ BUILTIN_TYPE_BUNDLES: dict[str, CreativeBundle] = {
         stage_orchestration={
             "recommended_order": [
                 "structure",
-                "material",
                 "audio",
+                "material",
                 "edit",
                 "animation",
                 "quality",
             ],
             "optional_stages": [],
             "stage_notes": {
-                "material": "先备齐产品特写与实测对比画面",
-                "audio": "先锁定结论前置的口播评测稿与字幕",
+                "audio": "先锁定结论前置的口播评测稿与词级字幕，确定各论点时长",
+                "material": "按口播评测节点备齐产品特写与实测对比画面",
                 "edit": "按论点与实测证据组织对比剪辑",
                 "animation": "用规格表与柱状图呈现可验证数据差异",
             },
-            "rationale": "评测类型先固定实测素材与结论口播，再剪辑与动画强化参数对比",
+            "rationale": "评测类型先锁定结论口播与时长再匹配实测特写画面，剪辑与动画紧贴参数对比节拍",
         },
     ),
     "kichiku_fastcut": _bundle(
