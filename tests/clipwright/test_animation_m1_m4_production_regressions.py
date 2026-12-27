@@ -1118,7 +1118,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
         "elements": [
             {
                 "type": "text",
-                "content": "中国新能源汽车年销量四年间从三百五十二万辆飙升至一千二百八十六万辆",
+                "content": "中国新能源汽车年销量四年翻三倍",
                 "x": 120,
                 "y": 60,
                 "font_size": 36,
