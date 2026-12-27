@@ -375,9 +375,15 @@ def normalize_mg_layout(mg_def: dict[str, Any]) -> tuple[dict[str, Any], list[st
             new_dur = round(need, 2)
             out["duration_sec"] = new_dur
             if old_dur > 0:
-                for e in out.get("elements", []) or []:
-                    if isinstance(e, dict):
+                def _extend_tree(nodes: list[Any]) -> None:
+                    for e in nodes or []:
+                        if not isinstance(e, dict):
+                            continue
                         _extend_element_keyframes(e, old_dur, new_dur)
+                        if isinstance(e.get("children"), list):
+                            _extend_tree(e["children"])
+
+                _extend_tree(out.get("elements") or [])
             warnings.append(f"镜头延长到 {new_dur}s 以满足阅读时间")
     except Exception:
         pass
