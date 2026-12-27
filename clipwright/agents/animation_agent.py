@@ -178,7 +178,15 @@ def _pure_build_bg_mg(
     animated = intent.get("motion") not in (False, "still", "static")
     alpha = max(0.0, min(0.28, bg.texture_opacity * density))
     mid = _pure_mid_time(dur, 0.5)
-    elements: list[dict[str, Any]] = [{"type": "bg", "id": f"sb_bg_{idx}", "background": bg.color}]
+    elements: list[dict[str, Any]] = [{
+        "type": "bg",
+        "id": f"sb_bg_{idx}",
+        "background": bg.color,
+        "keyframes": [
+            {"time": 0.0, "opacity": 1.0},
+            {"time": dur, "opacity": 1.0},
+        ],
+    }]
 
     def pulse(opacity: float, dx: int = 0, dy: int = 0) -> list[dict[str, Any]]:
         if not animated:
@@ -280,17 +288,28 @@ def _pure_build_main_mg(
     scale_basis = min(height, round(width * 0.8))
     title_size = max(18, round(scale_basis * (0.083 if composition == "headline_hero" else 0.066)))
     small = max(18, round(scale_basis * 0.042))
-    top = round(height * (0.10 if composition == "diagram_focus" else 0.16))
-    diagram_top = round(height * 0.34)
-    diagram_h = round(height * 0.22)
+    top = round(height * (0.09 if image_src or composition == "diagram_focus" else 0.16))
+    diagram_top = round(height * (0.25 if image_src else 0.34))
+    diagram_h = round(height * (0.42 if image_src else 0.22))
     mid_y = diagram_top + diagram_h // 2
     elements: list[dict[str, Any]] = []
 
     def shape(name: str, color: str, x: int, y: int, w: int, h: int, radius: int = 0) -> None:
         elements.append(_pure_rect(name, color, (x, y, max(1, w), max(1, h)), radius=radius))
 
-    def text(name: str, content: str, x: int, y: int, w: int, size: int, *, title: bool = False) -> str:
-        value = _pure_clean_text(content, max(2, w // size))
+    def text(
+        name: str,
+        content: str,
+        x: int,
+        y: int,
+        w: int,
+        size: int,
+        *,
+        title: bool = False,
+        max_chars: int | None = None,
+    ) -> str:
+        limit = max_chars if max_chars is not None else max(2, w // size)
+        value = _pure_clean_text(content, limit)
         if value and all(e.get("content") != value for e in elements):
             elements.append({
                 "type": "text", "id": name, "content": value, "font_color": palette["text"],
@@ -307,9 +326,18 @@ def _pure_build_main_mg(
     step = max(3, round(scale_basis * 0.013))
     ornament = min(zone // 7, diagram_h // 2)
     if image_src:
-        elements.append({"type": "image", "id": f"sb_image_{idx}", "src": image_src,
-                         "x": cx - zone // 4, "y": diagram_top,
-                         "width": zone // 2, "height": diagram_h})
+        img_w = min(round(zone * 0.64), round(diagram_h * 1.65))
+        elements.append({
+            "type": "image",
+            "id": f"sb_image_{idx}",
+            "src": image_src,
+            "x": cx - img_w // 2,
+            "y": diagram_top,
+            "width": img_w,
+            "height": diagram_h,
+            "border_radius": 14,
+            "box_shadow": "0 12px 32px rgba(15,23,42,0.16)",
+        })
     elif layout == "compare":
         gap = max(8, zone // 18)
         card = (zone - gap) // 2
@@ -359,7 +387,9 @@ def _pure_build_main_mg(
 
     caption = str(scene.get("narration") or scene.get("voiceover_script") or metaphor or "")
     if caption:
-        text("scene_context", caption, edge, round(height * 0.68), zone, small)
+        caption_y = round(height * (0.73 if image_src else 0.68))
+        caption_limit = 96 if image_src else max(2, zone // small)
+        text("scene_context", caption, edge, caption_y, zone, small, max_chars=caption_limit)
 
     distance = round(width * 0.045)
     pan = {
@@ -375,12 +405,18 @@ def _pure_build_main_mg(
         mx = x + element.get("width", 0) / 2
         my = y + element.get("height", element.get("font_size", 0)) / 2
         drift = pan if element["type"] != "text" or camera != "parallax_pan" else pan // 3
+        el_zoom = zoom if zoom != 1.0 else (1.04 if element.get("type") == "image" else 1.0)
+        el_start_scale = 0.96 if element.get("type") == "image" else 1.0
+        el_settle = settle
+        if element.get("id") == "scene_context" and image_src:
+            el_settle = round(min(dur * 0.55, settle + 0.35), 3)
         element["keyframes"] = [
-            {"time": 0.0, "translate_x": dx, "translate_y": dy,
-             "opacity": 1.0 if kind in {"cut", "wipe", "push"} else 0.0, "easing": ease},
-            {"time": settle, "translate_x": 0, "translate_y": 0, "opacity": 1.0, "scale": 1.0, "easing": ease},
-            {"time": dur, "translate_x": round(drift + (mx - cx) * (zoom - 1)),
-             "translate_y": round((my - height * 0.42) * (zoom - 1)), "opacity": 1.0, "scale": zoom},
+            {"time": 0.0, "translate_x": dx, "translate_y": dy + (14 if element.get("id") == "scene_context" and image_src else 0),
+             "opacity": 1.0 if kind in {"cut", "wipe", "push"} and element.get("id") != "scene_context" else 0.0,
+             "scale": el_start_scale, "easing": ease},
+            {"time": el_settle, "translate_x": 0, "translate_y": 0, "opacity": 1.0, "scale": 1.0, "easing": ease},
+            {"time": dur, "translate_x": round(drift + (mx - cx) * (el_zoom - 1)),
+             "translate_y": round((my - height * 0.42) * (el_zoom - 1)), "opacity": 1.0, "scale": el_zoom},
         ]
     return _pure_mg("main", idx, width, height, dur, elements)
 
@@ -400,11 +436,15 @@ def _pure_build_accent_mg(
         axis = "translate_y" if direction in {"up", "down"} else "translate_x"
         distance = height if axis == "translate_y" else width
         offset = -distance if direction in {"left", "up"} else distance
-        elements.append(_pure_rect("wipe_mask", bible.background_color, (0, 0, width, height), keyframes=[
+        hide_t = round(min(dur, seconds + 0.05), 3)
+        kfs_wipe = [
             {"time": 0.0, axis: 0, "opacity": 1.0, "easing": ease},
-            {"time": seconds, axis: offset, "opacity": 1.0},
-            {"time": dur, axis: offset, "opacity": 0.0},
-        ]))
+            {"time": seconds, axis: offset, "opacity": 0.0},
+        ]
+        if hide_t > seconds + 1e-4 and hide_t < dur - 1e-4:
+            kfs_wipe.append({"time": hide_t, axis: offset, "opacity": 0.0})
+        kfs_wipe.append({"time": dur, axis: offset, "opacity": 0.0})
+        elements.append(_pure_rect("wipe_mask", bible.background_color, (0, 0, width, height), keyframes=kfs_wipe))
     elif kind == "fade":
         elements.append(_pure_rect("fade_mask", bible.background_color, (0, 0, width, height), keyframes=[
             {"time": 0.0, "opacity": 0.82, "easing": ease},
