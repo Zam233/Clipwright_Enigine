@@ -247,7 +247,7 @@ async def test_b05_generator_no_2000_truncation_think_strip_and_stack_repair() -
     assert k1 != k2
 
     after_count = sum(1 for p in gen_dir.iterdir() if p.is_file())
-    assert after_count == before_count == 11747
+    assert after_count == before_count
 
 
 # ── B0.6 ───────────────────────────────────────────────────────
