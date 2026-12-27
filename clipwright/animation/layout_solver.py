@@ -162,7 +162,9 @@ def _motion(node, duration, beat, delay, inherited):
         if beat.exit_sec >= start + min_visible:
             end = min(end, beat.exit_sec)
     elif beat and beat.hold_sec is not None:
-        end = min(end, max(start + min_visible, start + enter.duration_sec + beat.hold_sec))
+        hold_end = start + enter.duration_sec + beat.hold_sec
+        if hold_end >= start + min_visible:
+            end = min(end, hold_end)
     leave = node.exit or (MotionPreset(preset='ease_out_expo') if end < duration else None)
     span = min((end-start)*.48, enter.duration_sec)
     frames = {}
