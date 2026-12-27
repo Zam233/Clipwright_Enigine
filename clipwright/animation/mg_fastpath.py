@@ -1898,6 +1898,41 @@ def _encoder_args(codec: str) -> list[str]:
     return encoder_args(codec)
 
 
+def _design_canvas_size(mg_def: dict, frame_size: tuple[int, int]) -> tuple[int, int]:
+    """返回 mg_def 声明的设计画布尺寸（未声明或非法时回落 target frame_size）。
+
+    当导出分辨率（如 1920x1080 或 720p 草稿）与 mg_def 自身设计画布（如 1280x720）
+    不同时，必须先在设计画布坐标系完成布局与合成，再等比缩放到目标 frame_size；
+    否则会出现元素缩在左上角 2/3 或被右下裁切，与 Chrome 路径表现不一致。
+    """
+    tw, th = int(frame_size[0]), int(frame_size[1])
+    try:
+        sw = int(round(float(mg_def.get("width") or 0)))
+        sh = int(round(float(mg_def.get("height") or 0)))
+    except (TypeError, ValueError):
+        return (tw, th)
+    if sw > 0 and sh > 0:
+        return (sw, sh)
+    return (tw, th)
+
+
+def _fit_rgba_frame(frame: Any, target_size: tuple[int, int]) -> Any:
+    """等比缩放并透明居中填充 RGBA 帧到 target_size（与 ffmpeg scale+pad 语义一致）。"""
+    tw, th = int(target_size[0]), int(target_size[1])
+    if frame.size == (tw, th):
+        return frame
+    from PIL import Image
+
+    sw, sh = frame.size
+    ratio = min(tw / max(1, sw), th / max(1, sh))
+    nw = max(1, int(round(sw * ratio)))
+    nh = max(1, int(round(sh * ratio)))
+    resized = frame.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+    canvas.paste(resized, ((tw - nw) // 2, (th - nh) // 2), resized)
+    return canvas
+
+
 def render_frames(
     mg_def: dict,
     frames_dir: str | Path,
@@ -1909,17 +1944,22 @@ def render_frames(
     save_png: bool = True,
 ) -> tuple[list[Path], float]:
     """逐帧渲染 PNG（`save_png=False` 时只合成不落盘，交给 `encode_raw` 走管道）。"""
+    w, h = int(frame_size[0]), int(frame_size[1])
+    src_w, src_h = _design_canvas_size(mg_def, (w, h))
     specs = _build_specs(mg_def, {**(params or {}), **(variables or {})})
-    specs = layout_specs(specs, *frame_size)
+    specs = layout_specs(specs, src_w, src_h)
     dur = float(mg_def.get("duration_sec") or 0)
     n = max(1, int(round(dur * fps)))
     out = Path(frames_dir)
     out.mkdir(parents=True, exist_ok=True)
     cache: dict = {}
     paths: list[Path] = []
+    need_scale = (src_w, src_h) != (w, h)
     for i in range(n):
         t = i / float(fps)
-        frame = composite_frame(specs, frame_size, t, dur, cache=cache)
+        frame = composite_frame(specs, (src_w, src_h), t, dur, cache=cache)
+        if need_scale:
+            frame = _fit_rgba_frame(frame, (w, h))
         if save_png:
             path = out / f"f{i:05d}.png"
             frame.save(path)
@@ -1943,23 +1983,31 @@ def encode_raw(
     if frame_count <= 0:
         return False
     w, h = int(frame_size[0]), int(frame_size[1])
+    src_w, src_h = _design_canvas_size(mg_def, (w, h))
     out_mov = Path(out_mov)
     out_mov.parent.mkdir(parents=True, exist_ok=True)
+    vf_args: list[str] = []
+    if (src_w, src_h) != (w, h):
+        vf_args = [
+            "-vf",
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1",
+        ]
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{src_w}x{src_h}",
         "-framerate", f"{float(fps):g}",
-        "-i", "-", *_encoder_args(codec), str(out_mov),
+        "-i", "-", *vf_args, *_encoder_args(codec), str(out_mov),
     ]
     cache: dict = {}
     stderr_chunks: list[bytes] = []
     try:
-        specs = layout_specs(_build_specs(mg_def, {**(params or {}), **(variables or {})}), w, h)
+        specs = layout_specs(_build_specs(mg_def, {**(params or {}), **(variables or {})}), src_w, src_h)
         dur = float(mg_def.get("duration_sec") or 0)
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE)
         for i in range(frame_count):
-            frame = composite_frame(specs, (w, h), i / float(fps), dur, cache=cache)
+            frame = composite_frame(specs, (src_w, src_h), i / float(fps), dur, cache=cache)
             proc.stdin.write(frame.tobytes())
         proc.stdin.close()
         rc = proc.wait(timeout=timeout)
