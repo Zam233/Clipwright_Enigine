@@ -829,3 +829,172 @@ def test_sync_text_animation_keeps_long_duration_and_digital_review_matches_prd(
 
     order = BUILTIN_TYPE_BUNDLES["digital_review"].stage_orchestration.recommended_order
     assert order == ["structure", "audio", "material", "edit", "animation", "quality"]
+
+
+@pytest.mark.asyncio
+async def test_scrim_skips_pure_animation_and_dark_foreground_overlays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipwright.services import anim_scrim
+    from clipwright.services.render import RenderService
+
+    assert RenderService._overlay_skips_scrim({"pure_animation": True, "layer": "main_anim"}) is True
+    assert RenderService._overlay_skips_scrim({"style_bible_locked": True}) is True
+    assert RenderService._overlay_skips_scrim({"allow_opaque_background": True}) is True
+    assert RenderService._overlay_skips_scrim({"layer": "bg_anim"}) is True
+    assert RenderService._overlay_skips_scrim({"layer": "accent_anim"}) is True
+    assert RenderService._overlay_skips_scrim({"mg_def": {"elements": [{"type": "bg"}]}}) is True
+    assert RenderService._overlay_skips_scrim({"layer": "main_anim", "mg_def": {"elements": [{"type": "text"}]}}) is False
+
+    # Dark foreground on bright background must NOT get a dark scrim
+    monkeypatch.setattr(anim_scrim, "should_scrim", lambda *_a, **_kw: True)
+    monkeypatch.setattr(anim_scrim, "sample_overlay_luma", lambda _m: 42.0)
+    assert anim_scrim.needs_dark_scrim("light.mp4", "dark_text.mov", 1.0, 140.0) is False
+    monkeypatch.setattr(anim_scrim, "sample_overlay_luma", lambda _m: 235.0)
+    assert anim_scrim.needs_dark_scrim("light.mp4", "white_text.mov", 1.0, 140.0) is True
+
+    baked_calls: list[str] = []
+    monkeypatch.setattr(
+        anim_scrim,
+        "bake_scrim_into_mov",
+        lambda src, out, **_kw: (baked_calls.append(src), out)[1],
+    )
+    svc = RenderService()
+    pairs = [("bg.mov", 0.0, 4.0), ("pure_main.mov", 0.0, 4.0), ("overlay_white.mov", 0.0, 4.0)]
+    metas = [
+        {"layer": "bg_anim", "pure_animation": True},
+        {"layer": "main_anim", "pure_animation": True, "style_bible_locked": True},
+        {"layer": "main_anim"},
+    ]
+    out = await svc._bake_scrims("light.mp4", pairs, overlays_meta=metas)
+    assert out[0][0] == "bg.mov"
+    assert out[1][0] == "pure_main.mov"
+    assert baked_calls == ["overlay_white.mov"]
+
+
+def test_counter_repair_synthesizes_early_settle_progress_without_breaking_explicit() -> None:
+    from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
+
+    mg_implicit = {
+        "duration_sec": 4.5,
+        "elements": [{
+            "type": "counter",
+            "x": 96,
+            "y": 240,
+            "from_val": 0,
+            "to_val": 3.8,
+            "decimals": 1,
+            "suffix": "×",
+            "keyframes": [
+                {"time": 0.0, "opacity": 0},
+                {"time": 0.4, "opacity": 1},
+                {"time": 4.5, "opacity": 1},
+            ],
+        }],
+    }
+    repaired, _fixes = repair_mg_json(mg_implicit)
+    ok, errs = validate_mg_json(repaired, strict_endpoints=True)
+    assert ok, errs
+    kfs = repaired["elements"][0]["keyframes"]
+    assert all("progress" in kf for kf in kfs)
+    assert kfs[0]["progress"] == 0.0
+    settle_kfs = [kf for kf in kfs if float(kf["progress"]) >= 0.999 and float(kf["time"]) < 4.4]
+    assert settle_kfs, kfs
+    assert float(settle_kfs[0]["time"]) <= 4.5 * 0.68 + 1e-6
+    assert kfs[-1]["progress"] == 1.0
+
+    # Explicit progress keyframes must stay intact
+    mg_explicit = {
+        "duration_sec": 4.0,
+        "elements": [{
+            "type": "counter",
+            "from_val": 0,
+            "to_val": 100,
+            "keyframes": [
+                {"time": 0.0, "progress": 0.0},
+                {"time": 2.0, "progress": 0.25},
+                {"time": 4.0, "progress": 1.0},
+            ],
+        }],
+    }
+    rep_exp, _ = repair_mg_json(mg_explicit)
+    assert [kf["progress"] for kf in rep_exp["elements"][0]["keyframes"]] == [0.0, 0.25, 1.0]
+
+
+def test_layout_solver_flow_steps_cards_and_widow_free_wrap() -> None:
+    from clipwright.animation.layout_solver import LayoutSolver
+    from clipwright.animation.mg.validator import validate_mg_json
+    from clipwright.schema.scene_graph import AnimationSceneGraph
+
+    graph = AnimationSceneGraph.model_validate({
+        "mode": "overlay",
+        "duration_sec": 4.5,
+        "layer": "main_anim",
+        "nodes": [
+            {"kind": "kinetic_headline", "title": "Transformer 推理全链路"},
+            {
+                "kind": "flow_steps",
+                "steps": ["输入提示词", "分词嵌入", "多头注意力", "KV Cache", "流式输出"],
+            },
+        ],
+    })
+    mg = LayoutSolver().solve(graph, width=1280, height=720)
+    ok, errs = validate_mg_json(mg, strict_endpoints=True)
+    assert ok, errs
+
+    headline_group = mg["elements"][0]
+    headline_text = headline_group["children"][0]["content"]
+    assert not headline_text.endswith("\n路"), repr(headline_text)
+
+    flow_group = mg["elements"][1]
+    cards = [c for c in flow_group["children"] if c.get("type") == "backdrop_card"]
+    arrows = [c for c in flow_group["children"] if c.get("type") == "text" and c.get("content") in ("→", "↓")]
+    assert len(cards) == 5
+    assert len(arrows) == 4
+    # Cards should reveal sequentially (staggered)
+    reveal_times = [
+        next(float(kf["time"]) for kf in c["keyframes"] if float(kf.get("opacity", 0)) >= 0.99)
+        for c in cards
+    ]
+    assert reveal_times == sorted(reveal_times) and reveal_times[-1] > reveal_times[0]
+
+
+def test_pure_animation_layers_valid_without_repair_large_image_and_hidden_wipe() -> None:
+    from clipwright.agents.animation_agent import (
+        _pure_build_accent_mg,
+        _pure_build_bg_mg,
+        _pure_build_main_mg,
+    )
+    from clipwright.animation.mg.validator import validate_mg_json
+    from clipwright.animation.style_bible import StyleBible
+    from clipwright.services.blueprint_resolver import BlueprintResolver
+
+    bible = StyleBible.from_blueprint(BlueprintResolver().resolve("explainer_animation"))
+    scene = {
+        "scene_id": "s1",
+        "title": "为什么天空是蓝色的？瑞利散射原理科普",
+        "narration": "太阳白光穿过大气层时，短波蓝光被空气分子强烈散射，因此我们抬头看到蔚蓝天空",
+        "background_intent": {"pattern": "paper_grain"},
+        "transition_intent": {"type": "wipe"},
+    }
+
+    bg_mg = _pure_build_bg_mg(bible, scene, 0, 1280, 720, 4.5)
+    ok_bg, errs_bg = validate_mg_json(bg_mg, strict_endpoints=True)
+    assert ok_bg, errs_bg
+
+    main_mg = _pure_build_main_mg(bible, scene, 0, 1280, 720, 4.5, image_src="data:image/png;base64,AA==")
+    ok_main, errs_main = validate_mg_json(main_mg, strict_endpoints=True)
+    assert ok_main, errs_main
+    img_el = next(el for el in main_mg["elements"] if el.get("type") == "image")
+    assert float(img_el["height"]) >= 720 * 0.35
+    assert float(img_el["keyframes"][-1]["scale"]) > 1.0
+    ctx_el = next(el for el in main_mg["elements"] if el.get("id") == "scene_context")
+    assert "蔚蓝天空" in str(ctx_el["content"])
+
+    accent_mg = _pure_build_accent_mg(bible, scene, 0, 1280, 720, 4.5)
+    ok_acc, errs_acc = validate_mg_json(accent_mg, strict_endpoints=True)
+    assert ok_acc, errs_acc
+    wipe_el = next(el for el in accent_mg["elements"] if el.get("id") == "wipe_mask")
+    # Immediately after transition finishes, wipe_mask must be hidden (opacity == 0.0)
+    after_enter = [kf for kf in wipe_el["keyframes"] if float(kf["time"]) > 0.0]
+    assert after_enter and all(float(kf.get("opacity", 1.0)) == 0.0 for kf in after_enter)
