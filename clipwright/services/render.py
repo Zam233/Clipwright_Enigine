@@ -2944,6 +2944,9 @@ class RenderService:
                                 anim_type=meta.get("anim_type") or "",
                                 layer=layer,
                                 category=str(meta.get("category") or "animation"),
+                                pure_animation=bool(meta.get("pure_animation")),
+                                style_bible_locked=bool(meta.get("style_bible_locked")),
+                                allow_opaque_background=bool(meta.get("allow_opaque_background")),
                             ),
                         ))
                     else:
@@ -4578,10 +4581,43 @@ class RenderService:
                 )
         return rep
 
-    async def _bake_scrims(self, video, pairs, progress_callback=None):
+    @staticmethod
+    def _overlay_skips_scrim(meta: dict[str, Any] | None) -> bool:
+        """纯动画 / 风格宪法托管层 / 背景层 / 转场强调层自带完整对比度设计，禁止烘黑底板。"""
+        if not isinstance(meta, dict):
+            return False
+        if (
+            meta.get("pure_animation")
+            or meta.get("style_bible_locked")
+            or meta.get("allow_opaque_background")
+        ):
+            return True
+        layer = str(meta.get("layer") or "").strip().lower()
+        if layer in ("bg_anim", "accent_anim"):
+            return True
+        mg_def = meta.get("mg_def")
+        if isinstance(mg_def, dict):
+            if str(mg_def.get("mode") or "").strip().lower() == "full_animation":
+                return True
+            if str(mg_def.get("layer") or "").strip().lower() in ("bg_anim", "accent_anim"):
+                return True
+            for el in mg_def.get("elements") or []:
+                if isinstance(el, dict) and str(el.get("type") or "").strip().lower() == "bg":
+                    return True
+        return False
+
+    async def _bake_scrims(
+        self,
+        video,
+        pairs,
+        progress_callback=None,
+        *,
+        overlays_meta: list[dict[str, Any] | None] | None = None,
+    ):
         """给浅背景上的动画片段烘焙半透明底板（PRD §7.4 渲染期兜底）。
 
-        判定：抽一帧算背景平均亮度，超过 `animation_scrim_light_threshold` 才做；
+        判定：抽一帧算背景平均亮度，超过 `animation_scrim_light_threshold` 且前景并非深色、
+        且不是纯动画/bg_anim/accent_anim 图层时才做；
         做法：把底板烧进动画 MOV（Python 逐帧合成，不改 ffmpeg 滤镜图）。
         任何失败都退回原 MOV——底板是体验优化，不能拖垮渲染。
         """
@@ -4592,10 +4628,23 @@ class RenderService:
             return pairs
         out: list[tuple[str, float, float]] = []
         baked_count = 0
-        for mov, start, dur in pairs:
+        for idx, (mov, start, dur) in enumerate(pairs):
+            meta = (
+                overlays_meta[idx]
+                if overlays_meta is not None and idx < len(overlays_meta)
+                else None
+            )
+            if self._overlay_skips_scrim(meta):
+                out.append((mov, start, dur))
+                continue
             try:
                 need = await asyncio.to_thread(
-                    anim_scrim.should_scrim, video, float(start), float(cfg["light_threshold"]))
+                    anim_scrim.needs_dark_scrim,
+                    video,
+                    mov,
+                    float(start),
+                    float(cfg["light_threshold"]),
+                )
             except Exception:  # noqa: BLE001
                 need = False
             if need:
@@ -4686,13 +4735,21 @@ class RenderService:
             # /M2: Phase 2 改单次 filter_complex 链式合成（N 个 MOV 只做 1 次
             # 全片重编，替代串行 N 次）；MOV>8 或命令行超限时由 chained 内部
             # 递归拆批；链式失败回退 per-MOV 逐个叠加。
-            pairs = [(mov, float(mg.get("start_sec", 0) or 0),
-                      float(mg.get("duration_sec", 0) or 0))
-                     for mg, mov in zip(hf_ov_local, movs)
-                     if not isinstance(mov, BaseException) and mov and _is_valid_video(mov)]
+            pair_rows = [
+                (
+                    (mov, float(mg.get("start_sec", 0) or 0), float(mg.get("duration_sec", 0) or 0)),
+                    mg,
+                )
+                for mg, mov in zip(hf_ov_local, movs)
+                if not isinstance(mov, BaseException) and mov and _is_valid_video(mov)
+            ]
+            pairs = [row[0] for row in pair_rows]
+            pair_metas = [row[1] for row in pair_rows]
             if len(pairs) != len(hf_ov_local):
                 self._record_overlay_error(f"{len(hf_ov_local) - len(pairs)} 个 MG 动画未生成可用画面")
-            pairs = await self._bake_scrims(video, pairs, progress_callback)
+            pairs = await self._bake_scrims(
+                video, pairs, progress_callback, overlays_meta=pair_metas
+            )
             await self._check_animation_motion(pairs)
             if pairs:
                 if progress_callback:
