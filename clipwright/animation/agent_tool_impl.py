@@ -502,6 +502,58 @@ async def read_file(root: str = ".", path: str = "", mode: str = "text", **_: An
     from clipwright.animation.agentic.workspace_tools import read_file as _read
     return _read(root, path, mode)
 
+def _expand_mg_def_for_visual_judge(
+    mg_def: dict[str, Any] | None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """在送入 visual_judge 前展开元素文本里的 {param} 占位符，确保确定性重叠/越界检测基于真实文案。"""
+    if not isinstance(mg_def, dict):
+        return mg_def
+    merged: dict[str, str] = {}
+    raw_defs = mg_def.get("params")
+    if isinstance(raw_defs, dict):
+        for k, v in raw_defs.items():
+            if isinstance(v, dict) and v.get("default") is not None:
+                merged[str(k)] = str(v["default"])
+            elif isinstance(v, (str, int, float)):
+                merged[str(k)] = str(v)
+    if isinstance(params, dict):
+        for k, v in params.items():
+            if v is not None:
+                merged[str(k)] = str(v)
+    if not merged:
+        return mg_def
+
+    def _fill_str(text: str) -> str:
+        out = text
+        for k, v in merged.items():
+            token = "{" + k + "}"
+            if token in out:
+                out = out.replace(token, v)
+        return out
+
+    def _walk(nodes: Any) -> Any:
+        if not isinstance(nodes, list):
+            return nodes
+        res = []
+        for el in nodes:
+            if not isinstance(el, dict):
+                res.append(el)
+                continue
+            copy_el = dict(el)
+            if isinstance(copy_el.get("content"), str):
+                copy_el["content"] = _fill_str(copy_el["content"])
+            if isinstance(copy_el.get("children"), list):
+                copy_el["children"] = _walk(copy_el["children"])
+            res.append(copy_el)
+        return res
+
+    expanded = dict(mg_def)
+    if isinstance(mg_def.get("elements"), list):
+        expanded["elements"] = _walk(mg_def["elements"])
+    return expanded
+
+
 async def visual_judge(
     mg_def: dict | None = None,
     texts: list[str] | None = None,
@@ -512,11 +564,13 @@ async def visual_judge(
 ) -> dict[str, Any]:
     """M2 B2.2：对当前 mg_def / 抽帧执行确定性硬检 + 可选 VLM 视觉体检。"""
     evidence_status = str(kwargs.pop("evidence_status", "") or "")
+    judge_params = kwargs.pop("params", None)
+    effective_mg_def = _expand_mg_def_for_visual_judge(mg_def, judge_params)
     try:
         from plugins.visual_judge.judge import VisualJudgeTool
 
         res = await VisualJudgeTool().execute(
-            mg_def=mg_def,
+            mg_def=effective_mg_def,
             texts=texts,
             frame_paths=frame_paths,
             mode=mode,
