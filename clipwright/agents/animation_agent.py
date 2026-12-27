@@ -2795,7 +2795,7 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
         motion = {"type": _motion_id or "fade_in", "reveal_sec": 0.4, "cursor": False}
         text_clip = Clip(
             id=_uid("tc"), kind=ClipKind.TEXT, asset_id="", track_id=text_track.id,
-            start_sec=vid_clip.start_sec, duration_sec=min(clip_duration, 6.0),
+            start_sec=vid_clip.start_sec, duration_sec=clip_duration,
             text=text_content, font="sans-serif", **style,
             metadata={
                 "anim_type": anim_id, "anim_name": anim_name,
