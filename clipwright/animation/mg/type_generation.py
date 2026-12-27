@@ -196,10 +196,11 @@ _PIXEL_MOTION_KEYS = (
 )
 _SCALE_MOTION_KEYS = ("scale", "scale_x", "scale_y")
 _ROTATE_MOTION_KEYS = ("rotate", "rotate_x", "rotate_y", "rotate_z")
+_PROGRESS_MOTION_KEYS = ("progress", "stroke_dashoffset")
 
 
 def _prop_threshold(key: str) -> float:
-    if key == "opacity":
+    if key == "opacity" or key in _PROGRESS_MOTION_KEYS:
         return 0.05
     if key in _SCALE_MOTION_KEYS:
         return 0.03
@@ -211,14 +212,22 @@ def _prop_threshold(key: str) -> float:
 def motion_report(mg_def: dict[str, Any], duration_s: float) -> dict[str, Any]:
     """「必须动」门禁：统计有可观测变化的非装饰元素。
 
-    区分像素位移（max_shift）、缩放（max_scale_span）、旋转（max_rotate_span），
-    避免把纯 scale / scale_x / scale_y / rotate 动画误判为“位移过小”。
+    区分像素位移（max_shift）、缩放（max_scale_span）、旋转（max_rotate_span）、
+    v2 进度/描边（max_progress_span），避免把纯 scale / rotate / counter / svg_path
+    / clip_wipe 动画误判为“位移过小”。
     """
-    numeric_keys = _PIXEL_MOTION_KEYS + _SCALE_MOTION_KEYS + _ROTATE_MOTION_KEYS + ("opacity",)
+    numeric_keys = (
+        _PIXEL_MOTION_KEYS
+        + _SCALE_MOTION_KEYS
+        + _ROTATE_MOTION_KEYS
+        + _PROGRESS_MOTION_KEYS
+        + ("opacity",)
+    )
     moving: list[str] = []
     max_shift = 0.0
     max_scale_span = 0.0
     max_rotate_span = 0.0
+    max_progress_span = 0.0
     last_move_at = 0.0
     for idx, elem in enumerate(_iter_elements(mg_def)):
         etype = str(elem.get("type") or "")
@@ -243,6 +252,8 @@ def motion_report(mg_def: dict[str, Any], duration_s: float) -> dict[str, Any]:
                     max_scale_span = max(max_scale_span, span)
                 elif key in _ROTATE_MOTION_KEYS:
                     max_rotate_span = max(max_rotate_span, span)
+                elif key in _PROGRESS_MOTION_KEYS:
+                    max_progress_span = max(max_progress_span, span)
                 threshold = _prop_threshold(key)
                 if span >= threshold:
                     shifted = True
@@ -268,6 +279,7 @@ def motion_report(mg_def: dict[str, Any], duration_s: float) -> dict[str, Any]:
         "max_shift": round(max_shift, 3),
         "max_scale_span": round(max_scale_span, 3),
         "max_rotate_span": round(max_rotate_span, 3),
+        "max_progress_span": round(max_progress_span, 3),
         "coverage": coverage,
         "ok": len(moving) >= 2,
     }
@@ -398,7 +410,8 @@ def _element_meets_motion_floor(elem: dict[str, Any], dur: float, *, width: int 
     shift_ratio = float(rep.get("max_shift") or 0.0) / max(1.0, float(width))
     scale_equiv = float(rep.get("max_scale_span") or 0.0) * 0.25
     rotate_equiv = float(rep.get("max_rotate_span") or 0.0) / 180.0
-    effective_ratio = max(shift_ratio, scale_equiv, rotate_equiv)
+    progress_equiv = float(rep.get("max_progress_span") or 0.0) * 0.1
+    effective_ratio = max(shift_ratio, scale_equiv, rotate_equiv, progress_equiv)
     coverage = float(rep.get("coverage") or 0.0)
     return effective_ratio >= min_shift_ratio and coverage >= min_coverage
 
@@ -426,7 +439,8 @@ def objective_motion_findings(
     shift_ratio = float(motion.get("max_shift") or 0.0) / max(1.0, float(width))
     scale_equiv = float(motion.get("max_scale_span") or 0.0) * 0.25
     rotate_equiv = float(motion.get("max_rotate_span") or 0.0) / 180.0
-    effective_ratio = max(shift_ratio, scale_equiv, rotate_equiv)
+    progress_equiv = float(motion.get("max_progress_span") or 0.0) * 0.1
+    effective_ratio = max(shift_ratio, scale_equiv, rotate_equiv, progress_equiv)
     coverage = float(motion.get("coverage") or 0.0)
 
     if int(motion.get("moving_count") or 0) < MOTION_MIN_MOVING_ELEMENTS:
@@ -554,14 +568,22 @@ def ensure_motion_floor(mg_def: dict[str, Any], width: int = 1920) -> dict[str, 
         reverse=True,
     )
     _main_idx, main = indexed_moving[0]
-    if not _element_meets_motion_floor(main, dur, width=width):
+    _main_has_progress = any(
+        any(k in kf for k in _PROGRESS_MOTION_KEYS)
+        for kf in (main.get("keyframes") or [])
+        if isinstance(kf, dict)
+    )
+    if not _main_has_progress and not _element_meets_motion_floor(main, dur, width=width):
         kfs = [k for k in (main.get("keyframes") or []) if isinstance(k, dict)]
         first_kf = kfs[0] if kfs else {}
         settled_kf = next(
             (k for k in kfs if isinstance(k.get("opacity"), (int, float)) and float(k["opacity"]) > 0),
             kfs[-1] if kfs else {},
         )
-        visible_base = {k: v for k, v in settled_kf.items() if k not in ("time", "easing")}
+        visible_base = {
+            k: v for k, v in settled_kf.items()
+            if k not in ("time", "easing", *_PROGRESS_MOTION_KEYS)
+        }
         if not isinstance(visible_base.get("opacity"), (int, float)) or float(visible_base.get("opacity", 1)) <= 0:
             visible_base["opacity"] = 1
         entry_opacity = first_kf.get("opacity", 0)
