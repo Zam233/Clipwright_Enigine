@@ -59,14 +59,14 @@ time=0 关键帧上，让 0→入场完成 这段生效）；退场缓动写在�
 ## 可用元素种类
 - text: 文字元素（content 为显示文字，颜色用 font_color，勿用 color）
 - shape: 图形元素（shape: rect 矩形 / ellipse 椭圆，宽高必填，无 content）
-- line: 细长线条（x/y 为线段中心点；width 为长度，height 为线宽，无 content）
+- line: 细长线条（数字 x/y 为左上角起点坐标，水平居中请写 x:"center"；width 为长度，height 为线宽，无 content）
 - circle: 正圆（border-radius:50%，宽高必填）
 - ring: 圆环（必须设 stroke_width > 0 与 stroke_color）
 - arc: 圆弧（仅描边时必须写 "background": "transparent"，否则会渲染成实心半圆块）
 - bg: 全幅背景层（默认省略；仅明确要求不透明背景时放 elements[0]）
 - image: 图片元素（src 为白名单本地路径或 data:image/*；x/y 数字定位，width/height 尺寸，同样支持关键帧动画）
 - svg_path: SVG 矢量描边路径（d 仅安全路径命令；配 stroke_color/stroke_width/stroke_dashoffset 关键帧生长；禁 HTML/脚本）
-- counter: 数字计数器（from_val/to_val/decimals/prefix/suffix 与文字排版字段，按时间线逐帧插值）
+- counter: 数字计数器（from_val/to_val/decimals/prefix/suffix 与文字排版字段；建议用 progress 关键帧在前 50% 时长滚到 1.0 并稳态停留）
 - clip_wipe: 局部擦除揭幕容器（children 放子元素，direction 控制方向，配合 clip_inset 关键帧展开）
 - backdrop_card: 局部半透明/柔和阴影卡片（background、border_radius、box_shadow，可选 backdrop_blur；不要替代全屏遮罩）
 - group: 嵌套容器（children 放子元素，继承父级变换/透明度/圆角裁切）
@@ -105,7 +105,7 @@ time=0 关键帧上，让 0→入场完成 这段生效）；退场缓动写在�
 - name / description: 镜头名称与画面说明（勿发明 colors / text_blocks / props / position 等非 Schema 字段）
 
 ## 布局硬规则（LLM 必须自行计算，不依赖外层归一化）
-- 卡片内文字：文字框不得宽于卡片；若同宽必须 text_align=center，否则 x=card.x+(card.width-text.width)/2；禁止贴卡片左边缘。
+- 卡片内文字：文字框宽高不得超出卡片（多行文字总高 = 行数×font_size×line_height，卡片 height 须至少高出 32px）；若同宽必须 text_align=center，否则 x=card.x+(card.width-text.width)/2；禁止贴卡片左边缘。
 - 流程箭头：优先用文本 →；用 line 必须另加箭头头部；禁止无头 line；箭头起止在节点 bbox 外。
 - 多行文本：每行独立 text，同 x 不同 y；y[i+1]=y[i]+font_size*line_height+24；禁止共用 y/bbox。
 - 重复文本：同一句/同一关键词只能出现一个 text；需要两行就拆成不重叠两行。
