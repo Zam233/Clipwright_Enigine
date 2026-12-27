@@ -416,6 +416,9 @@ class AnimationAgentRuntime:
                             data_of(frame_obs).get("evidence_status") or "complete"
                         ),
                     }
+                    raw_times = data_of(frame_obs).get("times")
+                    if isinstance(raw_times, list) and len(raw_times) == len(valid_frames):
+                        v_args["frame_times"] = raw_times
                     return AgentAction(
                         "tool", "visual_judge", v_args, "对真实抽帧执行确定性+可选 VLM 视觉体检"
                     )
