@@ -578,3 +578,253 @@ async def test_subject_detector_relative_path_confined_to_workspace(tmp_path: Pa
     assert res.status == ToolStatus.ERROR
     assert calls == []
     assert res.output.get("available") is False
+
+
+@pytest.mark.asyncio
+async def test_subject_provider_cv_mediapipe_pose_and_enable_pose_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    import numpy as np
+    from clipwright.providers.subject_base import SampledFrame
+    from plugins.subject_provider_cv import provider as cv_mod
+
+    img_path = tmp_path / "flat.png"
+    Image.new("RGB", (320, 180), (24, 30, 42)).save(img_path)
+    frame = SampledFrame(time_sec=0.5, image_path=str(img_path), width=320, height=180)
+
+    pose_calls: list[int] = []
+    face_calls: list[int] = []
+
+    class _FakeFaceDet:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def process(self, _rgb):
+            face_calls.append(1)
+            rel = types.SimpleNamespace(xmin=0.42, ymin=0.12, width=0.16, height=0.22)
+            det = types.SimpleNamespace(
+                location_data=types.SimpleNamespace(relative_bounding_box=rel),
+                score=[0.94],
+            )
+            return types.SimpleNamespace(detections=[det])
+
+    class _FakePose:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def process(self, _rgb):
+            pose_calls.append(1)
+            lms = [
+                types.SimpleNamespace(x=0.45, y=0.15, visibility=0.95),
+                types.SimpleNamespace(x=0.35, y=0.45, visibility=0.92),
+                types.SimpleNamespace(x=0.65, y=0.45, visibility=0.91),
+                types.SimpleNamespace(x=0.38, y=0.88, visibility=0.88),
+                types.SimpleNamespace(x=0.62, y=0.88, visibility=0.87),
+            ]
+            return types.SimpleNamespace(pose_landmarks=types.SimpleNamespace(landmark=lms))
+
+    fake_mp = types.SimpleNamespace(
+        solutions=types.SimpleNamespace(
+            face_detection=types.SimpleNamespace(FaceDetection=_FakeFaceDet),
+            pose=types.SimpleNamespace(Pose=_FakePose),
+        )
+    )
+
+    def _fake_lazy(name: str):
+        if name == "mediapipe":
+            return fake_mp
+        if name == "numpy":
+            return np
+        if name == "cv2":
+            return None
+        return None
+
+    monkeypatch.setattr(cv_mod, "_lazy_module", _fake_lazy)
+
+    prov_pose = cv_mod.CvSubjectDetectorProvider(backend="mediapipe", enable_pose=True)
+    obs_on = await prov_pose.detect_frames([frame], {})
+    assert len(face_calls) == 1
+    assert len(pose_calls) == 1
+    assert len(obs_on) == 1 and obs_on[0].faces and obs_on[0].persons
+    pbox = obs_on[0].persons[0]
+    assert pbox.x <= 0.36 and pbox.x + pbox.w >= 0.64
+    assert pbox.y <= 0.14 and pbox.y + pbox.h >= 0.86
+
+    prov_no_pose = cv_mod.CvSubjectDetectorProvider(backend="mediapipe", enable_pose=False)
+    obs_off = await prov_no_pose.detect_frames([frame], {})
+    assert len(face_calls) == 2
+    assert len(pose_calls) == 1  # Pose must NOT run when enable_pose=False
+    assert len(obs_off) == 1 and obs_off[0].faces and obs_off[0].persons
+
+
+@pytest.mark.asyncio
+async def test_subject_provider_cv_opencv_yunet_face_detection_and_haar_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    import numpy as np
+    from clipwright.providers.subject_base import SampledFrame
+    from plugins.subject_provider_cv import provider as cv_mod
+
+    img_path = tmp_path / "flat_cv.png"
+    Image.new("RGB", (320, 180), (20, 26, 36)).save(img_path)
+    model_file = tmp_path / "face_detection_yunet_2023mar.onnx"
+    model_file.write_bytes(b"fake-onnx")
+    frame = SampledFrame(time_sec=0.0, image_path=str(img_path), width=320, height=180)
+
+    yunet_calls: list[str] = []
+    haar_calls: list[str] = []
+
+    class _FakeYuNet:
+        def setInputSize(self, _size):
+            return None
+
+        def detect(self, _bgr):
+            yunet_calls.append("detect")
+            row = [96.0, 24.0, 64.0, 72.0] + [0.0] * 10 + [0.96]
+            return 1, np.asarray([row], dtype=np.float32)
+
+    class _FakeCascade:
+        def __init__(self, path: str):
+            self._path = path
+
+        def detectMultiScale(self, *_args, **_kwargs):
+            haar_calls.append(self._path)
+            return [(100, 28, 56, 64)]
+
+    fake_cv2 = types.SimpleNamespace(
+        FaceDetectorYN=types.SimpleNamespace(
+            create=lambda model, *_a, **_kw: (yunet_calls.append(model), _FakeYuNet())[1]
+        ),
+        CascadeClassifier=_FakeCascade,
+        COLOR_BGR2GRAY=6,
+        cvtColor=lambda bgr, _code: bgr[:, :, 0],
+        equalizeHist=lambda gray: gray,
+        data=types.SimpleNamespace(haarcascades=str(tmp_path) + "/"),
+    )
+
+    def _fake_lazy(name: str):
+        if name == "cv2":
+            return fake_cv2
+        if name == "numpy":
+            return np
+        if name == "mediapipe":
+            return None
+        return None
+
+    monkeypatch.setattr(cv_mod, "_lazy_module", _fake_lazy)
+
+    # 1) With local YuNet ONNX model present -> YuNet runs and supplies high-confidence face box
+    prov = cv_mod.CvSubjectDetectorProvider(
+        backend="opencv", yunet_model_path=str(model_file)
+    )
+    obs = await prov.detect_frames([frame], {})
+    assert any(str(model_file) in c for c in yunet_calls)
+    assert "detect" in yunet_calls
+    assert obs and obs[0].faces
+    assert obs[0].faces[0].confidence == pytest.approx(0.96, abs=0.01)
+
+    # 2) Without local YuNet model -> gracefully skips YuNet and falls back to Haar
+    yunet_calls.clear()
+    haar_calls.clear()
+    monkeypatch.delenv("CLIPWRIGHT_YUNET_MODEL_PATH", raising=False)
+    prov_haar = cv_mod.CvSubjectDetectorProvider(backend="opencv", yunet_model_path="")
+    obs_haar = await prov_haar.detect_frames([frame], {})
+    assert yunet_calls == []
+    assert haar_calls
+    assert obs_haar and obs_haar[0].faces
+
+
+@pytest.mark.asyncio
+async def test_mg_generator_includes_scene_graph_prompt_without_animation_mode() -> None:
+    from clipwright.animation.mg.generator import MGGenerator
+    from clipwright.prompts.engine.mg import MG_SCENE_GRAPH_OUTPUT
+    from clipwright.prompts.mg import MG_STRICT_JSON_OUTPUT
+
+    captured: list[str] = []
+
+    class _FakeLLM:
+        async def generate(self, messages, **_kwargs):
+            captured.append(messages[0]["content"])
+            return SimpleNamespace(
+                success=True,
+                content=json.dumps({
+                    "scene_graph": {
+                        "mode": "overlay",
+                        "duration_sec": 3.0,
+                        "region": "center_hero",
+                        "nodes": [{"kind": "kinetic_headline", "title": "默认场景图"}],
+                    }
+                }),
+            )
+
+    gen = MGGenerator(llm_service=_FakeLLM())
+    await gen._call_llm(
+        description="标题展示",
+        text_content="默认场景图",
+        persona_style={},
+        scene_context={},
+        category_context={},
+        width=1280,
+        height=720,
+        duration_s=3.0,
+    )
+    assert len(captured) == 1
+    assert MG_SCENE_GRAPH_OUTPUT.strip() in captured[0]
+    assert captured[0].count(MG_STRICT_JSON_OUTPUT.strip()) == 1
+
+    await gen._call_llm(
+        description="标题展示",
+        text_content="禁用场景图",
+        persona_style={},
+        scene_context={"disable_scene_graph": True},
+        category_context={},
+        width=1280,
+        height=720,
+        duration_s=3.0,
+    )
+    assert len(captured) == 2
+    assert MG_SCENE_GRAPH_OUTPUT.strip() not in captured[1]
+
+
+def test_sync_text_animation_keeps_long_duration_and_digital_review_matches_prd() -> None:
+    from clipwright.agents.animation_agent import AnimationAgent
+    from clipwright.category.builtin_bundles import BUILTIN_TYPE_BUNDLES
+    from clipwright.schema.timeline import Clip, ClipKind, Track
+
+    agent = AnimationAgent()
+    track = Track(id="tt", name="文字", kind=ClipKind.TEXT, index=1)
+    host = Clip(
+        id="host_long",
+        kind=ClipKind.VIDEO,
+        asset_id="x",
+        track_id="v",
+        start_sec=1.0,
+        duration_sec=12.5,
+    )
+    agent._handle_text_animation(
+        track,
+        host,
+        "fade_in",
+        "淡入",
+        {"type": "text", "anim_id": "fade_in", "name": "淡入", "text": "长镜头标题"},
+        {},
+    )
+    assert len(track.clips) == 1
+    assert track.clips[0].duration_sec == pytest.approx(12.5)
+
+    order = BUILTIN_TYPE_BUNDLES["digital_review"].stage_orchestration.recommended_order
+    assert order == ["structure", "audio", "material", "edit", "animation", "quality"]
