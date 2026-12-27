@@ -28,13 +28,14 @@ def qa_text(mg_def: dict[str, Any]) -> list[str]:
     height = float(mg_def.get("height") or 1080)
     dur = float(mg_def.get("duration_sec") or 0)
     params = mg_def.get("params") if isinstance(mg_def.get("params"), dict) else {}
+    min_edge = min(width, height)
     for i, e in enumerate(mg_def.get("elements") or []):
         if not isinstance(e, dict) or e.get("type") != "text":
             continue
         text = _resolved(e, params).strip()
         fs = float(e.get("font_size") or 48)
-        if fs < height * 0.04:
-            issues.append(f"text #{i} 字号 {fs:.1f} < 画面高度 4%")
+        if fs < min_edge * 0.04:
+            issues.append(f"text #{i} 字号 {fs:.1f} < 画面短边 4%")
         need = read_seconds(text)
         if dur > 0 and need > dur:
             issues.append(f"text #{i} 阅读需 {need}s > 镜头 {dur}s")
