@@ -1105,3 +1105,73 @@ def test_scene_graph_sanitizer_and_content_coverage_ignore_extra_fields_and_m4_h
         "中国新能源车年销量\n\n## 自主构图与口播节拍上下文（M4）\n- 人物位置/锚点 subject_anchor=none",
     )
     assert gaps == []
+
+
+def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_grows() -> None:
+    from clipwright.animation.mg.layout import normalize_layout
+    from clipwright.animation.mg.validator import repair_mg_json, validate_mg_json
+
+    mg = {
+        "duration_sec": 2.0,
+        "width": 1280,
+        "height": 720,
+        "elements": [
+            {
+                "type": "text",
+                "content": "中国新能源汽车年销量四年间从三百五十二万辆飙升至一千二百八十六万辆",
+                "x": 120,
+                "y": 60,
+                "font_size": 36,
+                "keyframes": [{"time": 0.0, "opacity": 0}, {"time": 0.4, "opacity": 1}, {"time": 2.0, "opacity": 1}],
+            },
+            {
+                "type": "group",
+                "x": 0,
+                "y": 0,
+                "keyframes": [{"time": 0.0, "opacity": 0}, {"time": 2.0, "opacity": 1}],
+                "children": [
+                    {
+                        "type": "shape",
+                        "x": 200,
+                        "y": 300,
+                        "width": 120,
+                        "height": 200,
+                        "background": "#4f8cff",
+                        "keyframes": [{"time": 0.0, "opacity": 0}, {"time": 2.0, "opacity": 1}],
+                    }
+                ],
+            },
+        ],
+    }
+    norm, _warns = normalize_layout(mg, {}, width=1280, height=720)
+    assert float(norm["duration_sec"]) > 2.0
+    ok, errs = validate_mg_json(norm, strict_endpoints=True)
+    assert ok, errs
+    assert float(norm["elements"][1]["children"][0]["keyframes"][-1]["time"]) == pytest.approx(
+        float(norm["duration_sec"])
+    )
+
+    # repair_mg_json must also fix stale child keyframe end times directly
+    stale = {
+        "duration_sec": 6.0,
+        "width": 1280,
+        "height": 720,
+        "elements": [{
+            "type": "group",
+            "x": 0,
+            "y": 0,
+            "keyframes": [{"time": 0.0, "opacity": 1}, {"time": 6.0, "opacity": 1}],
+            "children": [{
+                "type": "shape",
+                "x": 100,
+                "y": 100,
+                "width": 80,
+                "height": 80,
+                "keyframes": [{"time": 0.0, "opacity": 1}, {"time": 4.5, "opacity": 1}],
+            }],
+        }],
+    }
+    repaired, _ = repair_mg_json(stale)
+    ok2, errs2 = validate_mg_json(repaired, strict_endpoints=True)
+    assert ok2, errs2
+    assert float(repaired["elements"][0]["children"][0]["keyframes"][-1]["time"]) == pytest.approx(6.0)
