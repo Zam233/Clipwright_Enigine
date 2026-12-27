@@ -320,7 +320,7 @@ def _pure_build_main_mg(
         return value
 
     surface, accent, secondary = (palette[k] for k in ("surface", "accent", "secondary"))
-    text("scene_title", scene_title, edge, top, zone, title_size, title=True)
+    text("scene_title", scene_title, edge, top, zone, title_size, title=True, max_chars=40)
     items = diagram.get("items") if isinstance(diagram.get("items"), list) else []
     labels = [str(item.get("label") or "") if isinstance(item, dict) else str(item) for item in items[:5]]
     step = max(3, round(scale_basis * 0.013))
@@ -3772,7 +3772,9 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(vid_clip, "id", "") or "")
             )
             if _comp_prompt:
-                gen_content = f"{gen_content}\n\n{_comp_prompt}"
+                # 严禁拼入 gen_content（text_content），否则会污染内容覆盖率校验并被当成上屏文案；
+                # 改经 scene_context['composition_prompt'] 注入 LLM 提示词。
+                scene_context["composition_prompt"] = _comp_prompt
 
             async with lock:
                 seen_snapshot = list(seen.values())
@@ -4600,15 +4602,19 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 getattr(self, "_composition_context", {}) or {}, clip_id=str(getattr(c, "id", "") or "")
             )
             if _comp_prompt:
-                gen_content = f"{gen_content}\n\n{_comp_prompt}"
+                scene_ctx["composition_prompt"] = _comp_prompt
             try:
                 persona_dict = self._persona_anim_context_dict(effective_style)
             except Exception:
                 persona_dict = {}
 
+            _item_desc = str(meta.get("description") or text)
+            if _comp_prompt and _comp_prompt not in _item_desc:
+                _item_desc = f"{_item_desc}\n\n{_comp_prompt}"
+
             items.append({
                 "type_id": spec_id,
-                "description": str(meta.get("description") or text),
+                "description": _item_desc,
                 "text_content": gen_content,
                 "duration_s": dur_s,
                 "category": cat_dict,
