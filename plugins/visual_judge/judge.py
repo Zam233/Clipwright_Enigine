@@ -163,6 +163,105 @@ def _is_visible_element(el: dict[str, Any]) -> bool:
     return True
 
 
+_FRAME_MS_RE = re.compile(r"_(\d+)ms(?:\.[^.]+)?$", re.IGNORECASE)
+
+
+def _text_contrast_bbox(
+    el: dict[str, Any],
+    canvas_w: float,
+    canvas_h: float,
+) -> tuple[float, float, float, float] | None:
+    """获取文字/计数器元素的对比度采样区域。
+
+    多数 text 元素省略显式 height（或 width），直接回落整幅中位数会把卡片外的亮背景
+    误算作文字底色；此处在缺省宽高时基于 font_size 与文案行数估算文字框。
+    """
+    exact = _element_bbox(el, canvas_w, canvas_h)
+    if exact is not None:
+        return exact
+    if str(el.get("type") or "") not in _TEXT_LIKE_TYPES:
+        return None
+    raw_fs = el.get("font_size")
+    fs = float(raw_fs) if isinstance(raw_fs, (int, float)) and float(raw_fs) > 0 else 40.0
+    content = str(el.get("content") or "")
+    lines = [ln for ln in content.splitlines() if ln.strip()] or [content or "0000"]
+    max_units = max(
+        (sum(1.0 if ord(ch) > 127 else 0.6 for ch in ln) for ln in lines),
+        default=4.0,
+    )
+    raw_w = el.get("width")
+    raw_h = el.get("height")
+    ew = (
+        float(raw_w)
+        if isinstance(raw_w, (int, float)) and float(raw_w) > 0
+        else min(canvas_w * 0.8, max(fs * 2.0, max_units * fs * 1.05))
+    )
+    lh = el.get("line_height")
+    line_px = (
+        float(lh) * fs
+        if isinstance(lh, (int, float)) and 0.5 <= float(lh) <= 4.0
+        else (float(lh) if isinstance(lh, (int, float)) and float(lh) > 4.0 else fs * 1.25)
+    )
+    eh = (
+        float(raw_h)
+        if isinstance(raw_h, (int, float)) and float(raw_h) > 0
+        else max(fs * 1.2, len(lines) * line_px)
+    )
+    proxy = dict(el)
+    proxy["width"] = ew
+    proxy["height"] = eh
+    return _element_bbox(proxy, canvas_w, canvas_h)
+
+
+def _frame_time_for(
+    path: Path,
+    index: int,
+    frame_times: Optional[list[float]] = None,
+) -> float | None:
+    if isinstance(frame_times, list) and 0 <= index < len(frame_times):
+        val = frame_times[index]
+        if isinstance(val, (int, float)):
+            return float(val)
+    m = _FRAME_MS_RE.search(path.name)
+    if m:
+        try:
+            return int(m.group(1)) / 1000.0
+        except ValueError:
+            return None
+    return None
+
+
+def _element_opacity_at(el: dict[str, Any], t: float) -> float:
+    """估算元素在时间 t（秒）的线性插值透明度（无 opacity 关键帧时回落静态值/1.0）。"""
+    base_op = el.get("opacity")
+    default_op = float(base_op) if isinstance(base_op, (int, float)) else 1.0
+    kfs = el.get("keyframes")
+    if not isinstance(kfs, list) or not kfs:
+        return default_op
+    points: list[tuple[float, float]] = []
+    for kf in kfs:
+        if not isinstance(kf, dict):
+            continue
+        kt = kf.get("time")
+        ko = kf.get("opacity")
+        if isinstance(kt, (int, float)) and isinstance(ko, (int, float)):
+            points.append((float(kt), float(ko)))
+    if not points:
+        return default_op
+    points.sort(key=lambda item: item[0])
+    if t <= points[0][0]:
+        return points[0][1]
+    if t >= points[-1][0]:
+        return points[-1][1]
+    for (t0, o0), (t1, o1) in zip(points, points[1:]):
+        if t0 <= t <= t1:
+            if t1 <= t0 + 1e-9:
+                return o1
+            u = (t - t0) / (t1 - t0)
+            return o0 + (o1 - o0) * u
+    return points[-1][1]
+
+
 def _is_background_frame(path: Path, canvas_w: float, canvas_h: float) -> bool:
     """判断帧是否可作为整幅背景（宽高比与画布一致且分辨率非极小缩略图/图片资产）。"""
     try:
@@ -441,6 +540,7 @@ def evaluate_visual_rules(
     mg_def: Optional[dict[str, Any]] = None,
     texts: Optional[list[str]] = None,
     frame_paths: Optional[list[str]] = None,
+    frame_times: Optional[list[float]] = None,
     canvas_width: int = 1920,
     canvas_height: int = 1080,
     mode: Optional[str] = None,
@@ -560,7 +660,10 @@ def evaluate_visual_rules(
             lum_val = bg_luminance_raw / 255.0 if bg_luminance_raw > 1.5 else bg_luminance_raw
             bg_from_luma_rgb = luminance_to_rgb(max(0.0, min(1.0, lum_val)))
 
-        bg_frames = [p for p in valid_frames if _is_background_frame(p, float(w), float(h))]
+        bg_frames: list[tuple[Path, float | None]] = []
+        for f_idx, fp in enumerate(valid_frames):
+            if _is_background_frame(fp, float(w), float(h)):
+                bg_frames.append((fp, _frame_time_for(fp, f_idx, frame_times)))
 
         text_bboxes: list[tuple[int, dict[str, Any], tuple[float, float, float, float]]] = []
         all_bboxes: list[tuple[int, dict[str, Any], tuple[float, float, float, float]]] = []
@@ -678,10 +781,17 @@ def evaluate_visual_rules(
                 )
                 fg_parsed = parse_color(fg_raw)
                 if fg_parsed is not None and float(fg_parsed[3]) >= 0.05:
-                    bbox = _element_bbox(el, float(w), float(h))
+                    bbox = _text_contrast_bbox(el, float(w), float(h))
                     ratios: list[tuple[float, str]] = []
                     if bg_frames:
-                        for fp in bg_frames:
+                        # 仅在元素实际可见（opacity >= 0.15）的帧上评测对比度，避免淡入/淡出
+                        # 不可见帧（如 t=0 时衬底卡片尚未出现）造成亮底误报死循环。
+                        visible_bg = [
+                            fp for fp, ft in bg_frames
+                            if ft is None or _element_opacity_at(el, ft) >= 0.15
+                        ]
+                        sample_frames = visible_bg or [fp for fp, _ft in bg_frames]
+                        for fp in sample_frames:
                             bg_rgb = _frame_median_rgb(fp, float(w), float(h), bbox)
                             if bg_rgb is None:
                                 continue
