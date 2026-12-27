@@ -1143,7 +1143,7 @@ def test_layout_and_repair_extend_nested_group_children_keyframes_when_duration_
             },
         ],
     }
-    norm, _warns = normalize_mg_layout(mg, params={})
+    norm, _warns = normalize_mg_layout(mg)
     assert float(norm["duration_sec"]) > 2.0
     ok, errs = validate_mg_json(norm, strict_endpoints=True)
     assert ok, errs
