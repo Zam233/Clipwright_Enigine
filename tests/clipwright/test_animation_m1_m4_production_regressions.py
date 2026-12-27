@@ -771,7 +771,8 @@ async def test_mg_generator_includes_scene_graph_prompt_without_animation_mode()
                 }),
             )
 
-    gen = MGGenerator(llm_service=_FakeLLM())
+    gen = MGGenerator()
+    gen._llm = _FakeLLM()
     await gen._call_llm(
         description="标题展示",
         text_content="默认场景图",
