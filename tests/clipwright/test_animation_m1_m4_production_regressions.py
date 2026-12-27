@@ -998,3 +998,110 @@ def test_pure_animation_layers_valid_without_repair_large_image_and_hidden_wipe(
     # Immediately after transition finishes, wipe_mask must be hidden (opacity == 0.0)
     after_enter = [kf for kf in wipe_el["keyframes"] if float(kf["time"]) > 0.0]
     assert after_enter and all(float(kf.get("opacity", 1.0)) == 0.0 for kf in after_enter)
+
+
+def test_layout_solver_ignores_premature_llm_beat_exit_sec() -> None:
+    from clipwright.animation.layout_solver import LayoutSolver
+    from clipwright.schema.scene_graph import AnimationSceneGraph
+
+    # LLM mistakes exit_sec=0.45 for enter-end duration on a 4.5s clip.
+    graph = AnimationSceneGraph.model_validate({
+        "mode": "overlay",
+        "duration_sec": 4.5,
+        "layer": "main_anim",
+        "beats": [
+            {"id": "b1", "trigger_sec": 0.0, "exit_sec": 0.45},
+            {"id": "b2", "trigger_sec": 0.5, "hold_sec": 0.2},
+        ],
+        "nodes": [
+            {"kind": "kinetic_headline", "title": "RAG 核心链路", "beat_id": "b1"},
+            {"kind": "flow_steps", "steps": ["提问", "检索", "重排", "注入", "回答"], "beat_id": "b2"},
+        ],
+    })
+    mg = LayoutSolver().solve(graph, width=1280, height=720)
+    # Neither component may vanish prematurely at t=2.2s (50% of clip).
+    for el in mg["elements"]:
+        kfs = el["keyframes"]
+        mid_kfs = [kf for kf in kfs if float(kf["time"]) <= 2.2]
+        assert mid_kfs and float(mid_kfs[-1].get("opacity", 0)) >= 0.9, (el["id"], kfs[-3:])
+        assert float(kfs[-1].get("opacity", 0)) >= 0.9, (el["id"], kfs[-1])
+
+
+def test_build_llm_params_preserves_tailored_headline_default_and_visual_judge_expands() -> None:
+    from clipwright.animation.agent_tool_impl import _expand_mg_def_for_visual_judge
+    from clipwright.animation.mg.generator import MGGenerator
+
+    mg_def = {
+        "duration_sec": 4.5,
+        "params": {
+            "headline": {"type": "string", "default": "固态电池实测突破"},
+            "stat1": {"type": "string", "default": "480 Wh/kg 能量密度"},
+            "stat2": {"type": "string", "default": "10分钟快充80% · 3000次循环"},
+        },
+        "elements": [
+            {"type": "text", "content": "{headline}", "x": 140, "y": 150, "font_size": 68, "keyframes": [{"time": 0, "opacity": 1}, {"time": 4.5, "opacity": 1}]},
+            {"type": "text", "content": "{stat1}", "x": 140, "y": 288, "font_size": 32, "keyframes": [{"time": 0, "opacity": 1}, {"time": 4.5, "opacity": 1}]},
+            {"type": "text", "content": "{stat2}", "x": 140, "y": 340, "font_size": 28, "keyframes": [{"time": 0, "opacity": 1}, {"time": 4.5, "opacity": 1}]},
+        ],
+    }
+    long_desc = "固态电池实测核心突破——能量密度 480 Wh/kg，10分钟快充 80%，循环寿命 3000 次"
+    params = MGGenerator._build_llm_params(mg_def, long_desc)
+    assert params["headline"] == "固态电池实测突破"
+    assert params["stat1"] == "480 Wh/kg 能量密度"
+    assert params["stat2"] == "10分钟快充80% · 3000次循环"
+
+    expanded = _expand_mg_def_for_visual_judge(mg_def, params)
+    assert expanded is not None
+    assert expanded["elements"][0]["content"] == "固态电池实测突破"
+    assert expanded["elements"][1]["content"] == "480 Wh/kg 能量密度"
+
+
+def test_scene_graph_sanitizer_and_content_coverage_ignore_extra_fields_and_m4_header() -> None:
+    from clipwright.animation.mg.generator import MGGenerator
+    from clipwright.animation.prompting import validate_content_coverage
+
+    noisy_sg = {
+        "scene_graph": {
+            "mode": "overlay",
+            "duration_sec": 4.5,
+            "region": "unknown_region_name",
+            "theme_note": "extra field from LLM",
+            "nodes": [
+                {
+                    "kind": "kinetic_headline",
+                    "text": "中国新能源车年销量",
+                    "subtitle": "extra node field",
+                    "color": "#fbbf24",
+                    "enter": "spring",
+                    "beat_id": "nonexistent_beat",
+                },
+                {
+                    "kind": "bar_chart",
+                    "unit": "万辆",
+                    "data": [
+                        {"year": "2021年", "count": "352", "color": "#4f8cff"},
+                        {"year": "2022年", "count": 688},
+                        {"year": "2023年", "count": 949},
+                        {"year": "2024年", "count": 1286},
+                    ],
+                },
+            ],
+        }
+    }
+    mg = MGGenerator._compile_scene_graph(
+        noisy_sg,
+        {"animation_mode": "overlay", "animation_layer": "main_anim"},
+        persona_style={},
+        width=1280,
+        height=720,
+        duration_s=4.5,
+        allow_opaque_background=False,
+    )
+    assert mg["version"] == 2
+    assert len(mg["elements"]) == 2
+    # validate_content_coverage must recurse v2 children and ignore appended ## M4 headers
+    gaps = validate_content_coverage(
+        mg,
+        "中国新能源车年销量\n\n## 自主构图与口播节拍上下文（M4）\n- 人物位置/锚点 subject_anchor=none",
+    )
+    assert gaps == []
