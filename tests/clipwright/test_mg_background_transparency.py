@@ -31,7 +31,7 @@ def _mg_def_with_bg() -> dict:
                 "background": "linear-gradient(135deg, #0a0e1a 0%, #16234a 100%)",
                 "keyframes": [
                     {"time": 0, "opacity": 0, "easing": "ease-out"},
-                    {"time": 0.5, "opacity": 1},
+                    {"time": 3.0, "opacity": 1},
                 ],
             },
             {
@@ -41,7 +41,7 @@ def _mg_def_with_bg() -> dict:
                 "y": "center",
                 "keyframes": [
                     {"time": 0, "opacity": 0, "easing": "back-out"},
-                    {"time": 0.5, "opacity": 1},
+                    {"time": 3.0, "opacity": 1},
                 ],
             },
         ],

@@ -106,7 +106,12 @@ def test_text_stagger_splits_units():
     plan = compile_motion_spec(spec)
     texts = [e for e in plan.mg_def["elements"] if e.get("type") == "text"]
     assert len(texts) == 2
-    assert texts[1]["keyframes"][0]["time"] > texts[0]["keyframes"][0]["time"]
+    assert texts[0]["keyframes"][0]["time"] == 0.0
+    assert texts[1]["keyframes"][0]["time"] == 0.0
+    assert texts[1]["keyframes"][-1]["time"] == 2.0
+    t0_reveal = next(k["time"] for k in texts[0]["keyframes"] if float(k.get("opacity", 0)) > 0)
+    t1_reveal = next(k["time"] for k in texts[1]["keyframes"] if float(k.get("opacity", 0)) > 0)
+    assert t1_reveal > t0_reveal
 
 
 def test_tracks_and_camera_bake():

@@ -115,8 +115,9 @@ async def test_replan_budget_stops_same_fingerprint(monkeypatch):
     first = await stage_closure.run(task, step)
     second = await stage_closure.run(task, step)
     third = await stage_closure.run(task, step)
-    assert first["output"]["stages"] == ["animation", "audio"]
-    assert second["output"]["stages"] == ["animation", "audio"]
+    # M2-B5 软编排：animation 重做不再强制联动 audio（时间线轨合并保护既有音频轨）
+    assert first["output"]["stages"] == ["animation"]
+    assert second["output"]["stages"] == ["animation"]
     assert third["output"]["exhausted"] is True
     assert third["output"]["stages"] == []
 
@@ -213,7 +214,7 @@ def test_text_animation_accepts_drawtext_easing():
             "type": "text", "content": "关键词", "x": "center", "y": "center",
             "keyframes": [
                 {"time": 0, "opacity": 0, "easing": "ease-out-cubic"},
-                {"time": 1, "opacity": 1, "easing": "ease-out-cubic"},
+                {"time": 3, "opacity": 1, "easing": "ease-out-cubic"},
             ],
         }],
     }

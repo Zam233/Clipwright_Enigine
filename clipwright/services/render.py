@@ -15,6 +15,7 @@ import asyncio
 import contextvars
 import functools
 import hashlib
+import math
 import os
 import json
 import re
@@ -29,7 +30,12 @@ from typing import Any, Callable, Optional
 from clipwright.config import logger
 from clipwright.schema.timeline import Timeline
 from clipwright.tool.design import color_to_drawtext, escape_drawtext_text
-from clipwright.utils.keyframes_expr import normalize_keyframe_times, property_expression
+from clipwright.utils.keyframes_expr import (
+    EASING_EXPR,
+    easing_u,
+    normalize_keyframe_times,
+    property_expression,
+)
 from clipwright.utils.timebase import (
     FrameRate,
     TimebaseError,
@@ -266,6 +272,7 @@ def _nvenc_runtime_probe() -> bool:
     """
     probe_out = _CLIPWRIGHT_TEMP / "nvenc_probe.mp4"
     try:
+        probe_out.parent.mkdir(parents=True, exist_ok=True)
         r = subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
              "-i", "color=c=black:s=320x240:d=0.2",
@@ -366,12 +373,18 @@ _ENC_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_
 _PRESET_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_preset_override", default="")
 _PFMT_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_pfmt_override", default="")
 _EXT_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_ext_override", default="mp4")
+_BITRATE_OVERRIDE: contextvars.ContextVar[str] = contextvars.ContextVar("clipwright_bitrate_override", default="cq26")
 
 
 #: 恒定质量模式的字形：cq26 / crf23 / CQ26 都认
 _QUALITY_RE = re.compile(r"^(?:cq|crf)[:\s]?(\d{1,2})$", re.IGNORECASE)
 #: 默认质量（用户 2026-10-28 裁定）：1080p30 图文/慢镜头内容 CQ26 肉眼无损
 DEFAULT_QUALITY = "cq26"
+
+# Composition can require several FFmpeg invocations. Keep those passes lossless
+# and retain the requested delivery codec for the source trims and final encode.
+_LOSSLESS_COMPOSITION = contextvars.ContextVar("clipwright_lossless_composition", default=False)
+
 
 
 def parse_quality(value: str) -> int | None:
@@ -427,6 +440,32 @@ def _current_ext() -> str:
     return (ov or "mp4").lstrip(".")
 
 
+def _current_bitrate() -> str:
+    ov = _BITRATE_OVERRIDE.get()
+    return ov or DEFAULT_QUALITY
+
+
+def _bt709_args() -> list[str]:
+    """显式标注 BT.709 色彩空间与 TV 有限范围，避免播放端/平台偏色与灰度漂移。"""
+    return [
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-color_range", "tv",
+    ]
+
+
+def _ffmpeg_fps(fps: Any) -> str:
+    """返回 FFmpeg 有理数帧率字符串（29.97 -> 30000/1001, 30.0 -> 30）。"""
+    try:
+        f = float(fps or 30.0)
+        if f <= 0:
+            f = 30.0
+        return FrameRate.from_fps(f).name
+    except (TypeError, ValueError, TimebaseError):
+        return str(fps or 30)
+
+
 def _mg_fastpath_enabled() -> bool:
     """V3：MG PIL 快路径开关（默认开；`CLIPWRIGHT_MG_FASTPATH=0/false/no` 关闭）。
 
@@ -451,8 +490,24 @@ def _encoder_stage_args(encoder: str, preset: str, pix_fmt: str | None = None) -
     if encoder != "prores_ks":
         args += ["-preset", preset]
     args += ["-pix_fmt", pix_fmt or _current_pix_fmt()]
+    args += _bt709_args()
     return args
 
+
+
+def _composition_ext() -> str:
+    return "nut" if _LOSSLESS_COMPOSITION.get() else _current_ext()
+
+
+def _composition_output_args(encoder: str, preset: str, bitrate: str) -> list[str]:
+    if _LOSSLESS_COMPOSITION.get():
+        return ["-c:v", "ffv1", "-pix_fmt", _current_pix_fmt(), *_bt709_args()]
+    return [*_encoder_stage_args(encoder, preset), *video_rate_args(encoder, bitrate),
+            *_delivery_extra_args(encoder)]
+
+
+def _composition_hwaccel(encoder: str) -> list[str]:
+    return [] if _LOSSLESS_COMPOSITION.get() else _hwaccel_args(encoder)
 
 
 def _delivery_extra_args(encoder: str) -> list[str]:
@@ -492,8 +547,12 @@ def _media_source(clip) -> str:
     """Resolve the same local file as the editor without changing the asset ID."""
     from clipwright.security import assert_allowed_path
 
-    local = (clip.metadata or {}).get("local_path")
-    for candidate in (local, clip.asset_id):
+    meta = clip.metadata or {}
+    local = meta.get("local_path")
+    # 兼容直接挂在 clip.source_path（Clip extra=allow）或 metadata.source_path 的本地文件，
+    # 与 asset_id（可能是纯 ID）分离解析。
+    direct_source = getattr(clip, "source_path", None) or meta.get("source_path")
+    for candidate in (local, direct_source, clip.asset_id):
         if not candidate:
             continue
         path = Path(candidate)
@@ -527,7 +586,7 @@ def _timeline_render_fingerprint(
     except Exception:
         canonical = str(timeline)
     payload = "|".join([
-        "local-media-v4", canonical, str(output), str(width), str(height), str(fps), bitrate,
+        "local-media-v5", canonical, str(output), str(width), str(height), str(fps), bitrate,
         audio_bitrate, audio_file_path or "", bgm_file_path or "", encoder, preset, pix_fmt,
     ])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -536,9 +595,13 @@ def _timeline_render_fingerprint(
 def _video_stage_fingerprint(
     trimmed, text_overlays, overlay_segments, hf_ov_local,
     width, height, fps, bitrate, encoder, preset, pix_fmt,
+    *, subtitle_burn_spec=None, transitions=(),
 ) -> str:
     """视频合成阶段指纹（trim 产物 + 文本/MG/画中画 + 设置）— 音频变更不影响本阶段。"""
     parts = [
+        "lossless-composition-v1", _current_ext(), _caption_renderer(),
+        json.dumps(subtitle_burn_spec, sort_keys=True, ensure_ascii=False),
+        json.dumps(transitions),
         "|".join(_file_ident(Path(t)) for t in (trimmed or [])),
         json.dumps(text_overlays or [], sort_keys=True, ensure_ascii=False),
         json.dumps(overlay_segments or [], sort_keys=True, ensure_ascii=False),
@@ -551,7 +614,7 @@ def _video_stage_fingerprint(
 def _prune_video_cache_dir() -> None:
     """按 mtime 删除超额旧阶段缓存（启动时 + 每次渲染前）。"""
     try:
-        entries = sorted(_VIDEO_CACHE_DIR.glob("stage_*.mp4"), key=lambda p: p.stat().st_mtime)
+        entries = sorted(_VIDEO_CACHE_DIR.glob("stage_*.*"), key=lambda p: p.stat().st_mtime)
         total = sum(p.stat().st_size for p in entries)
         for p in entries:
             if total <= _VIDEO_CACHE_MAX_BYTES:
@@ -672,6 +735,106 @@ def _fmt_sec(v: float) -> str:
     return f"{v:g}"
 
 
+# ── 多图层 z-order 与纯动画画布辅助 ──────────────────────────
+
+_OVERLAY_LAYER_RANK = {
+    "bg_anim": 0,
+    "main_anim": 1,
+    "accent_anim": 2,
+    "text_mg": 3,
+    "text": 3,
+    "caption": 3,
+}
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_RGB_COLOR_RE = re.compile(
+    r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[0-9.]+)?\s*\)$"
+)
+
+
+def _is_valid_mg_def(mg_def: Any) -> bool:
+    """轻量结构校验：带非空 elements 列表的 dict 才视为可渲染 MGDef。"""
+    return (
+        isinstance(mg_def, dict)
+        and isinstance(mg_def.get("elements"), list)
+        and len(mg_def["elements"]) > 0
+    )
+
+
+def _overlay_layer_rank(layer: Any, default: int = 1) -> int:
+    if not layer:
+        return default
+    return _OVERLAY_LAYER_RANK.get(str(layer).strip().lower(), default)
+
+
+def _resolve_overlay_layer(track: Any, clip: Any = None, default: str = "main_anim") -> str:
+    cmeta = getattr(clip, "metadata", None) or {}
+    tmeta = getattr(track, "metadata", None) or {}
+    for raw in (cmeta.get("layer"), tmeta.get("layer")):
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    for raw in (getattr(track, "name", ""), getattr(track, "id", "")):
+        key = str(raw or "").strip().lower()
+        if key in _OVERLAY_LAYER_RANK:
+            return key
+    return default
+
+
+def _overlay_track_hidden(track: Any) -> bool:
+    if bool(getattr(track, "muted", False)):
+        return True
+    meta = getattr(track, "metadata", None) or {}
+    return (
+        meta.get("visible") is False
+        or meta.get("hidden") is True
+        or meta.get("invisible") is True
+    )
+
+
+def _normalize_ffmpeg_color(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    m = _HEX_COLOR_RE.match(s)
+    if m:
+        h = m.group(1).lower()
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        elif len(h) == 8:
+            h = h[:6]
+        return f"0x{h}"
+    if re.fullmatch(r"0x[0-9a-fA-F]{6}", s):
+        return "0x" + s[2:].lower()
+    m = _RGB_COLOR_RE.match(s)
+    if m:
+        r, g, b = (max(0, min(255, int(m.group(i)))) for i in (1, 2, 3))
+        return f"0x{r:02x}{g:02x}{b:02x}"
+    if re.fullmatch(r"[a-zA-Z]{3,20}", s):
+        return s.lower()
+    return None
+
+
+def _mg_def_background_color(mg_def: Any) -> str | None:
+    if not isinstance(mg_def, dict):
+        return None
+    for elem in mg_def.get("elements") or []:
+        if not isinstance(elem, dict):
+            continue
+        if str(elem.get("type") or "").strip().lower() not in ("bg", "background"):
+            continue
+        for key in ("background", "background_color", "color", "fill"):
+            color = _normalize_ffmpeg_color(elem.get(key))
+            if color:
+                return color
+    style = mg_def.get("style")
+    if isinstance(style, dict):
+        color = _normalize_ffmpeg_color(style.get("background"))
+        if color:
+            return color
+    return None
+
+
 # ── 转场漂移校正（O1：在整数 tick 上算） ────────────────────
 #
 # xfade 每处转场让成片缩短 transition_duration，下游字幕/MG/PIP/音频必须按
@@ -681,22 +844,99 @@ def _fmt_sec(v: float) -> str:
 # 起点正是要跟音频/字幕逐段比较的值。
 
 
+_NO_XFADE_TRANSITIONS = frozenset({"", "none", "hard_cut", "cut"})
+
+
+def _segment_xfade_duration_sec(seg: dict | None) -> float:
+    """统一的片段边界 xfade 有效时长（秒）。
+
+    - 显式声明了活跃转场（`transition_in` 非 None/""/"none"/"hard_cut"/"cut"）且
+      `transition_duration_sec` 为 None 或非法时，与 `_has_active_xfade` / `_concat_xfade_parallel`
+      一致默认 0.4s；
+    - 未声明 `transition_in`（历史单测夹具仅传数值 `transition_duration_sec`）时，仅采纳合法正数值；
+    - 时长 < 0.2s 按硬切处理，返回 0.0s（不产生时间前移或时长侵蚀）。
+    """
+    if not isinstance(seg, dict):
+        return 0.0
+    tt = seg.get("transition_in")
+    tt_norm = str(tt).strip().lower() if tt is not None else ""
+    if tt_norm in _NO_XFADE_TRANSITIONS:
+        if tt is None or tt_norm == "":
+            raw_td = seg.get("transition_duration_sec", 0.0)
+            if raw_td is None:
+                return 0.0
+            try:
+                td = float(raw_td)
+            except (TypeError, ValueError):
+                return 0.0
+            return td if (math.isfinite(td) and td >= 0.2) else 0.0
+        return 0.0
+    raw_td = seg.get("transition_duration_sec", 0.4)
+    if raw_td is None:
+        td = 0.4
+    else:
+        try:
+            td = float(raw_td)
+        except (TypeError, ValueError):
+            td = 0.4
+    if not math.isfinite(td):
+        td = 0.4
+    return td if td >= 0.2 else 0.0
+
+
 def transition_shift_ticks(video_segments: list[dict]) -> list[int]:
     """每个片段之前累计的转场漂移（tick 整数）。
 
-    `shifts[i]` = 第 i 段起点之前所有转场的时长之和。非法/缺失时长按 0 计。
+    `shifts[i]` = 第 i 段起点之前所有转场的时长之和（包含第 i 段自身开头的 `transition_in`，
+    因为第 i 段的 xfade 在第 i-1 段末尾提前开始）。非法/缺失时长、`hard_cut`/`none`/`cut`
+    以及 `< 0.2s` 短转场按 0 计；活跃转场缺省时长默认 0.4s。
     """
     shifts: list[int] = []
     cumulative = 0
     for index, seg in enumerate(video_segments or []):
-        shifts.append(cumulative)
         if index > 0:
-            try:
-                duration = max(0.0, float((seg or {}).get("transition_duration_sec", 0) or 0))
-            except (TypeError, ValueError):
-                duration = 0.0
-            cumulative += seconds_to_ticks(duration)
+            duration = _segment_xfade_duration_sec(seg)
+            if duration > 0.0:
+                cumulative += seconds_to_ticks(duration)
+        shifts.append(cumulative)
     return shifts
+
+
+def _plan_gap_filled_segments(video_segments: list[dict]) -> list[tuple[int | None, dict]]:
+    """展开空洞填充段（与 `_concat_segments` 保持完全一致，且不制造幽灵转场）。"""
+    planned: list[tuple[int | None, dict]] = []
+    cursor = 0.0
+    for idx, seg in enumerate(video_segments or []):
+        start = float((seg or {}).get("start_sec", 0) or 0)
+        dur = float((seg or {}).get("duration_sec", 0) or 0)
+        if start > cursor + 0.05:
+            planned.append((
+                None,
+                {
+                    "start_sec": cursor,
+                    "duration_sec": start - cursor,
+                    "transition_in": None,
+                    "transition_duration_sec": 0.0,
+                    "_is_gap": True,
+                },
+            ))
+        planned.append((idx, seg))
+        cursor = max(cursor, start + dur)
+    return planned
+
+
+def _has_active_xfade(video_segments: list[dict]) -> bool:
+    """至少 2 个有效片段且存在合法转场（td >= 0.2 且非 hard_cut/none/cut）时启用 xfade。"""
+    if len(video_segments or []) < 2:
+        return False
+    for i in range(1, len(video_segments)):
+        seg = video_segments[i] or {}
+        tt_norm = str(seg.get("transition_in") or "").strip().lower()
+        if tt_norm in _NO_XFADE_TRANSITIONS:
+            continue
+        if _segment_xfade_duration_sec(seg) >= 0.2:
+            return True
+    return False
 
 
 def shift_ticks_for(t_sec: float, video_segments: list[dict], shifts: list[int]) -> int:
@@ -822,8 +1062,10 @@ def _is_valid_video(path: str | Path, min_bytes: int = 1024,
     """ffmpeg 输出有效性：存在且非空（ffmpeg -y 失败也会留下 0 字节占位文件，
     仅检查 exists() 会把失败误判为成功，导致最终导出空视频）。
 
-    require_streams=True 时再经 ffprobe 校验时长 ≥1s 且含视频流——用于拼接/
-    转场/混音等关键产物，防止单帧残片被回退链判为有效而静默丢内容。
+    require_streams=True 时再经 ffprobe 校验有效时长（拒绝单帧碎片）且含视频流——
+    用于拼接/转场/合成/混音等关键产物，防止单帧残片被回退链判为有效而静默丢内容。
+    注：无损 NUT 中间件会按「帧数-1」报告 format.duration（如 10fps×1.0s → 0.9s），
+    因此阈值不能固定为 1.0s，否则合法短片会被误判为无效并触发递归降级。
     """
     try:
         p = Path(path)
@@ -834,7 +1076,7 @@ def _is_valid_video(path: str | Path, min_bytes: int = 1024,
     if not require_streams:
         return True
     try:
-        if _get_actual_duration(str(p)) < 1.0:
+        if _get_actual_duration(str(p)) < 0.25:
             return False
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v", "-of", "json",
@@ -1037,13 +1279,870 @@ _prune_trim_cache_dir()
 
 def _trim_cache_key(src: str, offset: float, dur: float, width: int, height: int,
                     speed: float = 1.0, image_fit: str = "", transform: str = "",
-                    kfs: str = "", kb: str = "", mask: str = "", frames: int = 0) -> str:
+                    kfs: str = "", kb: str = "", mask: str = "", frames: int = 0,
+                    framing: str = "") -> str:
     # /D2/V4/V3: 速度、填充模式、静态变换与关键帧都影响输出内容，必须进缓存键
     # 轮 85: kenburns 改变画面（图片推近），同样必须进键
     # O-遮罩升级: 蒙版（类型/区域/羽化/反相/点数/旋转）同样改变像素，**必须进键**——
     # 否则同一素材换个蒙版会命中上一版缓存，表现为"蒙版没生效"
-    raw = f"{src}|{offset:.2f}|{dur:.2f}|{width}x{height}|{speed:.3f}|{image_fit}|{transform}|{kfs}|{kb}|{mask}|{frames}"
+    # M4/B4.6: framing_keyframes 改变缩放/平移/圆角/裁切像素，同样必须进键
+    raw = (
+        f"{src}|{offset:.2f}|{dur:.2f}|{width}x{height}|{speed:.3f}|{image_fit}|"
+        f"{transform}|{kfs}|{kb}|{mask}|{frames}|{framing}"
+    )
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# ── M4/B4.6: 口播视频自主构图运镜（framing_keyframes → FFmpeg 滤镜） ──────────
+
+_FRAMING_EASING_DIRECT: dict[str, str] = {
+    "ease": "ease-in-out",
+    "back-out": "ease-out-back",
+    "backout": "ease-out-back",
+    "elastic-out": "ease-out-elastic",
+    "elasticout": "ease-out-elastic",
+    "bounce": "ease-out-bounce",
+    "bounce-out": "ease-out-bounce",
+    "bouncein": "ease-out-bounce",
+}
+
+
+def _framing_finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _framing_num(value: float) -> str:
+    """数值 → FFmpeg 表达式字面量（定点格式，避免科学计数法）。"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return "0"
+    if not math.isfinite(f):
+        f = 0.0
+    s = f"{f:.6f}".rstrip("0").rstrip(".")
+    return s if s not in ("", "-0") else "0"
+
+
+def _parse_cubic_bezier(raw: Any) -> tuple[float, float, float, float] | None:
+    """Parse a valid CSS cubic-bezier(x1,y1,x2,y2) timing function."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().lower().replace(" ", "")
+    if not (text.startswith("cubic-bezier(") and text.endswith(")")):
+        return None
+    try:
+        parts = [float(part) for part in text[len("cubic-bezier("):-1].split(",")]
+    except (TypeError, ValueError):
+        return None
+    if len(parts) != 4 or not all(math.isfinite(v) for v in parts):
+        return None
+    x1, y1, x2, y2 = parts
+    if not (0.0 <= x1 <= 1.0 and 0.0 <= x2 <= 1.0):
+        return None
+    return x1, y1, x2, y2
+
+
+def _cubic_bezier_value(progress: float, params: tuple[float, float, float, float]) -> float:
+    x1, y1, x2, y2 = params
+    p = max(0.0, min(1.0, float(progress)))
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        t = (lo + hi) / 2.0
+        x = 3.0 * (1.0 - t) ** 2 * t * x1 + 3.0 * (1.0 - t) * t ** 2 * x2 + t ** 3
+        if x < p:
+            lo = t
+        else:
+            hi = t
+    t = (lo + hi) / 2.0
+    return 3.0 * (1.0 - t) ** 2 * t * y1 + 3.0 * (1.0 - t) * t ** 2 * y2 + t ** 3
+
+
+def _cubic_bezier_u_expr(params: tuple[float, float, float, float], u: str, segments: int = 24) -> str:
+    """Evaluate CSS cubic-bezier(x1,y1,x2,y2) in FFmpeg's expression language."""
+    points = [(0.0, 0.0)]
+    for i in range(1, segments):
+        x = i / segments
+        points.append((x, _cubic_bezier_value(x, params)))
+    points.append((1.0, 1.0))
+    expr = "1"
+    for (x0, y0), (x1, y1) in zip(reversed(points[:-1]), reversed(points[1:])):
+        seg = f"{_framing_num(y0)}+({_framing_num(y1 - y0)})*(({u})-{_framing_num(x0)})/{_framing_num(x1 - x0)}"
+        expr = f"if(lt({u},{_framing_num(x1)}),{seg},{expr})"
+    return f"({expr})"
+
+
+def _framing_easing_expr(name: Any, u: str) -> str:
+    params = _parse_cubic_bezier(name)
+    if params is not None:
+        return _cubic_bezier_u_expr(params, u)
+    return easing_u(name, u)
+
+
+def _framing_easing_key(raw: Any) -> str:
+    """把 framing easing 归一为标准名或 canonical cubic-bezier 字符串。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return "linear"
+    low = raw.strip().lower().replace("_", "-").replace(" ", "")
+    direct = _FRAMING_EASING_DIRECT.get(low)
+    if direct and direct in EASING_EXPR:
+        return direct
+    if low.startswith("cubic-bezier("):
+        parsed = _parse_cubic_bezier(low)
+        if parsed is not None:
+            compact = tuple(round(v, 6) for v in parsed)
+            if compact == (0.42, 0.0, 0.58, 1.0):
+                return "ease-in-out"
+            if compact == (0.25, 0.1, 0.25, 1.0):
+                return "ease-in-out"
+            if compact == (0.0, 0.0, 0.58, 1.0):
+                return "ease-out"
+            return "cubic-bezier(" + ",".join(_framing_num(v) for v in parsed) + ")"
+        return "linear"
+    try:
+        from clipwright.animation.mg.validator import normalize_easing
+
+        normalized = normalize_easing(raw.strip())
+    except Exception:  # noqa: BLE001 — 校验器不可用时直接按原始串匹配
+        normalized = raw.strip()
+    key = str(normalized or "linear").strip().lower().replace("_", "-")
+    key = _FRAMING_EASING_DIRECT.get(key, key)
+    return key if key in EASING_EXPR else "linear"
+
+
+def _normalize_framing_keyframes(raw: Any) -> list[dict[str, Any]]:
+    """容错归一 clip.framing_keyframes（与前端 normalizeFramingKeyframes 同语义）。
+
+    旧工程/手工编辑可含非法条目：跳过无合法 time_sec 的项，缺省 scale/translate/
+    radius/crop 按 identity 补齐；永不抛异常（framing 为空时调用方走原路径）。
+    """
+    if isinstance(raw, tuple):
+        raw = list(raw)
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        t_val = _framing_finite(item.get("time_sec"))
+        if t_val is None or t_val < 0.0:
+            continue
+        scale = _framing_finite(item.get("scale"))
+        scale = scale if scale is not None and scale > 0.0 else 1.0
+        tx = _framing_finite(item.get("translate_x"))
+        ty = _framing_finite(item.get("translate_y"))
+        br_raw = _framing_finite(item.get("border_radius"))
+        br = max(0.0, br_raw if br_raw is not None else 0.0)
+        ease_key = _framing_easing_key(item.get("easing"))
+        has_crop = False
+        cx = cy = 0.0
+        cw = ch = 1.0
+        crop = item.get("crop_rect")
+        if isinstance(crop, dict):
+            cx_r = _framing_finite(crop.get("x"))
+            cy_r = _framing_finite(crop.get("y"))
+            cw_r = _framing_finite(crop.get("w"))
+            ch_r = _framing_finite(crop.get("h"))
+            if (
+                cx_r is not None and cy_r is not None
+                and cw_r is not None and ch_r is not None
+                and cw_r > 1e-4 and ch_r > 1e-4
+            ):
+                cx = max(0.0, min(0.999, cx_r))
+                cy = max(0.0, min(0.999, cy_r))
+                cw = max(0.001, min(1.0 - cx, cw_r))
+                ch = max(0.001, min(1.0 - cy, ch_r))
+                has_crop = True
+        out.append({
+            "time_sec": float(t_val),
+            "scale": float(scale),
+            "translate_x": float(tx) if tx is not None else 0.0,
+            "translate_y": float(ty) if ty is not None else 0.0,
+            "border_radius": float(br),
+            "easing": ease_key,
+            "cx": cx,
+            "cy": cy,
+            "cw": cw,
+            "ch": ch,
+            "has_crop": has_crop,
+        })
+    out.sort(key=lambda kf: float(kf["time_sec"]))
+    return out
+
+
+def _framing_prop_expr(
+    kfs: list[dict[str, Any]],
+    key: str,
+    default: float,
+    var: str = "t",
+) -> str:
+    """构造单属性分段缓动表达式（窗口外钳位端点；纯常量直接化简）。"""
+    pts: list[tuple[float, float, str]] = []
+    is_crop = key in ("cx", "cy", "cw", "ch")
+    for kf in kfs:
+        if is_crop:
+            if kf.get("has_crop"):
+                val = float(kf.get(key, default))
+            else:
+                val = 0.0 if key in ("cx", "cy") else 1.0
+        else:
+            val = float(kf.get(key, default))
+        pts.append((float(kf["time_sec"]), val, str(kf.get("easing") or "linear")))
+    if not pts:
+        return _framing_num(default)
+    if all(abs(v - pts[0][1]) <= 1e-9 for _, v, _ in pts):
+        return _framing_num(pts[0][1])
+    expr = _framing_num(pts[-1][1])
+    for i in range(len(pts) - 2, -1, -1):
+        t0, v0, e0 = pts[i]
+        t1, v1, _ = pts[i + 1]
+        if abs(v1 - v0) <= 1e-9:
+            seg = _framing_num(v0)
+        else:
+            span = t1 - t0
+            if span <= 1e-9:
+                seg = _framing_num(v1)
+            else:
+                u = f"(({var}-{_framing_num(t0)})/{_framing_num(span)})"
+                e = _framing_easing_expr(e0, u)
+                seg = (
+                    f"{_framing_num(v0)}+({_framing_num(v1)}-"
+                    f"{_framing_num(v0)})*({e})"
+                )
+        expr = f"if(lt({var},{_framing_num(t1)}),{seg},{expr})"
+    if pts[0][0] > 1e-9:
+        expr = (
+            f"if(lt({var},{_framing_num(pts[0][0])}),"
+            f"{_framing_num(pts[0][1])},{expr})"
+        )
+    return expr
+
+
+def _framing_ease_py(name: Any, u: float) -> float:
+    """与 keyframes_expr.EASING_EXPR 同公式的 Python 缓动求值（用于 padding 极值采样）。"""
+    x = max(0.0, min(1.0, float(u)))
+    key = str(name or "linear").strip().lower()
+    params = _parse_cubic_bezier(key)
+    if params is not None:
+        return _cubic_bezier_value(x, params)
+    if key in ("linear", ""):
+        return x
+    if key in ("ease-in", "ease-in-quad"):
+        return x * x
+    if key in ("ease-out", "ease-out-quad"):
+        return x * (2.0 - x)
+    if key in ("ease-in-out", "ease-in-out-quad"):
+        return 2.0 * x * x if x < 0.5 else -1.0 + (4.0 - 2.0 * x) * x
+    if key == "ease-in-cubic":
+        return x ** 3
+    if key == "ease-out-cubic":
+        return 1.0 + (x - 1.0) ** 3
+    if key == "ease-in-out-cubic":
+        return 4.0 * x ** 3 if x < 0.5 else 1.0 + 4.0 * (x - 1.0) ** 3
+    if key == "ease-in-quart":
+        return x ** 4
+    if key == "ease-out-quart":
+        return 1.0 - (x - 1.0) ** 4
+    if key == "ease-in-out-quart":
+        return 8.0 * x ** 4 if x < 0.5 else 1.0 - 8.0 * (x - 1.0) ** 4
+    if key == "ease-in-expo":
+        return 2.0 ** (10.0 * x - 10.0)
+    if key == "ease-out-expo":
+        return 1.0 - 2.0 ** (-10.0 * x)
+    if key == "ease-in-out-expo":
+        if x < 0.5:
+            return (2.0 ** (20.0 * x - 10.0)) / 2.0
+        return (2.0 - 2.0 ** (-20.0 * x + 10.0)) / 2.0
+    if key == "ease-in-back":
+        c = 1.70158
+        return (c + 1.0) * x ** 3 - c * x ** 2
+    if key == "ease-out-back":
+        c = 1.70158
+        return 1.0 + (c + 1.0) * (x - 1.0) ** 3 + c * (x - 1.0) ** 2
+    if key == "ease-in-out-back":
+        c = 1.70158 * 1.525
+        if x < 0.5:
+            return ((2.0 * x) ** 2 * ((c + 1.0) * 2.0 * x - c)) / 2.0
+        return (
+            (2.0 * x - 2.0) ** 2 * ((c + 1.0) * (2.0 * x - 2.0) + c) + 2.0
+        ) / 2.0
+    if key == "ease-out-elastic":
+        return 2.0 ** (-10.0 * x) * math.sin((10.0 * x - 0.75) * (2.0 * math.pi / 3.0)) + 1.0
+    if key == "ease-out-bounce":
+        if x < 0.363636:
+            return 7.5625 * x * x
+        if x < 0.727273:
+            return 7.5625 * (x - 0.545455) ** 2 + 0.75
+        if x < 0.909091:
+            return 7.5625 * (x - 0.818182) ** 2 + 0.9375
+        return 7.5625 * (x - 0.954545) ** 2 + 0.984375
+    return x
+
+
+def _framing_sample_at(kfs: list[dict[str, Any]], t: float) -> dict[str, float]:
+    """按前端 interpolateFramingAt 语义在 clip-local 秒 t 求值（含 cropRect 线性插值）。"""
+    if not kfs:
+        return {
+            "scale": 1.0, "translate_x": 0.0, "translate_y": 0.0,
+            "border_radius": 0.0, "cx": 0.0, "cy": 0.0, "cw": 1.0, "ch": 1.0,
+        }
+    if len(kfs) == 1 or t <= float(kfs[0]["time_sec"]):
+        kf = kfs[0]
+        return {
+            "scale": float(kf.get("scale", 1.0)),
+            "translate_x": float(kf.get("translate_x", 0.0)),
+            "translate_y": float(kf.get("translate_y", 0.0)),
+            "border_radius": float(kf.get("border_radius", 0.0)),
+            "cx": float(kf.get("cx", 0.0)) if kf.get("has_crop") else 0.0,
+            "cy": float(kf.get("cy", 0.0)) if kf.get("has_crop") else 0.0,
+            "cw": float(kf.get("cw", 1.0)) if kf.get("has_crop") else 1.0,
+            "ch": float(kf.get("ch", 1.0)) if kf.get("has_crop") else 1.0,
+        }
+    if t >= float(kfs[-1]["time_sec"]):
+        kf = kfs[-1]
+        return {
+            "scale": float(kf.get("scale", 1.0)),
+            "translate_x": float(kf.get("translate_x", 0.0)),
+            "translate_y": float(kf.get("translate_y", 0.0)),
+            "border_radius": float(kf.get("border_radius", 0.0)),
+            "cx": float(kf.get("cx", 0.0)) if kf.get("has_crop") else 0.0,
+            "cy": float(kf.get("cy", 0.0)) if kf.get("has_crop") else 0.0,
+            "cw": float(kf.get("cw", 1.0)) if kf.get("has_crop") else 1.0,
+            "ch": float(kf.get("ch", 1.0)) if kf.get("has_crop") else 1.0,
+        }
+    lo, hi = 0, len(kfs) - 1
+    while lo < hi - 1:
+        mid = (lo + hi) >> 1
+        if float(kfs[mid]["time_sec"]) <= t:
+            lo = mid
+        else:
+            hi = mid
+    prev, nxt = kfs[lo], kfs[hi]
+    t0, t1 = float(prev["time_sec"]), float(nxt["time_sec"])
+    span = t1 - t0
+    prog = max(0.0, min(1.0, (t - t0) / span)) if span > 1e-12 else 1.0
+    eased = _framing_ease_py(prev.get("easing") or nxt.get("easing") or "linear", prog)
+
+    def _lerp(key: str, default: float) -> float:
+        a = float(prev.get(key, default))
+        b = float(nxt.get(key, default))
+        return a + (b - a) * eased
+
+    a_crop = (
+        (float(prev.get("cx", 0.0)), float(prev.get("cy", 0.0)),
+         float(prev.get("cw", 1.0)), float(prev.get("ch", 1.0)))
+        if prev.get("has_crop") else (0.0, 0.0, 1.0, 1.0)
+    )
+    b_crop = (
+        (float(nxt.get("cx", 0.0)), float(nxt.get("cy", 0.0)),
+         float(nxt.get("cw", 1.0)), float(nxt.get("ch", 1.0)))
+        if nxt.get("has_crop") else (0.0, 0.0, 1.0, 1.0)
+    )
+    return {
+        "scale": max(0.01, _lerp("scale", 1.0)),
+        "translate_x": _lerp("translate_x", 0.0),
+        "translate_y": _lerp("translate_y", 0.0),
+        "border_radius": max(0.0, _lerp("border_radius", 0.0)),
+        "cx": max(0.0, min(1.0, a_crop[0] + (b_crop[0] - a_crop[0]) * eased)),
+        "cy": max(0.0, min(1.0, a_crop[1] + (b_crop[1] - a_crop[1]) * eased)),
+        "cw": max(0.001, min(1.0, a_crop[2] + (b_crop[2] - a_crop[2]) * eased)),
+        "ch": max(0.001, min(1.0, a_crop[3] + (b_crop[3] - a_crop[3]) * eased)),
+    }
+
+
+def _framing_crop_geometry(
+    cx: float,
+    cy: float,
+    cw: float,
+    ch: float,
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+) -> tuple[float, float, float, float]:
+    """按前端 drawMediaFitWithFraming(cover) 把 crop_rect 映射到 contain 底图画布上的有效框。
+
+    返回 ``(ex, ey, ew, eh)``（底图 B 的 W×H 坐标，ew/eh == W/H）。
+    """
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw = sw * base_scale
+    bh = sh * base_scale
+    bx0 = (w - bw) / 2.0
+    by0 = (h - bh) / 2.0
+    # 与前端一致：subAspect > dstAspect 时按裁切高度铺满，否则按裁切宽度铺满
+    if (cw * sw) / max(ch * sh, 1e-9) > w / h:
+        eh = bh * ch
+        ew = eh * (w / h)
+        ex = bx0 + bw * cx + (bw * cw - ew) / 2.0
+        ey = by0 + bh * cy
+    else:
+        ew = bw * cw
+        eh = ew * (h / w)
+        ex = bx0 + bw * cx
+        ey = by0 + bh * cy + (bh * ch - eh) / 2.0
+    return ex, ey, max(ew, 1e-6), max(eh, 1e-6)
+
+
+def _framing_crop_geometry_exprs(
+    kfs: list[dict[str, Any]],
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+    var: str,
+) -> tuple[str, str, str, str]:
+    """动态 crop_rect → 底图坐标有效框的 FFmpeg 表达式（与 _framing_crop_geometry 同式）。"""
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw = sw * base_scale
+    bh = sh * base_scale
+    bx0 = (w - bw) / 2.0
+    by0 = (h - bh) / 2.0
+    cx_e = _framing_prop_expr(kfs, "cx", 0.0, var)
+    cy_e = _framing_prop_expr(kfs, "cy", 0.0, var)
+    cw_e = _framing_prop_expr(kfs, "cw", 1.0, var)
+    ch_e = _framing_prop_expr(kfs, "ch", 1.0, var)
+    cond = f"gt(({cw_e})*{_framing_num(sw * h)},({ch_e})*{_framing_num(sh * w)})"
+    ew_wide = f"({_framing_num(bh * (w / h))}*({ch_e}))"
+    ew_tall = f"({_framing_num(bw)}*({cw_e}))"
+    ew_e = f"if({cond},{ew_wide},{ew_tall})"
+    ex_wide = (
+        f"({_framing_num(bx0)}+{_framing_num(bw)}*({cx_e})+"
+        f"0.5*({_framing_num(bw)}*({cw_e})-({ew_e})))"
+    )
+    ex_tall = f"({_framing_num(bx0)}+{_framing_num(bw)}*({cx_e}))"
+    ex_e = f"if({cond},{ex_wide},{ex_tall})"
+    eh_wide = f"({_framing_num(bh)}*({ch_e}))"
+    eh_tall = f"({_framing_num(bw * (h / w))}*({cw_e}))"
+    eh_e = f"if({cond},{eh_wide},{eh_tall})"
+    ey_wide = f"({_framing_num(by0)}+{_framing_num(bh)}*({cy_e}))"
+    ey_tall = (
+        f"({_framing_num(by0)}+{_framing_num(bh)}*({cy_e})+"
+        f"0.5*({_framing_num(bh)}*({ch_e})-({eh_e})))"
+    )
+    ey_e = f"if({cond},{ey_wide},{ey_tall})"
+    return ex_e, ey_e, ew_e, eh_e
+
+
+@functools.lru_cache(maxsize=128)
+def _probe_video_size_cached(src: str, mtime_ns: int, size_bytes: int) -> tuple[int, int]:
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json", src,
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0:
+            return (0, 0)
+        streams = (json.loads(r.stdout or "{}").get("streams") or [])
+        if not streams:
+            return (0, 0)
+        w = int(streams[0].get("width") or 0)
+        h = int(streams[0].get("height") or 0)
+        return (w, h) if w > 0 and h > 0 else (0, 0)
+    except Exception:  # noqa: BLE001 — 探测失败回退到画布比例假设
+        return (0, 0)
+
+
+def _probe_video_size(src: str) -> tuple[int, int]:
+    try:
+        st = Path(src).stat()
+        return _probe_video_size_cached(src, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def _framing_contain_geometry(
+    cx: float,
+    cy: float,
+    cw: float,
+    ch: float,
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Contain-fit a source sub-rectangle and return window geometry + dest size."""
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw, bh = sw * base_scale, sh * base_scale
+    bx0, by0 = (w - bw) / 2.0, (h - bh) / 2.0
+    swb = max(1e-6, bw * max(0.001, min(1.0, float(cw))))
+    shb = max(1e-6, bh * max(0.001, min(1.0, float(ch))))
+    k = min(w / swb, h / shb)
+    ew, eh = w / k, h / k
+    dw, dh = swb * k, shb * k
+    ex = bx0 + bw * (float(cx) + float(cw) / 2.0) - ew / 2.0
+    ey = by0 + bh * (float(cy) + float(ch) / 2.0) - eh / 2.0
+    return ex, ey, ew, eh, dw, dh
+
+
+def _framing_contain_geometry_exprs(
+    kfs: list[dict[str, Any]],
+    width: float,
+    height: float,
+    source_width: float,
+    source_height: float,
+    var: str,
+) -> tuple[str, str, str, str, str, str]:
+    w = max(2.0, float(width))
+    h = max(2.0, float(height))
+    sw = float(source_width or w)
+    sh = float(source_height or h)
+    if sw <= 0.0 or sh <= 0.0:
+        sw, sh = w, h
+    base_scale = min(w / sw, h / sh)
+    bw, bh = sw * base_scale, sh * base_scale
+    bx0, by0 = (w - bw) / 2.0, (h - bh) / 2.0
+    cx_e = _framing_prop_expr(kfs, "cx", 0.0, var)
+    cy_e = _framing_prop_expr(kfs, "cy", 0.0, var)
+    cw_e = _framing_prop_expr(kfs, "cw", 1.0, var)
+    ch_e = _framing_prop_expr(kfs, "ch", 1.0, var)
+    swb_e = f"max(0.001,{_framing_num(bw)}*({cw_e}))"
+    shb_e = f"max(0.001,{_framing_num(bh)}*({ch_e}))"
+    k_e = f"min({_framing_num(w)}/({swb_e}),{_framing_num(h)}/({shb_e}))"
+    ew_e = f"({_framing_num(w)}/({k_e}))"
+    eh_e = f"({_framing_num(h)}/({k_e}))"
+    ex_e = f"({_framing_num(bx0)}+{_framing_num(bw)}*(({cx_e})+0.5*({cw_e}))-0.5*({ew_e}))"
+    ey_e = f"({_framing_num(by0)}+{_framing_num(bh)}*(({cy_e})+0.5*({ch_e}))-0.5*({eh_e}))"
+    dw_e = f"(({swb_e})*({k_e}))"
+    dh_e = f"(({shb_e})*({k_e}))"
+    return ex_e, ey_e, ew_e, eh_e, dw_e, dh_e
+
+
+def _framing_crop_constant(kfs: list[dict[str, Any]]) -> tuple[float, float, float, float]:
+    first = kfs[0]
+    vals = (
+        float(first.get("cx", 0.0)) if first.get("has_crop") else 0.0,
+        float(first.get("cy", 0.0)) if first.get("has_crop") else 0.0,
+        float(first.get("cw", 1.0)) if first.get("has_crop") else 1.0,
+        float(first.get("ch", 1.0)) if first.get("has_crop") else 1.0,
+    )
+    return vals
+
+
+def _framing_crop_is_constant(kfs: list[dict[str, Any]]) -> bool:
+    if not kfs:
+        return True
+    cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
+    for kf in kfs[1:]:
+        cx = float(kf.get("cx", 0.0)) if kf.get("has_crop") else 0.0
+        cy = float(kf.get("cy", 0.0)) if kf.get("has_crop") else 0.0
+        cw = float(kf.get("cw", 1.0)) if kf.get("has_crop") else 1.0
+        ch = float(kf.get("ch", 1.0)) if kf.get("has_crop") else 1.0
+        if (
+            abs(cx - cx0) > 1e-7 or abs(cy - cy0) > 1e-7
+            or abs(cw - cw0) > 1e-7 or abs(ch - ch0) > 1e-7
+        ):
+            return False
+    return True
+
+
+def _build_framing_pre_fit(
+    kfs: list[dict[str, Any]],
+    width: int,
+    height: int,
+    image_fit: str,
+    source_width: int,
+    source_height: int,
+) -> tuple[str, bool]:
+    """生成 framing 前的基础画布适配链；返回 ``(fit_chain, crop_baked)``。
+
+    - cover / 默认：先 contain 适配到 W×H 保留完整源画面，再由 zoompan 公式按前端
+      crop+cover 语义取有效区域，支持动态 crop_rect；
+    - contain + 静态 crop_rect：先裁源再 contain 适配（crop_baked=True）；
+    - contain 无裁切：直接 contain 适配（crop_baked=True）。
+    """
+    w = max(2, int(width) // 2 * 2)
+    h = max(2, int(height) // 2 * 2)
+    fit = str(image_fit or "").strip().lower()
+    if fit == "contain":
+        any_crop = any(bool(kf.get("has_crop")) for kf in kfs)
+        if any_crop and _framing_crop_is_constant(kfs):
+            cx, cy, cw, ch = _framing_crop_constant(kfs)
+            return (
+                f"crop=iw*{_framing_num(cw)}:ih*{_framing_num(ch)}:"
+                f"iw*{_framing_num(cx)}:ih*{_framing_num(cy)},"
+                f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+                True,
+            )
+        return (
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+            not any_crop,
+        )
+    # cover / free：保留完整源画面的 contain 底图，交由 zoompan 完成 crop+cover
+    _ = (source_width, source_height)
+    return (
+        f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+        False,
+    )
+
+
+def _framing_padding(
+    kfs: list[dict[str, Any]],
+    w: int,
+    h: int,
+    dur: float,
+    sw: int,
+    sh: int,
+    crop_baked: bool,
+    const_geom: tuple[float, float, float, float] | None,
+    *,
+    fit_mode: str = "cover",
+) -> tuple[int, int, int, int, int, int]:
+    """采样整个 clip 时段计算左右/上下所需黑边 padding，并取同比例 IW/IH。"""
+    times: set[float] = {0.0, max(0.0, float(dur))}
+    for kf in kfs:
+        t = max(0.0, min(float(dur), float(kf["time_sec"])))
+        times.add(t)
+    marks = sorted(times)
+    samples: list[float] = list(marks)
+    steps = 32
+    for a, b in zip(marks, marks[1:]):
+        if b - a <= 1e-9:
+            continue
+        for j in range(1, steps):
+            samples.append(a + (b - a) * j / steps)
+    left_need = right_need = top_need = bottom_need = 0.0
+    for t in samples:
+        v = _framing_sample_at(kfs, t)
+        s = max(0.01, float(v["scale"]))
+        tx = float(v["translate_x"])
+        ty = float(v["translate_y"])
+        if crop_baked:
+            ex, ey, ew, eh = 0.0, 0.0, float(w), float(h)
+        elif fit_mode == "contain":
+            ex, ey, ew, eh, _dw, _dh = _framing_contain_geometry(
+                v["cx"], v["cy"], v["cw"], v["ch"], w, h, sw, sh
+            )
+        elif const_geom is not None:
+            ex, ey, ew, eh = const_geom
+        else:
+            ex, ey, ew, eh = _framing_crop_geometry(
+                v["cx"], v["cy"], v["cw"], v["ch"], w, h, sw, sh
+            )
+        left_need = max(left_need, -ex - ew * (0.5 - (0.5 + tx) / s))
+        right_need = max(
+            right_need, ex + ew * (0.5 + (0.5 - tx) / s) - float(w)
+        )
+        top_need = max(top_need, -ey - eh * (0.5 - (0.5 + ty) / s))
+        bottom_need = max(
+            bottom_need, ey + eh * (0.5 + (0.5 - ty) / s) - float(h)
+        )
+    margin = 4.0
+    pad_x = int(math.ceil(max(0.0, left_need) + margin))
+    pad_y = int(math.ceil(max(0.0, top_need) + margin))
+    right_pad = int(math.ceil(max(0.0, right_need) + margin))
+    bottom_pad = int(math.ceil(max(0.0, bottom_need) + margin))
+    req_w = w + pad_x + right_pad
+    req_h = h + pad_y + bottom_pad
+    g = max(1, math.gcd(w, h))
+    gw = max(1, w // g)
+    gh = max(1, h // g)
+    m = max(
+        1,
+        (req_w + gw - 1) // gw,
+        (req_h + gh - 1) // gh,
+    )
+    while (gw * m) % 2 != 0 or (gh * m) % 2 != 0:
+        m += 1
+    iw = gw * m
+    ih = gh * m
+    # 源框本身必须落在 padded 画布内
+    pad_x = min(pad_x, max(0, iw - w))
+    pad_y = min(pad_y, max(0, ih - h))
+    return iw, ih, pad_x, pad_y, right_pad, bottom_pad
+
+
+def _build_framing_filter_chains(
+    kfs: list[dict[str, Any]],
+    width: int,
+    height: int,
+    fps: float,
+    dur: float,
+    *,
+    source_width: int = 0,
+    source_height: int = 0,
+    crop_baked: bool = False,
+    fit_mode: str = "cover",
+    input_label: str = "segv",
+    tag: str = "frm",
+) -> tuple[list[str], str]:
+    """生成 framing 的 filter_complex 链（fps 归一化 + 任意 scale/translate 的 zoompan + 圆角）。
+
+    与前端的对应关系（drawMediaFitWithFraming）：
+    - 输入为底图 B (W×H，contain 适配保留完整源画面或已 baked 的 contain 裁切)；
+    - 先 ``fps=<目标帧率>`` 重采样，修正源 fps 与时间线 fps 不一致时的慢放/快进与 A/V 失步；
+    - 以按整个 clip 关键帧极值计算的黑边 padding 与 ``zoompan`` 均匀缩放/平移实现任意
+      scale>0 / translate 不截断（scale=1 纯平移也成立）；
+    - crop_rect 按前端 cover 语义（不是单轴 min 均匀缩放）得到底图有效框 ex/ey/ew/eh；
+    - 圆角用 ``geq`` 在输出画布坐标做圆角矩形 alpha，再 overlay 到黑底。
+    """
+    w = max(2, int(width) // 2 * 2)
+    h = max(2, int(height) // 2 * 2)
+    fps_val = max(1.0, float(fps or 30.0))
+    fps_lit = _framing_num(fps_val)
+    fps_arg = _ffmpeg_fps(fps_val)
+    sw = int(source_width or w)
+    sh = int(source_height or h)
+    t_var = f"(on/{fps_lit})"
+    s_expr = _framing_prop_expr(kfs, "scale", 1.0, t_var)
+    tx_expr = _framing_prop_expr(kfs, "translate_x", 0.0, t_var)
+    ty_expr = _framing_prop_expr(kfs, "translate_y", 0.0, t_var)
+    fit = str(fit_mode or "cover").strip().lower()
+    crop_const = _framing_crop_is_constant(kfs)
+    const_geom: tuple[float, float, float, float] | None = None
+    const_contain_dims: tuple[float, float] | None = None
+    dynamic_geom_exprs: tuple[str, str, str, str] | None = None
+    dynamic_contain_dims: tuple[str, str] | None = None
+    contain_unbaked = fit == "contain" and not crop_baked
+    if crop_baked:
+        const_geom = (0.0, 0.0, float(w), float(h))
+    elif fit == "contain" and crop_const:
+        cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
+        ex0, ey0, ew0, eh0, dw0, dh0 = _framing_contain_geometry(
+            cx0, cy0, cw0, ch0, float(w), float(h), float(sw), float(sh)
+        )
+        const_geom = (ex0, ey0, ew0, eh0)
+        const_contain_dims = (dw0, dh0)
+    elif fit == "contain":
+        contain_exprs = _framing_contain_geometry_exprs(
+            kfs, float(w), float(h), float(sw), float(sh), t_var
+        )
+        dynamic_geom_exprs = contain_exprs[:4]
+        dynamic_contain_dims = (contain_exprs[4], contain_exprs[5])
+    elif crop_const:
+        cx0, cy0, cw0, ch0 = _framing_crop_constant(kfs)
+        const_geom = _framing_crop_geometry(
+            cx0, cy0, cw0, ch0, float(w), float(h), float(sw), float(sh)
+        )
+    else:
+        dynamic_geom_exprs = _framing_crop_geometry_exprs(
+            kfs, float(w), float(h), float(sw), float(sh), t_var
+        )
+
+    iw, ih, pad_x, pad_y, _right_pad, _bottom_pad = _framing_padding(
+        kfs, w, h, dur, sw, sh, crop_baked, const_geom, fit_mode=fit
+    )
+    if const_geom is not None:
+        ex0, ey0, ew0, eh0 = const_geom
+        ew0 = max(ew0, 1e-3)
+        eh0 = max(eh0, 1e-3)
+        x_raw = (
+            f"{_framing_num(pad_x + ex0 + ew0 / 2.0)}-"
+            f"{_framing_num(ew0)}*(0.5+({tx_expr}))/({s_expr})"
+        )
+        y_raw = (
+            f"{_framing_num(pad_y + ey0 + eh0 / 2.0)}-"
+            f"{_framing_num(eh0)}*(0.5+({ty_expr}))/({s_expr})"
+        )
+        z_raw = f"{_framing_num(iw / ew0)}*({s_expr})"
+    else:
+        assert dynamic_geom_exprs is not None
+        ex_e, ey_e, ew_e, eh_e = dynamic_geom_exprs
+        x_raw = (
+            f"{_framing_num(pad_x)}+({ex_e})+0.5*({ew_e})-"
+            f"({ew_e})*(0.5+({tx_expr}))/({s_expr})"
+        )
+        y_raw = (
+            f"{_framing_num(pad_y)}+({ey_e})+0.5*({eh_e})-"
+            f"({eh_e})*(0.5+({ty_expr}))/({s_expr})"
+        )
+        z_raw = f"{_framing_num(iw)}*({s_expr})/({ew_e})"
+    z_expr = f"max(1,{z_raw})"
+    x_expr = f"max(0,min(iw-iw/zoom,({x_raw})))"
+    y_expr = f"max(0,min(ih-ih/zoom,({y_raw})))"
+
+    chains: list[str] = []
+    pre = (
+        f"fps={fps_arg},setsar=1,"
+        f"pad={iw}:{ih}:{pad_x}:{pad_y}:black,"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:fps={fps_arg}:s={w}x{h}"
+    )
+    max_br = max((float(kf["border_radius"]) for kf in kfs), default=0.0)
+    final_label = f"{tag}_out"
+    need_mask = max_br > 0.01 or contain_unbaked
+    if need_mask:
+        zp_label = f"{tag}_zp"
+        chains.append(f"[{input_label}]{pre}[{zp_label}]")
+        s_t = _framing_prop_expr(kfs, "scale", 1.0, "T")
+        tx_t = _framing_prop_expr(kfs, "translate_x", 0.0, "T")
+        ty_t = _framing_prop_expr(kfs, "translate_y", 0.0, "T")
+        br_t = _framing_prop_expr(kfs, "border_radius", 0.0, "T")
+        cx_c = f"({_framing_num(w / 2.0)}+({tx_t})*{_framing_num(w)})"
+        cy_c = f"({_framing_num(h / 2.0)}+({ty_t})*{_framing_num(h)})"
+        if contain_unbaked:
+            if dynamic_contain_dims is not None:
+                container_t = _framing_contain_geometry_exprs(
+                    kfs, float(w), float(h), float(sw), float(sh), "T"
+                )
+                rect_w = container_t[4]
+                rect_h = container_t[5]
+            else:
+                assert const_contain_dims is not None
+                rect_w = _framing_num(const_contain_dims[0])
+                rect_h = _framing_num(const_contain_dims[1])
+            hx = f"(0.5*({rect_w})*({s_t}))"
+            hy = f"(0.5*({rect_h})*({s_t}))"
+        else:
+            hx = f"({_framing_num(w / 2.0)}*({s_t}))"
+            hy = f"({_framing_num(h / 2.0)}*({s_t}))"
+        radius = f"min({br_t},min({hx},{hy}))"
+        qx = (
+            f"max(({cx_c})-({hx})+({radius}),"
+            f"min(({cx_c})+({hx})-({radius}),X))"
+        )
+        qy = (
+            f"max(({cy_c})-({hy})+({radius}),"
+            f"min(({cy_c})+({hy})-({radius}),Y))"
+        )
+        cond = f"lte(hypot(X-({qx}),Y-({qy})),({radius})+0.5)"
+        mid_label = f"{tag}_mask"
+        chains.append(
+            f"[{zp_label}]format=rgba,"
+            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*if({cond},1,0)'"
+            f"[{mid_label}]"
+        )
+        chains.append(
+            f"color=c=black:size={w}x{h}:r={fps_arg}:"
+            f"d={max(0.1, float(dur) + 1.0):.4f}[{tag}_bg]"
+        )
+        chains.append(
+            f"[{tag}_bg][{mid_label}]overlay=0:0:shortest=1[{final_label}]"
+        )
+    else:
+        chains.append(f"[{input_label}]{pre}[{final_label}]")
+    return chains, final_label
 
 
 class RenderResult:
@@ -1159,10 +2258,50 @@ class RenderService:
         # 渲染后自检（动画动效多样性等）产生的警告，结束时并入 RenderResult.warnings
         self.warnings: list[str] = []
         self._motion_check: dict | None = None
+        self._overlay_errors: list[str] = []
 
     def _run_ff(self, cmd, **kw) -> subprocess.CompletedProcess:
         """同步执行 ffmpeg/外部命令（供已在线程池里的 sync 代码直接调用）。"""
+        # A large filter graph can exceed Windows' process command-line limit
+        # even with only one media input. FFmpeg can load the same graph from disk.
+        # FFmpeg 7+ uses `-/<option> <file>`; older builds used
+        # `-filter_complex_script` / `-filter_script:v`, so try modern first and
+        # retry legacy only when the binary reports it does not know the option.
+        for option, modern_option, legacy_option in (
+            ("-filter_complex", "-/filter_complex", "-filter_complex_script"),
+            ("-vf", "-/vf", "-filter_script:v"),
+        ):
+            if option not in cmd:
+                continue
+            index = cmd.index(option)
+            graph = cmd[index + 1]
+            if len(graph) < 8000:
+                continue
+            script = self._work_dir / f"graph_{uuid.uuid4().hex}.txt"
+            script.write_text(graph, encoding="utf-8")
+            try:
+                args = [*cmd[:index], modern_option, str(script), *cmd[index + 2:]]
+                result = run_tracked_ff(args, **kw)
+                stderr = getattr(result, "stderr", b"")
+                stderr_text = (
+                    stderr.decode("utf-8", errors="replace")
+                    if isinstance(stderr, (bytes, bytearray)) else str(stderr or "")
+                )
+                if result.returncode != 0 and (
+                    "unrecognized option" in stderr_text.lower()
+                    or "option not found" in stderr_text.lower()
+                ):
+                    legacy_args = [*cmd[:index], legacy_option, str(script), *cmd[index + 2:]]
+                    return run_tracked_ff(legacy_args, **kw)
+                return result
+            finally:
+                script.unlink(missing_ok=True)
         return run_tracked_ff(cmd, **kw)
+
+    def _record_overlay_error(self, message: str) -> None:
+        self._overlay_errors.append(message)
+        self._final_ffmpeg_log.append(message)
+        logger.error("%s", message)
 
     async def _ff(self, cmd, **kw) -> subprocess.CompletedProcess:
         """在 async 上下文把同步 ffmpeg/外部命令 offload 到 _ffmpeg_pool，避免冻住事件循环。
@@ -1188,7 +2327,8 @@ class RenderService:
         return await loop.run_in_executor(_ffmpeg_pool, ctx.run, partial(sync_fn, *args))
 
     async def render(self, timeline: Timeline, output_path: str | Path = "out.mp4",
-                     *, width=1920, height=1080, fps=30.0, bitrate="5M",
+                     *, width: int | None = None, height: int | None = None,
+                     fps: float | None = None, bitrate="5M",
                      audio_bitrate="192k", audio_file_path="", bgm_file_path="",
                      progress_callback=None, enable_progress=True,
                      cancel_id: str | None = None,
@@ -1198,6 +2338,11 @@ class RenderService:
                      loudnorm_enabled: bool = True,
                      plugin_host: Any = None,
                      plugin_scope: dict[str, Any] | None = None) -> RenderResult:
+        # 缺省宽高/帧率跟随 timeline 自身画布（支持 9:16 竖屏 1080x1920 / 720p 等），
+        # 显式传入 width/height/fps 时仍以调用方参数为准。
+        width = int(width) if width is not None else int(getattr(timeline, "width", 0) or 1920)
+        height = int(height) if height is not None else int(getattr(timeline, "height", 0) or 1080)
+        fps = float(fps) if fps is not None else float(getattr(timeline, "fps", 0) or 30.0)
         # 审计 P0 修复：取消标识注入 context，线程池内 ffmpeg 调用可感知并 terminate
         _CURRENT_CANCEL_ID.set(cancel_id)
         # Phase 3.3: 单次渲染编码器/像素格式覆盖注入 context（随 ctx.run 传播）
@@ -1205,6 +2350,7 @@ class RenderService:
         _PRESET_OVERRIDE.set(preset_override)
         _PFMT_OVERRIDE.set(pix_fmt_override)
         _EXT_OVERRIDE.set(str(output_path).rsplit(".", 1)[-1].lower() or "mp4")
+        _BITRATE_OVERRIDE.set(bitrate or DEFAULT_QUALITY)
         # 生产加固 1.7 + Phase 3.1: 每次渲染前清理超额缓存（一次 scandir，成本可忽略）
         _prune_trim_cache_dir()
         _prune_video_cache_dir()
@@ -1212,6 +2358,7 @@ class RenderService:
         output.parent.mkdir(parents=True, exist_ok=True)
         self._final_ffmpeg_log = []
         self._fallback_count = 0
+        self._overlay_errors.clear()
 
         ok, info = await asyncio.to_thread(ffmpeg_available)
         if not ok:
@@ -1296,6 +2443,7 @@ class RenderService:
         # 软字幕模式——caption 类烧入滤镜剔除（字幕走 mov_text 轨封装），
         # TEXT/动画类覆盖物仍烧入
         _soft_sub_active = bool(soft_subtitle_srt and Path(soft_subtitle_srt).exists())
+        has_soft_caption = _soft_sub_active and any(t.get("category") == "caption" for t in text_overlays)
         if _soft_sub_active:
             text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
 
@@ -1353,10 +2501,18 @@ class RenderService:
             and _chap_cfg_dict.get("chapters")
         )
         _subtitle_burn_spec: Optional[dict[str, Any]] = None
-        if (_prod_caption_segments and _sub_cfg_dict) or _has_chapter_overlay:
-            text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
+        _subtitle_cap_ready = False
+        if (_prod_caption_segments and _sub_cfg_dict and _caption_renderer() != "drawtext"):
+            try:
+                from clipwright.tool import capabilities as _caps
+                _subtitle_cap_ready = _caps.resolve("subtitle_style") is not None
+            except Exception:
+                _subtitle_cap_ready = False
+        if (_prod_caption_segments and _sub_cfg_dict and _subtitle_cap_ready) or _has_chapter_overlay:
+            if _subtitle_cap_ready and _prod_caption_segments:
+                text_overlays = [t for t in text_overlays if t.get("category") != "caption"]
             _subtitle_burn_spec = {
-                "segments": _prod_caption_segments,
+                "segments": _prod_caption_segments if _subtitle_cap_ready else [],
                 "subtitle_config": _sub_cfg_dict,
                 "chapter_config": _chap_cfg_dict,
             }
@@ -1365,11 +2521,53 @@ class RenderService:
             # Bug4：prepare 从 0 起步，保证全阶段进度单调不减（trim 阶段从 0→50）。
             await progress_callback("prepare", 0, "解析时间线")
 
+        # 空视觉时间线快速失败：无任何视频/图片/动画/文字/字幕可渲染时不再白跑
+        # trim/concat/ffmpeg；直接返回带清晰 error 的 RenderResult（F24_T2_01）。
+        _has_visual_content = bool(
+            video_segments
+            or overlay_segments
+            or text_overlays
+            or hf_ov_local
+            or _subtitle_burn_spec
+            or has_soft_caption
+        )
+        if not _has_visual_content:
+            return RenderResult(
+                False,
+                error="时间线没有可渲染的视觉内容（缺少视频/图片/动画/文字/字幕轨）",
+            )
+
         # 并行裁剪
         encoder = _current_encoder()
         preset = _current_preset()
         trimmed = await self._trim_segments_parallel(video_segments, width, height, fps, bitrate,
                                                      encoder, preset, progress_callback)
+
+        # 纯动画时间线（无实拍视频片段）：用 FFmpeg lavfi color 生成底层画布流，
+        # 使 MG 多图层动画 / 文本字幕 / 音频仍可按原合成链路正常出片。
+        if not video_segments:
+            _canvas_dur = self._resolve_pure_animation_duration(timeline)
+            if _canvas_dur > 0:
+                _bg_color = self._resolve_pure_animation_bg_color(timeline, hf_ov_local)
+                _canvas = self._generate_fallback(
+                    _canvas_dur, width, height, fps, "canvas", color=_bg_color,
+                )
+                if _canvas and _is_valid_video(_canvas):
+                    trimmed = [_canvas]
+                    video_segments = [{
+                        "asset_id": "",
+                        "source_path": "",
+                        "start_sec": 0.0,
+                        "duration_sec": _canvas_dur,
+                        "source_offset": 0.0,
+                        "speed": 1.0,
+                        "volume": 0.0,
+                        "metadata": {},
+                        "keyframes": [],
+                    }]
+                    self._final_ffmpeg_log.append(
+                        f"pure_animation: 无实拍视频，生成 {_canvas_dur:.2f}s 纯色画布 ({_bg_color})"
+                    )
 
         if self._fallback_count and self._fallback_count >= len(video_segments):
             raise ValueError("所有视频素材均无法渲染，请检查源文件和解码日志")
@@ -1377,8 +2575,12 @@ class RenderService:
         # Phase 3.1: 视频合成阶段缓存（pre-audio）— 命中时跳过 concat/text/MG/PIP 全量重编
         stage_fp = _video_stage_fingerprint(
             trimmed, text_overlays, overlay_segments, hf_ov_local,
-            width, height, fps, bitrate, encoder, preset, _current_pix_fmt())
-        cached_stage = _VIDEO_CACHE_DIR / f"stage_{stage_fp}.mp4"
+            width, height, fps, bitrate, encoder, preset, _current_pix_fmt(),
+            subtitle_burn_spec=_subtitle_burn_spec,
+            transitions=[(seg.get("transition_in"), seg.get("transition_duration_sec"))
+                         for seg in video_segments],
+        )
+        cached_stage = _VIDEO_CACHE_DIR / f"stage_{stage_fp}.{_current_ext()}"
         video_from_cache = False
 
         # 转场时间漂移校正——xfade 每处转场使成片缩短 td，下游字幕/音频/
@@ -1389,18 +2591,17 @@ class RenderService:
         # O1 时间基座：累计漂移与校正后的起点都在**整数 tick** 上算，再回写秒。
         # 理由：浮点累加同一时间点经两条路径会不等（30000/1001 下约 20%，
         # 见 utils/timebase.py），而校正后的起点是要跟音频/字幕逐段比较的值。
+        _effective_segments = [s for _, s in _plan_gap_filled_segments(video_segments)]
         _r1_seg_shifts: list[float] = []
         _r1_seg_shifts_ticks: list[int] = []
-        if len(trimmed) > 2 and any(
-            video_segments[i].get("transition_in") for i in range(1, len(video_segments))
-        ) and await asyncio.to_thread(_ffmpeg_supports_xfade):
-            _r1_seg_shifts_ticks = transition_shift_ticks(video_segments)
+        if len(trimmed) >= 2 and _has_active_xfade(_effective_segments) and await asyncio.to_thread(_ffmpeg_supports_xfade):
+            _r1_seg_shifts_ticks = transition_shift_ticks(_effective_segments)
             _r1_seg_shifts = [ticks_to_seconds(t) for t in _r1_seg_shifts_ticks]
 
         def _r1_correct(start: Any, *, align: bool = True) -> float | None:
             """按累计漂移前移（tick 精确；视觉 overlay 吸附帧边界，音频不吸附）。"""
             return corrected_start_sec(
-                start, video_segments, _r1_seg_shifts_ticks, fps, align=align
+                start, _effective_segments, _r1_seg_shifts_ticks, fps, align=align
             )
 
         if cached_stage.exists() and _is_valid_video(cached_stage):
@@ -1410,9 +2611,14 @@ class RenderService:
                 await progress_callback("video", 60, "视频阶段命中缓存（音频可快路径混入）")
         else:
             # 拼接
-            final_video = await self._concat_segments(trimmed, video_segments, fps, bitrate,
-                                                      encoder, preset, progress_callback,
-                                                      width=width, height=height)
+            token = _LOSSLESS_COMPOSITION.set(True)
+            try:
+                final_video = await self._concat_segments(
+                    trimmed, video_segments, fps, bitrate, encoder, preset, progress_callback,
+                    width=width, height=height,
+                )
+            finally:
+                _LOSSLESS_COMPOSITION.reset(token)
 
             # 漂移校正（R1）：文本/MG/PIP/生产字幕 的 start_sec 都要按 xfade 累计漂移前移，
             # 且必须在本轮合成之前完成。音频段的漂移在下面单独处理（缓存命中同样需要）。
@@ -1434,11 +2640,20 @@ class RenderService:
             # 合成顺序（video-use 硬规则 1：字幕/文字必须在所有 overlay 之后）：
             # 图解 + MG 动画 → 画中画 → 文本/字幕。旧的顺序把文字烧在中途，
             # MG/图解 overlay 随后覆盖上来 → 动画挡住字幕。
-            final_video = await self._compose_video_stages(
-                final_video, text_overlays, hf_ov_local, overlay_segments,
-                encoder, preset, width, height, fps, progress_callback,
-                subtitle_burn_spec=_subtitle_burn_spec,
-            )
+            token = _LOSSLESS_COMPOSITION.set(True)
+            try:
+                final_video = await self._compose_video_stages(
+                    final_video, text_overlays, hf_ov_local, overlay_segments,
+                    encoder, preset, width, height, fps, progress_callback,
+                    subtitle_burn_spec=_subtitle_burn_spec,
+                )
+            finally:
+                _LOSSLESS_COMPOSITION.reset(token)
+            if self._overlay_errors:
+                return RenderResult(False, error="；".join(self._overlay_errors),
+                                    ffmpeg_log=chr(10).join(self._final_ffmpeg_log[-50:]))
+            if final_video and Path(final_video).suffix == ".nut":
+                final_video = await self._encode_composition(final_video, encoder, preset, bitrate)
 
         # 音频段漂移校正（缓存命中路径同样需要：音频在视频阶段之后混入）
         if _r1_seg_shifts:
@@ -1494,9 +2709,12 @@ class RenderService:
                          "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
                          "-movflags", "+faststart", str(output)],
                         capture_output=True, text=False, timeout=3600)
-                    _srt_ok = _is_valid_video(output)
+                    _srt_ok = _is_valid_video(output, require_streams=True)
                 except Exception as e:
                     logger.warning("D4 软字幕封装失败，回退无字幕轨: %s", e)
+            if _soft_sub_active and not _srt_ok:
+                return RenderResult(False, error="软字幕封装失败",
+                                    ffmpeg_log=chr(10).join(self._final_ffmpeg_log[-50:]))
             if not _srt_ok:
                 shutil.copy2(final_video, str(output))
             if not _is_valid_video(output):
@@ -1530,7 +2748,7 @@ class RenderService:
             except (TypeError, ValueError):
                 tl_dur = 0.0
             expected_dur = self.expected_output_duration(
-                tl_dur, video_segments, transitions_applied=bool(_r1_seg_shifts))
+                tl_dur, _effective_segments, transitions_applied=bool(_r1_seg_shifts))
             dev = self.duration_deviation(dur, expected_dur)
             if dev is not None:
                 warnings.append(
@@ -1555,17 +2773,30 @@ class RenderService:
     # ── 分段提取 ──────────────────────────────────
 
     def _extract_segments(self, timeline):
-        """按 kind 收集片段（内置分支 + 插件类型显式失败，见下）。"""
+        """按 kind 收集片段（内置分支 + 插件类型显式失败，见下）。
+
+        多图层动画/文字按 z-order（bg_anim < main_anim < accent_anim < caption/
+        text_mg）排序进入 ``hf_ov_local`` / ``text_overlays``；静音或不可见的
+        动画/文字轨跳过。动画 clip 只要带合法 ``mg_def`` 即进入 MG 渲染链路
+        （``mg_html`` 缺失时置空，由渲染阶段安全生成），不再被静默丢弃。
+        """
         video_segments, overlay_segments, text_overlays, audio_segments = [], [], [], []
-        hf_ov_local = []
+        hf_items: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        text_order: list[tuple[tuple[Any, ...], int]] = []
+        order_seq = 0
 
         for track in timeline.tracks:
             is_overlay = track.index > 0 and str(track.kind) in ("video", "image")
             for clip in (track.clips or []):
+                order_seq += 1
                 # 跳过禁用的片段
                 if getattr(clip, 'enabled', True) is False:
                     continue
                 k = str(clip.kind) if clip.kind else str(track.kind)
+                # 动画/文字轨静音或不可见 → 整轨不进入画面合成
+                # （视频轨 muted 只影响音频，不跳过视频画面，保持既有语义）
+                if k in ("animation", "text", "caption") and _overlay_track_hidden(track):
+                    continue
                 entry = dict(asset_id=clip.asset_id, start_sec=clip.start_sec,
                              duration_sec=clip.duration_sec, source_offset=clip.source_offset_sec,
                              speed=clip.speed, volume=clip.volume, opacity=clip.opacity,
@@ -1598,7 +2829,15 @@ class RenderService:
                              # 关键帧变换与 opacity 关键帧全部**静默不生效**（画面与无动画一致）。
                              # 两者是 trim 滤镜链的直接输入，必须在提取阶段带上。
                              metadata=dict(clip.metadata or {}),
-                             keyframes=list(clip.keyframes or []))
+                             keyframes=list(clip.keyframes or []),
+                             # M4/B4.6：顶层 framing_keyframes 一等公民；缺省/空时兼容
+                             # metadata.framing_keyframes（老时间线/夹具）
+                             framing_keyframes=(
+                                 [dict(kf) for kf in getattr(clip, "framing_keyframes", None) or []
+                                  if isinstance(kf, dict)]
+                                 or [dict(kf) for kf in ((clip.metadata or {}).get("framing_keyframes") or [])
+                                     if isinstance(kf, dict)]
+                             ))
                 if k in ("video", "image"):
                     entry["source_path"] = _media_source(clip)
                     # 轮 84（数码评测专项）：LUT 调色入口——clip.metadata.lut_path
@@ -1635,6 +2874,12 @@ class RenderService:
                     audio_segments.append(entry)
                 elif k in ("text", "caption"):
                     meta = clip.metadata or {}
+                    if meta.get("visible") is False or meta.get("invisible") is True:
+                        continue
+                    layer = _resolve_overlay_layer(
+                        track, clip,
+                        default="caption" if (k == "caption" or meta.get("category") == "caption") else "text",
+                    )
                     _provider = str(meta.get("text_provider_id") or "")
                     if _provider and _provider != "motion_spec":
                         from clipwright.animation.text_engine import TextMotionRegistry
@@ -1651,41 +2896,87 @@ class RenderService:
                                 f"TEXT_MG_HTML_MISSING: 文字 clip {clip.id} renderer=mg_hyperframes "
                                 "但没有 mg_html；拒绝回退 ASS/白字"
                             )
-                        hf_ov_local.append(dict(
-                            mg_html=self._ensure_mg_placeholders_filled(meta, clip.text or ""),
-                            start_sec=clip.start_sec,
-                            duration_sec=clip.duration_sec,
-                            _track_idx=track.index,
-                            mg_def=meta.get("mg_def"),
-                            mg_params=meta.get("mg_params") or {},
-                            anim_type=meta.get("anim_type") or "",
-                            category="text_mg",
+                        hf_items.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            dict(
+                                mg_html=self._ensure_mg_placeholders_filled(meta, clip.text or ""),
+                                start_sec=clip.start_sec,
+                                duration_sec=clip.duration_sec,
+                                _track_idx=track.index,
+                                mg_def=meta.get("mg_def"),
+                                mg_params=meta.get("mg_params") or {},
+                                anim_type=meta.get("anim_type") or "",
+                                layer=layer,
+                                category="text_mg",
+                            ),
                         ))
                     else:
                         # 旧时间线只读兼容：无 mg_html 的旧 clip 仍走 ASS
                         ov = self._extract_text_overlay(clip, track.index, text_overlays)
+                        text_order.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            len(text_overlays),
+                        ))
                         text_overlays.append(ov)
                 elif k == "animation":
                     meta = clip.metadata or {}
-                    if meta.get("renderer") == "mg_hyperframes" and meta.get("mg_html"):
-                        mg_html = self._ensure_mg_placeholders_filled(meta, clip.text or "")
+                    if meta.get("visible") is False or meta.get("invisible") is True:
+                        continue
+                    mg_def = meta.get("mg_def")
+                    has_hf_html = meta.get("renderer") == "mg_hyperframes" and bool(meta.get("mg_html"))
+                    has_valid_mg_def = _is_valid_mg_def(mg_def)
+                    if has_hf_html or has_valid_mg_def:
+                        raw_html = meta.get("mg_html") or ""
+                        mg_html = (
+                            self._ensure_mg_placeholders_filled(meta, clip.text or "")
+                            if raw_html else ""
+                        )
+                        layer = _resolve_overlay_layer(track, clip, default="main_anim")
                         # V3：把 mg_def/mg_params 一起带上——PIL 快路径需要结构化定义
                         # （按白名单判定是否可绕开 Chrome），只看 HTML 是判不出来的。
-                        hf_ov_local.append(dict(
-                            mg_html=mg_html, start_sec=clip.start_sec,
-                            duration_sec=clip.duration_sec, _track_idx=track.index,
-                            mg_def=meta.get("mg_def"),
-                            mg_params=meta.get("mg_params"),
-                            anim_type=meta.get("anim_type") or "",
+                        hf_items.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            dict(
+                                mg_html=mg_html, start_sec=clip.start_sec,
+                                duration_sec=clip.duration_sec, _track_idx=track.index,
+                                mg_def=mg_def if isinstance(mg_def, dict) else None,
+                                mg_params=(
+                                    meta.get("mg_params")
+                                    if isinstance(meta.get("mg_params"), dict) else {}
+                                ),
+                                anim_type=meta.get("anim_type") or "",
+                                layer=layer,
+                                category=str(meta.get("category") or "animation"),
+                                pure_animation=bool(meta.get("pure_animation")),
+                                style_bible_locked=bool(meta.get("style_bible_locked")),
+                                allow_opaque_background=bool(meta.get("allow_opaque_background")),
+                            ),
                         ))
                     else:
-                        text_overlays.append(self._extract_animation_overlay(clip, track.index))
+                        layer = _resolve_overlay_layer(track, clip, default="main_anim")
+                        ov = self._extract_animation_overlay(clip, track.index)
+                        text_order.append((
+                            (_overlay_layer_rank(layer), int(track.index),
+                             float(clip.start_sec or 0.0), order_seq),
+                            len(text_overlays),
+                        ))
+                        text_overlays.append(ov)
                 elif is_plugin_clip_kind(k):
                     # M4：插件类型必须由插件渲染回调产出媒体（M5 接入）。
                     # 这里显式失败，不允许像未知 kind 一样被静默丢弃。
                     raise RuntimeError(
                         f"片段类型 {k!r} 由插件提供，渲染回调尚未接入（M5）"
                     )
+
+        # 统一按 z-order（layer 优先级 + 原始 track.index + 时间起点）重排
+        hf_items.sort(key=lambda pair: pair[0])
+        hf_ov_local = [entry for _, entry in hf_items]
+        if text_order:
+            ordered_indices = [idx for _, idx in sorted(text_order, key=lambda pair: pair[0])]
+            text_overlays = [text_overlays[i] for i in ordered_indices]
         return video_segments, overlay_segments, text_overlays, audio_segments, hf_ov_local
 
     @staticmethod
@@ -1891,6 +3182,29 @@ class RenderService:
             if _kfs_raw:
                 _kfs_digest = hashlib.sha256(
                     json.dumps(_kfs_raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
+            # M4/B4.6：framing_keyframes 归一化 + 缓存键摘要（不同运镜不复用旧 trim 缓存）
+            _framing_raw = seg.get("framing_keyframes")
+            if not _framing_raw:
+                _framing_raw = (seg.get("metadata") or {}).get("framing_keyframes")
+            _framing_kfs = _normalize_framing_keyframes(_framing_raw)
+            _framing_src_w, _framing_src_h = (0, 0)
+            _framing_digest = ""
+            if _framing_kfs:
+                _framing_src_w, _framing_src_h = _probe_video_size(src)
+                _framing_digest = hashlib.sha256(
+                    json.dumps(
+                        {
+                            "kfs": _framing_kfs,
+                            "fps": _ffmpeg_fps(fps),
+                            "w": width,
+                            "h": height,
+                            "fit": image_fit,
+                            "sw": _framing_src_w,
+                            "sh": _framing_src_h,
+                        },
+                        sort_keys=True, default=str,
+                    ).encode()
+                ).hexdigest()[:16]
             cache_key = _trim_cache_key(src, seg.get("source_offset", 0), dur, width, height,
                                         speed, image_fit,
                                         transform=f"{_tx:.4f},{_ty:.4f},{_ts:.4f},{_tr:.4f}" if _has_transform else "",
@@ -1906,7 +3220,8 @@ class RenderService:
                                             "rot": seg.get("mask_rotation"),
                                             "op": bool(_kfs_raw and any(
                                                 "opacity" in (kf.get("properties") or {}) for kf in _kfs_raw)),
-                                        }, sort_keys=True, default=str) if seg.get("mask_type") else "")
+                                        }, sort_keys=True, default=str) if seg.get("mask_type") else "",
+                                        framing=_framing_digest)
             if seg.get("fade_in_sec"):
                 cache_key = hashlib.sha256(f"{cache_key}|fade:{seg['fade_in_sec']}".encode()).hexdigest()
             with _trim_cache_lock:
@@ -1936,7 +3251,16 @@ class RenderService:
                 # 轮 85：图片 + kenburns 时先放大 1.3x 供 zoompan 裁切（保证
                 # 推近后仍清晰），输出仍为 WxH
                 _kb = bool(seg.get("kenburns"))
-                if _kb:
+                _framing_crop_baked = False
+                if _framing_kfs:
+                    # M4/B4.6：framing 启用时先构建完整保留源画面的底图画布（cover）
+                    # 或已裁剪的 contain 画布，由 zoompan 公式消费 crop_rect/scale/translate。
+                    _kb = False
+                    fit_scale, _framing_crop_baked = _build_framing_pre_fit(
+                        _framing_kfs, width, height, image_fit,
+                        _framing_src_w, _framing_src_h,
+                    )
+                elif _kb:
                     _kb_w, _kb_h = int(width * 1.3), int(height * 1.3)
                     if image_fit == "contain":
                         fit_scale = (f"scale={_kb_w}:{_kb_h}:force_original_aspect_ratio=decrease,"
@@ -1957,11 +3281,11 @@ class RenderService:
                 _mask_alpha_pending = False
                 if _kb:
                     # Ken Burns：中心缓慢推近至 1.10x（zoompan d=1 逐输出帧递增）
-                    _kb_frames = max(1, int(dur * fps))
+                    _kb_frames = max(1, round(dur * float(fps or 30)))
                     _kb_step = 0.10 / _kb_frames
                     vf += (f",zoompan=z='min(1+{_kb_step:.8f}*on,1.10)':"
                            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
-                           f"fps={fps}:s={width}x{height}")
+                           f"fps={_ffmpeg_fps(fps)}:s={width}x{height}")
 
                 # /X1: 蒙版落地——rectangle(=rect) 裁剪还原画幅；ellipse geq alpha 椭圆遮罩
                 # O-遮罩升级（2026-09-13）：ellipse/rect 支持 feather/inverted，polygon 支持
@@ -2094,7 +3418,8 @@ class RenderService:
                             pieces.append((src_pos, src_pos + v_avg * (t1 - t0), v_avg))
                             src_pos += v_avg * (t1 - t0)
 
-                _needs_fc = _has_transform or _has_kf_transform or pieces or _mask_alpha_pending
+                _needs_fc = (_has_transform or _has_kf_transform or pieces
+                             or _mask_alpha_pending or bool(_framing_kfs))
                 if _needs_fc:
                     body = vf
                     overlay_spec: tuple[str, str, str] | None = None
@@ -2154,23 +3479,37 @@ class RenderService:
                         # ffmpeg 会报 "No option name near ':H'" 并让整条 trim 失败 →
                         # 静默降级成纯色段。必须用 `size=WxH`（或把冒号转义）。
                         chains.append(
-                            f"color=c=black:size={width}x{height}:r={fps}:d={dur:.4f}[bg]")
+                            f"color=c=black:size={width}x{height}:r={_ffmpeg_fps(fps)}:d={dur:.4f}[bg]")
                         if kind == "expr":
                             chains.append(f"[bg][segv]overlay=x='{a}':y='{b}':eof_action=pass[vout]")
                         else:
                             chains.append(f"[bg][segv]overlay=x={a}:y={b}:eof_action=pass[vout]")
+                    final_label = "vout" if overlay_spec else "segv"
+                    if _framing_kfs:
+                        # M4/B4.6：在裁剪阶段直接合成 framing（缩放/平移/裁切/圆角），
+                        # 不新增时间线级重编码 pass（仍 <=2 lossy reencodes）。
+                        _f_chains, _f_label = _build_framing_filter_chains(
+                            _framing_kfs, width, height, fps, dur,
+                            source_width=_framing_src_w,
+                            source_height=_framing_src_h,
+                            crop_baked=_framing_crop_baked,
+                            fit_mode="contain" if image_fit == "contain" else "cover",
+                            input_label=final_label, tag="frm",
+                        )
+                        chains.extend(_f_chains)
+                        final_label = _f_label
                     fc = ";".join(chains)
                     cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
                            "-ss", str(seg.get("source_offset", 0)),
                            "-stream_loop", "-1", "-i", src, "-t", str(dur),
-                           "-filter_complex", fc, "-map", "[vout]", "-r", str(fps),
+                           "-filter_complex", fc, "-map", f"[{final_label}]", "-r", _ffmpeg_fps(fps),
                            "-frames:v", str(_target_frames),
                            *_encoder_stage_args(encoder, preset),
                            *video_rate_args(encoder, bitrate), "-an", out_tmp]
                 else:
                     cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
                            "-ss", str(seg.get("source_offset", 0)),
-                           "-stream_loop", "-1", "-i", src, "-t", str(dur), "-vf", vf, "-r", str(fps),
+                           "-stream_loop", "-1", "-i", src, "-t", str(dur), "-vf", vf, "-r", _ffmpeg_fps(fps),
                            "-frames:v", str(_target_frames),
                            *_encoder_stage_args(encoder, preset),
                            *video_rate_args(encoder, bitrate), "-an", out_tmp]
@@ -2380,10 +3719,7 @@ class RenderService:
         erosion = 0.0
         if transitions_applied and video_segments:
             for seg in video_segments[1:]:
-                try:
-                    erosion += max(0.0, float(seg.get("transition_duration_sec", 0) or 0))
-                except (TypeError, ValueError, AttributeError):
-                    continue
+                erosion += _segment_xfade_duration_sec(seg)
         return max(0.0, base - erosion)
 
     @staticmethod
@@ -2439,14 +3775,126 @@ class RenderService:
         except Exception:
             return False
 
-    def _generate_fallback(self, dur, width, height, fps, idx):
+    @staticmethod
+    def _resolve_pure_animation_duration(timeline: Any) -> float:
+        """纯动画时间线的画布时长：取 timeline.duration_sec 与可见片段最大结束值的较大者。"""
+        try:
+            tl_dur = float(getattr(timeline, "duration_sec", 0) or 0)
+        except (TypeError, ValueError):
+            tl_dur = 0.0
+        max_end = 0.0
+        for tr in getattr(timeline, "tracks", []) or []:
+            tkind = str(getattr(tr, "kind", "") or "")
+            if tkind == "audio":
+                continue
+            if tkind in ("animation", "text", "caption") and _overlay_track_hidden(tr):
+                continue
+            for cl in getattr(tr, "clips", []) or []:
+                if getattr(cl, "enabled", True) is False:
+                    continue
+                ckind = str(getattr(cl, "kind", "") or tkind)
+                if ckind == "audio":
+                    continue
+                try:
+                    end = (
+                        float(getattr(cl, "start_sec", 0) or 0)
+                        + float(getattr(cl, "duration_sec", 0) or 0)
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if end > max_end:
+                    max_end = end
+        if tl_dur > 0 and max_end > 0:
+            return max(tl_dur, max_end)
+        return tl_dur if tl_dur > 0 else max_end
+
+    @staticmethod
+    def _extract_style_bible_bg_color(timeline: Any) -> str | None:
+        """从 StyleBible 底色/背景规格提取 FFmpeg 画布主色（含渐变首色/纹理基底）。"""
+        meta = getattr(timeline, "metadata", None) or {}
+        if not isinstance(meta, dict):
+            return None
+        style_bible = meta.get("style_bible")
+        if hasattr(style_bible, "model_dump"):
+            try:
+                style_bible = style_bible.model_dump(mode="json")
+            except Exception:  # noqa: BLE001
+                style_bible = None
+        if isinstance(style_bible, dict):
+            candidates: list[Any] = []
+            palette = style_bible.get("palette")
+            if isinstance(palette, dict):
+                candidates.extend([
+                    palette.get("background"),
+                    palette.get("bg"),
+                    palette.get("background_color"),
+                    palette.get("surface"),
+                ])
+            bg_spec = style_bible.get("background")
+            if isinstance(bg_spec, str):
+                candidates.append(bg_spec)
+            elif isinstance(bg_spec, dict):
+                candidates.extend([
+                    bg_spec.get("color"),
+                    bg_spec.get("background"),
+                    bg_spec.get("base"),
+                ])
+                gradient = bg_spec.get("gradient")
+                if isinstance(gradient, (list, tuple)) and gradient:
+                    candidates.append(gradient[0])
+            candidates.extend([
+                style_bible.get("background_color"),
+                style_bible.get("bg_color"),
+            ])
+            for cand in candidates:
+                color = _normalize_ffmpeg_color(cand)
+                if color:
+                    return color
+        for key in ("background_color", "bg_color", "background"):
+            val = meta.get(key)
+            if isinstance(val, dict):
+                gradient = val.get("gradient")
+                val = val.get("color") or val.get("background") or (
+                    gradient[0] if isinstance(gradient, (list, tuple)) and gradient else None
+                )
+            color = _normalize_ffmpeg_color(val)
+            if color:
+                return color
+        return None
+
+    @staticmethod
+    def _resolve_pure_animation_bg_color(
+        timeline: Any, hf_ov_local: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """纯动画底层画布颜色：StyleBible 底色/渐变基底 → bg_anim mg_def → 安全默认色。"""
+        style_bible_color = RenderService._extract_style_bible_bg_color(timeline)
+        if style_bible_color:
+            return style_bible_color
+        for entry in hf_ov_local or []:
+            if not isinstance(entry, dict):
+                continue
+            layer = str(entry.get("layer") or "").strip().lower()
+            if layer != "bg_anim":
+                continue
+            color = _mg_def_background_color(entry.get("mg_def"))
+            if color:
+                return color
+        return "0x1a1a2e"
+
+    def _generate_fallback(self, dur, width, height, fps, idx, color: str | None = None):
         out = str(self._work_dir / f"fallback_{idx}.{_current_ext()}")
+        encoder = _current_encoder()
+        preset = _current_preset()
+        col = _normalize_ffmpeg_color(color) or "0x1a1a2e"
         try:
             # 超时按时长缩放：长片段（如 113s）色块编码超过固定 30s 会被误杀
             timeout = 60 + int(dur) * 6
             self._run_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                           f"color=c=0x1a1a2e:s={width}x{height}:d={dur}",
-                           "-c:v", _current_encoder(), "-pix_fmt", _current_pix_fmt(), "-r", str(fps), out],
+                           f"color=c={col}:s={width}x{height}:r={_ffmpeg_fps(fps)}:d={_fmt_sec(float(dur))}",
+                           *_encoder_stage_args(encoder, preset),
+                           *video_rate_args(encoder, _current_bitrate()),
+                           *_delivery_extra_args(encoder),
+                           "-r", _ffmpeg_fps(fps), out],
                           capture_output=True, text=False, timeout=timeout)
             return out if _is_valid_video(out) else None
         except Exception:
@@ -2540,26 +3988,19 @@ class RenderService:
         # 整体左移，而字幕/MG/音频按绝对时间定位 → 字幕盖错画面、A/V 错位
         filled: list[str] = []
         filled_segments: list[dict] = []
-        cursor = 0.0
         gap_idx = 0
-        for seg_path, seg in zip(trimmed, segments):
-            start = float(seg.get("start_sec", 0) or 0)
-            dur = float(seg.get("duration_sec", 0) or 0)
-            if start > cursor + 0.05:
-                black = self._generate_fallback(start - cursor, width, height, fps, f"gap{gap_idx}")
+        for src_idx, seg in _plan_gap_filled_segments(segments):
+            if src_idx is None:
+                gap_dur = float(seg.get("duration_sec", 0) or 0)
+                black = self._generate_fallback(gap_dur, width, height, fps, f"gap{gap_idx}")
                 if black:
                     filled.append(black)
-                    # 批A(R4)：segments 同步插入占位段——否则 xfade 配对错位，
-                    # 真实片段的 transition_in 落到黑帧接缝上
-                    filled_segments.append({
-                        "start_sec": cursor, "duration_sec": start - cursor,
-                        "transition_in": "fade", "transition_duration_sec": 0.3,
-                    })
-                    self._final_ffmpeg_log.append(f"gap fill: {start - cursor:.2f}s 空洞黑帧填充")
-            filled.append(seg_path)
-            filled_segments.append(seg)
-            cursor = max(cursor, start + dur)
-            gap_idx += 1
+                    filled_segments.append(seg)
+                    self._final_ffmpeg_log.append(f"gap fill: {gap_dur:.2f}s 空洞黑帧填充")
+            else:
+                filled.append(trimmed[src_idx])
+                filled_segments.append(seg)
+                gap_idx += 1
         if len(filled) != len(trimmed):
             trimmed = filled
             segments = filled_segments
@@ -2568,7 +4009,7 @@ class RenderService:
 
         if len(trimmed) == 1:
             f = str(self._work_dir / f"concat.{_current_ext()}"); shutil.copy2(trimmed[0], f); return f
-        has_trans = any(segments[i].get("transition_in") for i in range(len(segments)) if i > 0)
+        has_trans = _has_active_xfade(segments)
         if not has_trans:
             # V1 规则 2：无转场 → 优先无损流拷贝拼接（省一代编码 + 一次全片重编码）；
             # 参数不一致或失败自动落到下面的 filter 拼接
@@ -2589,12 +4030,11 @@ class RenderService:
         return await self._ff_concat(self._run_concat_all, trimmed, fps, bitrate, encoder, preset)
 
     def _run_concat(self, a, b, fps, bitrate, encoder, preset, out_name="concat.{ext}"):
-        out_name = out_name.format(ext=_current_ext())
+        out_name = out_name.format(ext=_composition_ext())
         out = Path(a).parent / out_name
-        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", a, "-i", b,
+        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", a, "-i", b,
                        "-filter_complex", "[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]concat=n=2:v=1:a=0[v]",
-                       "-map", "[v]", *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", str(fps), str(out)],
+                       "-map", "[v]", *_composition_output_args(encoder, preset, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
                       capture_output=True, text=False, timeout=3600)
         if _is_valid_video(out, require_streams=True):
             return str(out)
@@ -2609,15 +4049,14 @@ class RenderService:
         ffmpeg 无法从 ``.{ext}`` 推断 muxer（"Error initializing the muxer"）→ 每次都
         静默降级硬切拼接，转场从未进入成片（连带使转场漂移校正把字幕/音频错误前移）。
         """
-        out_name = str(out_name).format(ext=_current_ext())
+        out_name = str(out_name).format(ext=_composition_ext())
         acc = _get_actual_duration(left)
         off = max(0, acc - td)
         out = str(self._work_dir / out_name)
-        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", left, "-i", right,
+        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", left, "-i", right,
                        "-filter_complex",
                        f"[0:v]setsar=1[a];[1:v]setsar=1[b];[a][b]xfade=transition={tt}:duration={td}:offset={off}[v]",
-                       "-map", "[v]", *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", str(fps), out],
+                       "-map", "[v]", *_composition_output_args(encoder, preset, bitrate), "-r", _ffmpeg_fps(fps), out],
                       capture_output=True, text=False, timeout=3600)
         if _is_valid_video(out, require_streams=True):
             return out
@@ -2641,25 +4080,26 @@ class RenderService:
         items: list[dict] = []
         for i, p in enumerate(trimmed):
             tt_raw = segments[i].get("transition_in", "fade") if i < len(segments) else "fade"
+            tt_norm = str(tt_raw or "").strip().lower()
             # 精确集合校验——原 regex 形状校验放行任意合法形状名（如 LLM
             # 语义名 crossfade/zoom_in），ffmpeg EINVAL 后 _xfade_pair 静默回退
             # 硬切，LLM 转场决策从未生效；非法名降级 fade 并记录
-            if not tt_raw or tt_raw == "hard_cut":
+            if tt_norm in _NO_XFADE_TRANSITIONS:
                 tt = "fade"
             elif str(tt_raw) in XFADE_VALUES:
                 tt = str(tt_raw)
             else:
                 self._final_ffmpeg_log.append(f"transition({str(tt_raw)[:40]!r}) 不在 xfade 白名单，降级 fade")
                 tt = "fade"
-            try:
-                td = float(segments[i].get("transition_duration_sec", 0.4) if i < len(segments) else 0.4)
-            except (TypeError, ValueError):
-                td = 0.4
+            if tt_norm in _NO_XFADE_TRANSITIONS:
+                td = 0.0
+            else:
+                td = _segment_xfade_duration_sec(segments[i]) if i < len(segments) else 0.4
             items.append({
                 "path": p,
                 "acc": _get_actual_duration(p),
                 "tt": tt,
-                "td": max(0.0, min(td, 60.0)) if tt_raw and tt_raw != "hard_cut" else 0.0,
+                "td": max(0.0, min(td, 60.0)),
             })
 
         round_no = 0
@@ -2696,7 +4136,7 @@ class RenderService:
             merged = await asyncio.gather(*(_merge(p) for p in pairs))
             items = list(merged) + ([odd] if odd else [])
 
-        final = str(self._work_dir / f"concat.{_current_ext()}")
+        final = str(self._work_dir / f"concat.{_composition_ext()}")
         if _is_valid_video(items[0]["path"], require_streams=True):
             shutil.copy2(items[0]["path"], final)
             return final
@@ -2704,16 +4144,15 @@ class RenderService:
         return trimmed[0]
 
     def _run_concat_all(self, clips, fps, bitrate, encoder, preset):
-        out = Path(clips[0]).parent / f"concat.{_current_ext()}"
+        out = Path(clips[0]).parent / f"concat.{_composition_ext()}"
         inputs = sum([["-i", f] for f in clips], [])
         n = len(clips)
         # 每个输入先 setsar=1 归一化，保证 concat 输入参数一致（含旧缓存里 SAR 未归一化的片段）
         flt = "".join(f"[{i}:v]setsar=1[v{i}];" for i in range(n)) + "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
         timeout = 120 + n * 60  # 120s base + 60s per segment
-        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), *inputs,
+        self._run_ff(["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), *inputs,
                        "-filter_complex", flt, "-map", "[v]",
-                       *_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), "-r", str(fps), str(out)],
+                       *_composition_output_args(encoder, preset, bitrate), "-r", _ffmpeg_fps(fps), str(out)],
                       capture_output=True, text=False, timeout=timeout)
         if _is_valid_video(out, require_streams=True):
             return str(out)
@@ -2732,6 +4171,18 @@ class RenderService:
 
     # ── M2: concat + text 合并 ────────────────────
 
+    async def _encode_composition(self, video, encoder, preset, bitrate):
+        out = str(self._work_dir / f"composed.{_current_ext()}")
+        result = await self._ff([
+            "ffmpeg", "-y", "-loglevel", "error", "-i", video,
+            "-map", "0:v:0", "-map", "0:a?", *_encoder_stage_args(encoder, preset),
+            *video_rate_args(encoder, bitrate), *_delivery_extra_args(encoder), "-c:a", "copy", out,
+        ], capture_output=True, text=False, timeout=3600)
+        if result.returncode == 0 and _is_valid_video(out, require_streams=True):
+            return out
+        self._final_ffmpeg_log.append(f"成片编码失败：{_sanitize_ffmpeg_error(result.stderr)}")
+        return None
+
     async def _compose_video_stages(self, video, text_overlays, hf_ov_local, overlay_segments,
                                     encoder, preset, width, height, fps, progress_callback=None,
                                     subtitle_burn_spec: Optional[dict[str, Any]] = None):
@@ -2745,7 +4196,11 @@ class RenderService:
         否则 overlay 会盖住字幕（静默失败：成片里字幕被动画遮住且无任何日志）。
         对应测试：`tests/clipwright/test_render_stage_order.py`。
         """
-        if video and await self._hyperframes_available_async():
+        _has_hf_diagram_or_text = any(
+            o.get("renderer") == "hyperframes" or o.get("diagram_params")
+            for o in (text_overlays or [])
+        )
+        if video and (hf_ov_local or (_has_hf_diagram_or_text and await self._hyperframes_available_async())):
             video = await self._apply_all_hyperframes(video, text_overlays, hf_ov_local,
                                                       width, height, fps, progress_callback)
         if video and overlay_segments:
@@ -2800,6 +4255,7 @@ class RenderService:
             )
 
         if not ass_content.strip():
+            self._record_overlay_error("生产字幕与章节未生成烧录内容")
             return video
 
         ass_path = self._work_dir / "production_subtitles.ass"
@@ -2812,21 +4268,20 @@ class RenderService:
             _abs = ass_path.resolve().as_posix().replace(":", r"\:")
             ass_arg = f"'{_abs}'"
 
-        out = str(self._work_dir / f"prod_sub.{_current_ext()}")
+        out = str(self._work_dir / f"prod_sub.{_composition_ext()}")
         if progress_callback:
             await progress_callback("text", 96.5, "烧录生产字幕与章节叠层")
         cmd = [
-            "ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", video,
+            "ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", video,
             "-vf", f"ass={ass_arg}",
-            *_encoder_stage_args(encoder, preset),
+            *_composition_output_args(encoder, preset, _current_bitrate()),
             "-c:a", "copy", out,
         ]
         r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
         if r.returncode == 0 and _is_valid_video(out, require_streams=True):
             return out
         err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
-        self._final_ffmpeg_log.append(f"生产字幕烧录失败: {err_tail[:200]}")
-        logger.warning("生产字幕与章节烧录失败，回退无烧录视频: %s", err_tail[:200])
+        self._record_overlay_error(f"生产字幕与章节烧录失败: {err_tail[:200]}")
         return video
 
     async def _apply_text_concat(self, video, overlays, encoder, preset, progress_callback=None,
@@ -3016,8 +4471,9 @@ class RenderService:
             await progress_callback("text", self._text_progress_pct(progress_base, 0, len(dialogues)),
                                     f"烧录 {len(dialogues)} 条字幕/文字")
 
-        # 分批：每批一个 .ass + 单次 FFmpeg（长视频数百秒单趟 5-15 分钟 → 超时放大）
-        batch_size = 100
+        # libass reads the dialogue file directly. A single pass also preserves
+        # layer ordering when dialogues from different batches overlap.
+        batch_size = len(dialogues)
         current = video
         for bi in range(0, len(dialogues), batch_size):
             batch = dialogues[bi:bi + batch_size]
@@ -3045,10 +4501,10 @@ class RenderService:
                 # （本机 ffmpeg 实测：'C\:/…' 引号形式 rc=0，其余 3 种形式全部失败）。
                 _abs = ass_path.resolve().as_posix().replace(":", r"\:")
                 ass_arg = f"'{_abs}'"
-            out = str(self._work_dir / f"txt_{bi}.{_current_ext()}")
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", current,
+            out = str(self._work_dir / f"txt_{bi}.{_composition_ext()}")
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", current,
                    "-vf", f"ass={ass_arg}",
-                   *_encoder_stage_args(encoder, preset),
+                   *_composition_output_args(encoder, preset, _current_bitrate()),
                    "-c:a", "copy", out]
             r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
             if r.returncode == 0 and _is_valid_video(out, require_streams=True):
@@ -3056,8 +4512,7 @@ class RenderService:
             else:
                 # 修复：烧录失败原先静默通过 → 成片零字幕交付且无任何日志
                 err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
-                self._final_ffmpeg_log.append(f"字幕烧录批次 {bi} 失败（该批字幕缺失）: {err_tail[:200]}")
-                logger.warning("字幕烧录批次 %d 失败，该批字幕未入片", bi)
+                self._record_overlay_error(f"字幕烧录批次 {bi} 失败: {err_tail[:200]}")
             if progress_callback:
                 done = bi + len(batch)
                 pct = self._text_progress_pct(progress_base, done, len(dialogues))
@@ -3088,11 +4543,11 @@ class RenderService:
         current = video
         for bi in range(0, len(filters), batch_size):
             batch = filters[bi:bi + batch_size]
-            out = str(self._work_dir / f"txt_{bi}.{_current_ext()}")
+            out = str(self._work_dir / f"txt_{bi}.{_composition_ext()}")
             # 用 -vf 而非重新 -filter_complex，减少复杂度
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)), "-i", current,
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)), "-i", current,
                    "-vf", ",".join(batch),
-                   *_encoder_stage_args(encoder, preset),
+                   *_composition_output_args(encoder, preset, _current_bitrate()),
                    "-c:a", "copy", out]
             r = await self._ff(cmd, capture_output=True, text=False, timeout=1800)
             if r.returncode == 0 and _is_valid_video(out, require_streams=True):
@@ -3100,8 +4555,7 @@ class RenderService:
             else:
                 # 修复：烧录失败原先静默通过 → 成片零字幕交付且无任何日志
                 err_tail = _sanitize_ffmpeg_error(getattr(r, "stderr", b""))
-                self._final_ffmpeg_log.append(f"字幕烧录批次 {bi} 失败（该批字幕缺失）: {err_tail[:200]}")
-                logger.warning("字幕烧录批次 %d 失败，该批字幕未入片", bi)
+                self._record_overlay_error(f"字幕烧录批次 {bi} 失败: {err_tail[:200]}")
             if progress_callback:
                 done = bi + len(batch)
                 pct = self._text_progress_pct(progress_base, done, len(filters))
@@ -3133,10 +4587,43 @@ class RenderService:
                 )
         return rep
 
-    async def _bake_scrims(self, video, pairs, progress_callback=None):
+    @staticmethod
+    def _overlay_skips_scrim(meta: dict[str, Any] | None) -> bool:
+        """纯动画 / 风格宪法托管层 / 背景层 / 转场强调层自带完整对比度设计，禁止烘黑底板。"""
+        if not isinstance(meta, dict):
+            return False
+        if (
+            meta.get("pure_animation")
+            or meta.get("style_bible_locked")
+            or meta.get("allow_opaque_background")
+        ):
+            return True
+        layer = str(meta.get("layer") or "").strip().lower()
+        if layer in ("bg_anim", "accent_anim"):
+            return True
+        mg_def = meta.get("mg_def")
+        if isinstance(mg_def, dict):
+            if str(mg_def.get("mode") or "").strip().lower() == "full_animation":
+                return True
+            if str(mg_def.get("layer") or "").strip().lower() in ("bg_anim", "accent_anim"):
+                return True
+            for el in mg_def.get("elements") or []:
+                if isinstance(el, dict) and str(el.get("type") or "").strip().lower() == "bg":
+                    return True
+        return False
+
+    async def _bake_scrims(
+        self,
+        video,
+        pairs,
+        progress_callback=None,
+        *,
+        overlays_meta: list[dict[str, Any] | None] | None = None,
+    ):
         """给浅背景上的动画片段烘焙半透明底板（PRD §7.4 渲染期兜底）。
 
-        判定：抽一帧算背景平均亮度，超过 `animation_scrim_light_threshold` 才做；
+        判定：抽一帧算背景平均亮度，超过 `animation_scrim_light_threshold` 且前景并非深色、
+        且不是纯动画/bg_anim/accent_anim 图层时才做；
         做法：把底板烧进动画 MOV（Python 逐帧合成，不改 ffmpeg 滤镜图）。
         任何失败都退回原 MOV——底板是体验优化，不能拖垮渲染。
         """
@@ -3147,10 +4634,23 @@ class RenderService:
             return pairs
         out: list[tuple[str, float, float]] = []
         baked_count = 0
-        for mov, start, dur in pairs:
+        for idx, (mov, start, dur) in enumerate(pairs):
+            meta = (
+                overlays_meta[idx]
+                if overlays_meta is not None and idx < len(overlays_meta)
+                else None
+            )
+            if self._overlay_skips_scrim(meta):
+                out.append((mov, start, dur))
+                continue
             try:
                 need = await asyncio.to_thread(
-                    anim_scrim.should_scrim, video, float(start), float(cfg["light_threshold"]))
+                    anim_scrim.needs_dark_scrim,
+                    video,
+                    mov,
+                    float(start),
+                    float(cfg["light_threshold"]),
+                )
             except Exception:  # noqa: BLE001
                 need = False
             if need:
@@ -3188,6 +4688,27 @@ class RenderService:
         overlays = [o for o in (text_overlays or [])
                     if o.get("renderer") == "hyperframes" or o.get("diagram_params")]
 
+        # 多图层叠加链严格执行 z-order（bg_anim < main_anim < accent_anim < 文字/字幕），
+        # 同层多 clip 保持时间起点与输入顺序稳定；即便调用方传入乱序列表也能归一。
+        if hf_ov_local:
+            def _hf_order_key(item: tuple[int, dict[str, Any]]) -> tuple[Any, ...]:
+                idx, ov = item
+                layer = ov.get("layer")
+                rank = _overlay_layer_rank(layer) if layer else 1
+                try:
+                    t_idx = int(ov.get("_track_idx", 0) or 0)
+                except (TypeError, ValueError):
+                    t_idx = 0
+                try:
+                    start = float(ov.get("start_sec", 0) or 0)
+                except (TypeError, ValueError):
+                    start = 0.0
+                return (rank, t_idx, start, idx)
+
+            hf_ov_local = [
+                ov for _, ov in sorted(enumerate(hf_ov_local), key=_hf_order_key)
+            ]
+
         # MG HTML → MOV 并行渲染 (Phase 1: 有界信号量并发)
         if hf_ov_local:
             total = max(len(hf_ov_local), 1)
@@ -3220,33 +4741,31 @@ class RenderService:
             # /M2: Phase 2 改单次 filter_complex 链式合成（N 个 MOV 只做 1 次
             # 全片重编，替代串行 N 次）；MOV>8 或命令行超限时由 chained 内部
             # 递归拆批；链式失败回退 per-MOV 逐个叠加。
-            pairs = [(mov, float(mg.get("start_sec", 0) or 0),
-                      float(mg.get("duration_sec", 0) or 0))
-                     for mg, mov in zip(hf_ov_local, movs)
-                     if not isinstance(mov, BaseException) and mov and _is_valid_video(mov)]
-            pairs = await self._bake_scrims(video, pairs, progress_callback)
+            pair_rows = [
+                (
+                    (mov, float(mg.get("start_sec", 0) or 0), float(mg.get("duration_sec", 0) or 0)),
+                    mg,
+                )
+                for mg, mov in zip(hf_ov_local, movs)
+                if not isinstance(mov, BaseException) and mov and _is_valid_video(mov)
+            ]
+            pairs = [row[0] for row in pair_rows]
+            pair_metas = [row[1] for row in pair_rows]
+            if len(pairs) != len(hf_ov_local):
+                self._record_overlay_error(f"{len(hf_ov_local) - len(pairs)} 个 MG 动画未生成可用画面")
+            pairs = await self._bake_scrims(
+                video, pairs, progress_callback, overlays_meta=pair_metas
+            )
             await self._check_animation_motion(pairs)
             if pairs:
                 if progress_callback:
                     await progress_callback("mg", 90, "链式叠加 MG 动画")
-                chained = await self._apply_mg_overlay_chained(
+                video = await self._apply_mg_overlay_chained(
                     video, pairs, width, height, fps, progress_callback=progress_callback)
-                if chained != video:
-                    video = chained
-                else:
-                    logger.warning("R5: 链式 MG 叠加失败，回退 per-MOV 逐个叠加")
-                    for mg, mov in zip(hf_ov_local, movs):
-                        if isinstance(mov, BaseException):
-                            continue
-                        if mov and _is_valid_video(mov):
-                            video = await self._apply_mg_overlay(
-                                video, mov, width, height, fps,
-                                start_sec=float(mg.get("start_sec", 0) or 0),
-                                duration_sec=(float(mg.get("duration_sec", 0) or 0) or None))
             if progress_callback:
                 await progress_callback("mg", 92, "MG 叠加完成")
 
-        if overlays:
+        if overlays and await self._hyperframes_available_async():
             if progress_callback:
                 await progress_callback("mg", 93, "合成图解动画叠加层")
             # E2E 2026-10-28 修复：旧实现把全部 overlay 编成**一整张覆盖全片**的透明
@@ -3291,28 +4810,16 @@ class RenderService:
                 cluster_pairs = await self._bake_scrims(
                     video, cluster_pairs, progress_callback)
                 # 一次性链式叠加（N 个簇只做 1 次全片重编），避免逐簇重编 N 次。
-                merged = await self._apply_mg_overlay_chained(
+                video = await self._apply_mg_overlay_chained(
                     video, sorted(cluster_pairs, key=lambda x: x[1]),
                     width, height, fps, progress_callback=progress_callback,
                 )
-                if merged and merged != video:
-                    video = merged
-                else:
-                    logger.warning("Render: 图解动画链式叠加失败，回退逐簇叠加")
-                    for mov_p, s0, span in cluster_pairs:
-                        video = await self._apply_mg_overlay(
-                            video, mov_p, width, height, fps,
-                            start_sec=s0, duration_sec=span,
-                        )
             if failed_frames:
-                logger.error(
-                    "Render: %d 个图解动画 overlay 渲染失败（不会出现在成片里）", failed_frames,
-                )
-                self._overlay_failures = getattr(self, "_overlay_failures", 0) + failed_frames
+                self._record_overlay_error(f"{failed_frames} 个图解动画未生成可用画面")
         return video
 
     async def _render_mg_mov(self, mg_ov: dict, width: int, height: int, fps: float) -> str | None:
-        """(a)+(b) 单个 MG → 独立工作目录 → MOV（**先试 PIL 快路径，再回退 Chrome**）。
+        """(a)+(b) 单个 MG → 独立工作目录 → MOV（**先试 PIL 快路径，再回退常驻池/Chrome**）。
 
         P1-01: 核心逻辑抽到 HyperframesRenderer.render_mg_html_to_mov 供预览端点复用，
         本方法注入 _ff 保持既有追踪/并发治理语义。
@@ -3320,10 +4827,27 @@ class RenderService:
         省掉一次 headless Chrome 启动（实测 1280×720/120 帧：19.2s → 6.9s，2.8×；
         黑底 RGB 平均差 0.06%，见 `scripts/verify_mg_fastpath.py`）。
         快路径**任何**失败都静默回退 Chrome，绝不改变失败语义。
+        B1.6: 仅有 `mg_def`、缺少 `mg_html` 时由 MGRenderer.render 安全生成结构化 HTML；
+        无 `mg_params` 变量时启用常驻 Chromium 池（失败自动回退 run_cmd 追踪路径）。
         """
-        html = mg_ov.get("mg_html", "")
+        html = str(mg_ov.get("mg_html") or "")
+        mg_def = mg_ov.get("mg_def")
+        raw_params = mg_ov.get("mg_params")
+        params = raw_params if isinstance(raw_params, dict) else {}
         if not html:
-            return None
+            if not _is_valid_mg_def(mg_def):
+                return None
+            try:
+                from clipwright.animation.mg_renderer import MGRenderer
+
+                html = MGRenderer.render(
+                    mg_def, params, width=int(width), height=int(height), fps=float(fps),
+                )
+            except Exception as e:  # noqa: BLE001 — 非法 mg_def 不应抛未捕获异常
+                logger.warning("Render: 空 mg_html 生成/MG 渲染失败: %s", e)
+                return None
+            if not html:
+                return None
 
         from clipwright.animation.hyperframes_renderer import HyperframesRenderer
         work = Path(self._work_dir) / f"mg_{uuid.uuid4().hex[:8]}"
@@ -3332,14 +4856,11 @@ class RenderService:
 
         # ── V3：PIL 快路径（默认开，CLIPWRIGHT_MG_FASTPATH=0 关闭） ──
         if _mg_fastpath_enabled():
-            mg_def = mg_ov.get("mg_def")
             if isinstance(mg_def, dict) and mg_def.get("elements"):
                 try:
                     from clipwright.animation.mg_fastpath import (
                         fastpath_eligible, render_mg_fastpath,
                     )
-                    params = mg_ov.get("mg_params")
-                    params = params if isinstance(params, dict) else {}
                     ok, reason = fastpath_eligible(mg_def, params)
                     if ok:
                         loop = asyncio.get_running_loop()
@@ -3363,13 +4884,17 @@ class RenderService:
             return await self._ff(cmd, capture_output=True, text=False, timeout=1800,
                                   env=HyperframesRenderer._render_env())
 
+        variables = params if params else None
         try:
             out = await HyperframesRenderer.render_mg_html_to_mov(
                 html, self._work_dir, mov, fps=fps, run_cmd=_run,
                 validate=lambda p: _is_valid_video(p),
                 # P1-5：模板路径的 MG clip 存了 mg_params → 以上游变量覆盖渲染，
                 # LLM 路径没有 params 时靠 HTML 里声明的 default（结果一致）。
-                variables=mg_ov.get("mg_params") if isinstance(mg_ov.get("mg_params"), dict) else None,
+                # 无 variables 时启用常驻 Chromium 池；有 variables 保持 CLI 兼容
+                # （常驻池不消费 --variables，避免静默忽略模板参数）。
+                variables=variables,
+                use_pool=(variables is None),
             )
             if out and _is_valid_video(out):
                 return out
@@ -3418,28 +4943,20 @@ class RenderService:
           每批仍为单次 ffmpeg 调用（M8：每批完成上报进度事件）。
         - 失败时回退返回原 ``video``，绝不让 MG 阶段拖垮整个导出。
         """
-        # 合并决策：不再按 Path.exists() 预过滤——缺失/损坏 MOV 由上游
-        # `_render_mg_mov` 返回 None / `_is_valid_video` 门控；此处保留 None
-        # 过滤，真不存在的输入由 ffmpeg 失败回退兜底（返回原 video 不断链）。
-        movs = [(m, s, d) for m, s, d in movs if m]
         if not movs:
             return video
         counter = _counter if _counter is not None else {"done": 0, "total": len(movs)}
-        out = str(self._work_dir / f"mg_chain_{uuid.uuid4().hex[:8]}.{_current_ext()}")
+        out = str(self._work_dir / f"mg_chain_{uuid.uuid4().hex[:8]}.{_composition_ext()}")
         cmd = self._build_mg_chained_cmd(video, movs, width, height, out)
-        length = len(" ".join(cmd))
-        if length > max_len:
-            logger.warning(
-                "[Render] MG chained cmdline %d chars > %d，拆成两批链式叠加",
-                length, max_len)
-            mid = len(movs) // 2
-            first = await self._apply_mg_overlay_chained(
-                video, movs[:mid], width, height, fps, max_len=max_len,
-                progress_callback=progress_callback, _counter=counter)
-            result = await self._apply_mg_overlay_chained(
-                first, movs[mid:], width, height, fps, max_len=max_len,
-                progress_callback=progress_callback, _counter=counter)
-            return result
+        command_for_length = cmd.copy()
+        graph_index = cmd.index("-filter_complex") + 1
+        if len(cmd[graph_index]) >= 8000:
+            command_for_length[graph_index] = str(self._work_dir / ("graph_" + "0" * 32 + ".txt"))
+        length = len(subprocess.list2cmdline(command_for_length))
+        if len(movs) > 1 and length > max_len:
+            return await self._split_mg_overlay(
+                video, movs, width, height, fps, max_len, progress_callback, counter,
+            )
         logger.info("[Render] MG chained overlay: %d inputs, %d chars",
                     len(movs), length)
         try:
@@ -3451,9 +4968,25 @@ class RenderService:
                     await progress_callback("mg", frac,
                                             f"链式叠加 MG {counter['done']}/{counter['total']}")
                 return out
-            logger.warning("[Render] MG chained overlay fail rc=%s", r.returncode)
+            detail = _sanitize_ffmpeg_error(r.stderr)
+        except RenderCancelledError:
+            raise
         except Exception as e:
-            logger.warning("MG chained overlay fail: %s", e)
+            detail = str(e)
+        if len(movs) > 1:
+            return await self._split_mg_overlay(
+                video, movs, width, height, fps, max_len, progress_callback, counter,
+            )
+        self._record_overlay_error(f"MG 动画叠加失败（{movs[0][1]:.3f}s）: {detail[:200]}")
+        return video
+
+    async def _split_mg_overlay(self, video, movs, width, height, fps, max_len, progress_callback, counter):
+        mid = len(movs) // 2
+        for batch in (movs[:mid], movs[mid:]):
+            video = await self._apply_mg_overlay_chained(
+                video, batch, width, height, fps, max_len=max_len,
+                progress_callback=progress_callback, _counter=counter,
+            )
         return video
 
     def _build_mg_chained_cmd(
@@ -3476,7 +5009,7 @@ class RenderService:
         """
         encoder = _current_encoder()
         preset = _current_preset()
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_hwaccel_args(encoder)),
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", *(_composition_hwaccel(encoder)),
                "-i", str(video)]
         for mov, _start, _dur in movs:
             cmd += ["-i", str(mov)]
@@ -3486,8 +5019,8 @@ class RenderService:
             start = float(start_sec or 0)
             end = start + float(duration_sec or 0)
             parts.append(
-                f"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"[{i}:v]format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,"
                 # ★ 必须把 MG 的时间戳平移到它在主时间线上的起点（E2E 2026-10-30）：
                 # 旧实现只做 scale/pad，MG 输入从 t=0 开始被 overlay 消费，而 `enable`
                 # 只是"何时显示"。动画 MOV 只有 5–6 秒，等主视频走到 start_sec=33.6s
@@ -3506,7 +5039,7 @@ class RenderService:
             prev = f"v{i}"
         cmd += ["-filter_complex", ";".join(parts),
                 "-map", f"[{prev}]", "-map", "0:a?",
-                *_encoder_stage_args(encoder, preset),
+                *_composition_output_args(encoder, preset, _current_bitrate()),
                 "-c:a", "copy", str(out)]
         return cmd
 
@@ -3582,7 +5115,12 @@ class RenderService:
     @staticmethod
     def _build_kf_drawtext(text, ts, start_sec, duration_sec, keyframes, font_arg="",
                            marker: str | None = None, frame_w: int = 0, frame_h: int = 0):
-        from clipwright.utils.keyframes_expr import normalize_keyframe_times, property_expression
+        from clipwright.utils.keyframes_expr import (
+    EASING_EXPR,
+    easing_u,
+    normalize_keyframe_times,
+    property_expression,
+)
         if not keyframes: return ""
         # 时间基归一化（前端 clip_local / 管线 absolute → 片段相对秒），
         # 表达式以成片时间轴 t 求值，整体偏移 +start_sec；easing 按段携带生效
@@ -3636,12 +5174,20 @@ class RenderService:
     # ── overlay / audio（同原版精简）─────────────
 
     async def _apply_overlays_safe(self, video, segments, width, height):
-        out = str(self._work_dir / f"ov.{_current_ext()}")
+        out = str(self._work_dir / f"ov_{uuid.uuid4().hex[:8]}.{_composition_ext()}")
         try:
             await self._apply_overlays(video, segments, out, width, height)
-            return out if _is_valid_video(out) else video
+            if _is_valid_video(out, require_streams=True):
+                return out
+            raise ValueError("生成的视频流无效")
+        except RenderCancelledError:
+            raise
         except Exception as e:
-            logger.warning("画中画合成失败，跳过覆盖层: %s", e)
+            if len(segments) > 1:
+                midpoint = len(segments) // 2
+                video = await self._apply_overlays_safe(video, segments[:midpoint], width, height)
+                return await self._apply_overlays_safe(video, segments[midpoint:], width, height)
+            self._record_overlay_error(f"画中画合成失败: {e}")
             return video
 
     async def _apply_overlays(self, input_video, overlays, output_path, tw, th):
@@ -3654,7 +5200,8 @@ class RenderService:
         for i, ov in enumerate(overlays):
             src, dur, start, opacity = ov.get("source_path",""), ov.get("duration_sec",5), ov.get("start_sec",0), ov.get("opacity",1.0)
             rect = ov.get("image_rect") or {"x":0.65,"y":0.05,"w":0.3,"h":0.3}
-            if not src or not Path(src).exists(): continue
+            if not src or not Path(src).exists():
+                raise ValueError(f"素材不可用（{start:.3f}s）")
             used += 1
             ow, oh = int(tw*rect["w"]), int(th*rect["h"])
             ox, oy = int(tw*rect["x"]), int(th*rect["y"])
@@ -3666,9 +5213,10 @@ class RenderService:
             if mode in ("screen", "multiply", "overlay"):
                 filters.append(
                     f"{chain_head}scale={ow}:{oh},format=yuv420p[ov{i}];"
-                    f"{base}crop={ow}:{oh}:{ox}:{oy},format=yuv420p[cb{i}];"
+                    f"{base}split[ovbase{i}][cropsrc{i}];"
+                    f"[cropsrc{i}]crop={ow}:{oh}:{ox}:{oy},format=yuv420p[cb{i}];"
                     f"[cb{i}][ov{i}]blend=all_mode={mode}:all_opacity={opacity}[bl{i}];"
-                    f"{base}[bl{i}]overlay={ox}:{oy}:enable='between(t,{start},{start+dur})'[v{i}]"
+                    f"[ovbase{i}][bl{i}]overlay={ox}:{oy}:enable='between(t,{start},{start+dur})'[v{i}]"
                 )
             else:
                 filters.append(f"{chain_head}scale={ow}:{oh},format=rgba,colorchannelmixer=aa={opacity}[ov{i}];{base}[ov{i}]overlay={ox}:{oy}:enable='between(t,{start},{start+dur})'[v{i}]")
@@ -3679,11 +5227,14 @@ class RenderService:
             s = ov.get("source_path","")
             if s and Path(s).exists(): inputs.extend(["-i", s])
         c = ";".join(filters)
-        await self._ff(["ffmpeg","-y","-loglevel","error",*(_hwaccel_args(encoder)),*inputs,"-filter_complex",c,
-                       "-map",f"[v{used-1}]","-map","0:a?",
-                       *_encoder_stage_args(encoder, preset),
-                       "-c:a","copy",output_path],
-                      capture_output=True, text=False, timeout=1800)
+        result = await self._ff([
+            "ffmpeg", "-y", "-loglevel", "error", *_composition_hwaccel(encoder), *inputs,
+            "-filter_complex", c, "-map", f"[v{used-1}]", "-map", "0:a?",
+            *_composition_output_args(encoder, preset, _current_bitrate()),
+            "-c:a", "copy", output_path,
+        ], capture_output=True, text=False, timeout=1800)
+        if result.returncode != 0:
+            raise ValueError(_sanitize_ffmpeg_error(result.stderr))
 
     async def _mix_audio_safe(self, video, segments, audio_path, bitrate, ab, bgm_path,
                               video_cached: bool = False,
@@ -3987,9 +5538,8 @@ class RenderService:
                 r = await self._ff(inputs + [
                     "-filter_complex", ";".join(chains),
                     "-map", "0:v:0", "-map", "[aout]",
-                    *(["-c:v", "copy"] if video_cached else
-                      [*_encoder_stage_args(encoder, preset),
-                       *video_rate_args(encoder, bitrate), *_delivery_extra_args(encoder)]),
+                    # 视频轨已是最终合成产物：混音只重编音频，始终流拷贝避免多一代有损重编码。
+                    "-c:v", "copy",
                     "-c:a", "aac", "-b:a", ab, "-movflags", "+faststart", output_path,
                 ], capture_output=True, text=False, timeout=1800)
                 if _is_valid_video(output_path):
@@ -4059,9 +5609,7 @@ class RenderService:
                 _af_args = ["-af", ",".join(afilters)] if afilters else []
                 await self._ff(["ffmpeg","-y","-loglevel","error",*(_hwaccel_args(encoder)),"-i",input_video,"-i",voice,
                                *_af_args,
-                               *(["-c:v","copy"] if video_cached else
-                                 ["-c:v",encoder,"-preset",preset,"-pix_fmt",_current_pix_fmt(),
-                                  *video_rate_args(encoder,bitrate),*_delivery_extra_args(encoder)]),
+                               "-c:v","copy",
                                "-c:a","aac","-b:a",ab,"-map","0:v:0","-map","1:a:0",
                                "-movflags","+faststart",output_path],
                               capture_output=True, text=False, timeout=3600)

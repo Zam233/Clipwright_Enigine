@@ -149,7 +149,7 @@ def test_layout_guard_catches_line_through_text() -> None:
     assert validate_layout_overlaps(mg)
 
 
-def test_layout_quote_unifies_font_size_and_centers() -> None:
+def test_layout_quote_preserves_hierarchy_and_centers() -> None:
     from clipwright.animation.mg.layout import normalize_mg_layout
     mg = {
         "width": 1920, "height": 1080, "shot_type": "quote",
@@ -161,9 +161,11 @@ def test_layout_quote_unifies_font_size_and_centers() -> None:
         ],
     }
     out, warnings = normalize_mg_layout(mg)
-    sizes = {e["font_size"] for e in out["elements"]}
-    assert len(sizes) == 1
+    sizes = [e["font_size"] for e in out["elements"]]
+    assert sizes == [56, 136, 72]
     assert all(e["x"] == "center" for e in out["elements"])
+    for prev_el, next_el in zip(out["elements"], out["elements"][1:]):
+        assert prev_el["y"] + prev_el["font_size"] * 1.2 <= next_el["y"] + 1e-6
     assert warnings
 
 

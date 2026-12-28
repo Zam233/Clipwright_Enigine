@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from clipwright.animation import AnimationRegistry
 from clipwright.schema.animation import AnimationDef, AnimationType
+from clipwright.schema.scene_graph import AnimationSceneGraph
 
 router = APIRouter(prefix="/api/animation", tags=["animation"])
 
@@ -17,6 +18,7 @@ class MgPreviewRequest(BaseModel):
     """Phase 2.6: 单镜头 MG 动画预览请求。"""
 
     animation_id: str = Field(default="", description="内置模板动画 ID（与 mg_json 二选一）")
+    scene_graph: AnimationSceneGraph | None = Field(default=None, description="语义场景，按预览尺寸编译为 MG v2")
     mg_json: dict | None = Field(default=None, description="直接传入 MG 定义 JSON（LLM 生成预览）")
     params: dict[str, str] = Field(default_factory=dict, description="模板参数（占位符替换）")
     width: int | None = Field(default=None, ge=320, le=3840, description="预览宽度；缺省取 mg_def 设计尺寸")
@@ -127,7 +129,17 @@ def _resolve_preview_mg(body: MgPreviewRequest) -> tuple[dict, float, str, int, 
     from clipwright.animation.mg.generator import MGGenerator
     from clipwright.animation.mg_renderer import MGRenderer
 
+    from clipwright.animation.layout_solver import LayoutSolver
+    from clipwright.animation.mg.validator import is_v2, validate_mg_json
+
     mg_def = body.mg_json if isinstance(body.mg_json, dict) and body.mg_json else None
+    if body.scene_graph is not None:
+        if body.animation_id or mg_def is not None:
+            raise HTTPException(status_code=400, detail="scene_graph 不可与其他动画来源同时提交")
+        try:
+            mg_def = LayoutSolver().solve(body.scene_graph, width=body.width or 1920, height=body.height or 1080)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if mg_def is None:
         mg_def = MGRenderer.load_animation(body.animation_id)
         if mg_def is None:
@@ -135,8 +147,14 @@ def _resolve_preview_mg(body: MgPreviewRequest) -> tuple[dict, float, str, int, 
     if not isinstance(mg_def, dict) or not mg_def.get("elements"):
         raise HTTPException(status_code=400, detail="无效的 MG 定义（缺少 elements）")
 
-    mg_def = MGGenerator()._ensure_no_background(mg_def, "")
-    dur = min(float(mg_def.get("duration_sec", 3.0) or 3.0), 8.0)
+    v2 = is_v2(mg_def)
+    if v2:
+        ok, errors = validate_mg_json(mg_def)
+        if not ok:
+            raise HTTPException(status_code=400, detail=errors[:4])
+    if not v2 or mg_def.get('mode') != 'full_animation':
+        mg_def = MGGenerator()._ensure_no_background(mg_def, "")
+    dur = float(mg_def['duration_sec']) if v2 else min(float(mg_def.get("duration_sec", 3.0) or 3.0), 8.0)
     # MG 设计坐标是绝对像素；缺省预览必须使用 mg_def 自身设计尺寸。
     # 旧默认 1280x720 会把 1920x1080 的坐标裁掉/错位（这正是 5 个预览
     # 中标题偏移、流程第三步消失、金句出现蓝色块的主因）。
@@ -164,6 +182,7 @@ async def preview_mg_html(body: MgPreviewRequest) -> dict:
     variables = {k: str(v) for k, v in (body.params or {}).items()}
     return {
         "html": html,
+        **({"mg_def": mg_def} if body.scene_graph is not None else {}),
         "duration_sec": round(dur, 2),
         "width": width,
         "height": height,
@@ -191,7 +210,13 @@ async def preview_mg(body: MgPreviewRequest) -> dict:
 
     mg_def, dur, html, width, height = _resolve_preview_mg(body)
 
-    if not await HyperframesRenderer.ais_available():
+    from clipwright.animation.mg.validator import is_v2
+
+    # A cold cache returns False while the background version check is running.
+    available = await HyperframesRenderer.ais_available()
+    if not available and is_v2(mg_def):
+        available = await HyperframesRenderer.await_available(timeout=10)
+    if not available:
         raise HTTPException(status_code=503, detail="Hyperframes 渲染器不可用，无法预览")
 
     name = f"preview_{uuid.uuid4().hex[:12]}"

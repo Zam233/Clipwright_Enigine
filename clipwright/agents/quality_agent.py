@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import statistics
 from typing import Any
 
@@ -39,6 +40,12 @@ from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
 from clipwright.tool.registry import ToolRegistry
 # PRD W4.3：提示词已搬到 clipwright/prompts.py（文案逐字一致）
 from clipwright.prompts import QUALITY_SEMANTIC_QA_SYSTEM  # noqa: E402
+from clipwright.utils.color_contrast import (
+    luminance_to_rgb,
+    parse_color,
+    rgb_to_hex,
+    wcag_contrast_ratio,
+)
 
 # 空镜头检测有界抽样参数（Bounded sampling）
 _MAX_FRAME_CHECK_CLIPS = 30  # 单次质检最多校验的 video/image clip 数，超限跳过并 note
@@ -125,6 +132,55 @@ def _build_redo_request(errors: list[Any], *, redo_agent: str, timeline_sha: str
             for i in errors[:20]
         ],
     }
+
+
+def _enabled_clips(timeline: Timeline):
+    for track in timeline.tracks or []:
+        if getattr(track, "muted", False):
+            continue
+        for clip in track.clips or []:
+            if getattr(clip, "enabled", True) and clip.duration_sec > 0:
+                yield track, clip
+
+
+def _renderable_animation(track: Track, clip: Any) -> bool:
+    meta = clip.metadata or {}
+    mg = meta.get("mg_def")
+    if isinstance(mg, dict) and mg.get("elements"):
+        return True
+    if str(meta.get("mg_html") or "").strip():
+        return True
+    if track.kind == ClipKind.ANIMATION and str(clip.asset_id or "").strip():
+        return True
+    motion = meta.get("motion_spec")
+    if isinstance(motion, dict) and motion:
+        return True
+    return bool(clip.text and (meta.get("text_anim_type") or meta.get("text_animation")))
+
+
+def animation_coverage_required(timeline: Timeline, category_id: str = "") -> bool:
+    from clipwright.animation.catalog import AnimationCatalog
+    from clipwright.services.type_spec_runtime import required_markers
+
+    meta = timeline.metadata or {}
+    if meta.get("pure_animation") or meta.get("mode") == "full_animation":
+        return True
+    if category_id and required_markers(category_id):
+        return True
+    for track, clip in _enabled_clips(timeline):
+        if track.kind not in (ClipKind.VIDEO, ClipKind.IMAGE):
+            continue
+        description = (clip.metadata or {}).get("description")
+        if isinstance(description, str) and any(
+            mark.get("type") != "transition"
+            for mark in AnimationCatalog.parse_marker_from_description(description)
+        ):
+            return True
+    return False
+
+
+def has_animation_coverage(timeline: Timeline) -> bool:
+    return any(_renderable_animation(track, clip) for track, clip in _enabled_clips(timeline))
 
 
 class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
@@ -216,19 +272,19 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                 decision=AgentDecision.FAIL, passed=False, issues=issues,
             )
 
-        track_kinds = {str(t.kind) for t in tracks}
-        if not any(_is_visual_kind(kind) for kind in track_kinds):
+        enabled = list(_enabled_clips(timeline))
+        video_clips = [clip for track, clip in enabled if _is_visual_kind(track.kind)]
+        if not video_clips and not any(
+            _renderable_animation(track, clip)
+            or (track.kind in (ClipKind.TEXT, ClipKind.CAPTION) and bool(clip.text))
+            for track, clip in enabled
+        ):
             issues.append(QualityIssue(
                 severity="error", category="structure",
-                message="时间线缺少视频/图片轨道",
+                message="时间线没有可渲染的视频、图片、动画或文字片段",
             ))
 
         # ── 3. 节奏方差分析 ──
-        video_clips = []
-        for track in tracks:
-            if _is_visual_kind(track.kind):
-                video_clips.extend(track.clips)
-
         if len(video_clips) >= 3:
             durations = [c.duration_sec for c in video_clips]
             avg_dur = statistics.mean(durations)
@@ -254,22 +310,21 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                             f"（最长 {max(c.duration_sec for c in long_clips):.0f}s），"
                             f"可能显得拖沓",
                 ))
-        elif len(video_clips) == 0:
-            issues.append(QualityIssue(
-                severity="error", category="structure",
-                message="视频轨道上没有片段",
-            ))
 
         # ── 4. 动画覆盖率 ──
-        text_clips = []
-        for track in tracks:
-            if track.kind in (ClipKind.TEXT, ClipKind.CAPTION):
-                text_clips.extend(track.clips)
-
-        if text_clips:
+        text_clips = [clip for track, clip in enabled if track.kind in (ClipKind.TEXT, ClipKind.CAPTION)]
+        animation_coverage = sum(_renderable_animation(track, clip) for track, clip in enabled)
+        animation_required = animation_coverage_required(timeline, context.category_plugin_id)
+        if not animation_coverage and (animation_required or text_clips):
+            issues.append(QualityIssue(
+                severity="error" if animation_required else "warning", category="animation",
+                message="动画覆盖率为 0：未找到可渲染的动画片段",
+                location="text_tracks",
+            ))
+        elif animation_coverage:
             issues.append(QualityIssue(
                 severity="info", category="animation",
-                message=f"文字轨有 {len(text_clips)} 个片段，动画由 AnimationAgent 编排",
+                message=f"已有 {animation_coverage} 个可渲染动画片段",
             ))
 
         # ── 5. 转场检查 ──
@@ -431,6 +486,28 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
         issues.extend(await self._check_pv_engine(timeline))
 
         issues.extend(self._check_text_animation_style(timeline))
+        issues.extend(self._check_text_contrast_rules(timeline, constraints))
+        # 持久化视觉证据（由真实抽帧 visual_judge 落盘）必须优先于任何静态回退；
+        # 即使能力插件此刻未加载，failed/degraded 事实也必须被质检保留。
+        handled_visual_clip_ids: set[str] = set()
+        for track in timeline.tracks or []:
+            for clip in track.clips or []:
+                meta = getattr(clip, "metadata", None) or {}
+                mg_def = meta.get("mg_def") if isinstance(meta, dict) else None
+                if not isinstance(mg_def, dict) or not mg_def:
+                    continue
+                status, review_issues = self._persisted_visual_review_issues(clip, mg_def)
+                if status:
+                    handled_visual_clip_ids.add(str(getattr(clip, "id", "") or ""))
+                    issues.extend(review_issues)
+        if self.resolve_tool("visual_judge") is not None:
+            issues.extend(await self._check_visual_judge_clips(
+                timeline, skip_clip_ids=handled_visual_clip_ids,
+            ))
+        else:
+            issues.extend(self._check_mg_clip_rules(
+                timeline, skip_clip_ids=handled_visual_clip_ids,
+            ))
 
 
         # ── 判定 ──
@@ -462,7 +539,7 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             redo_agent = "material"
         elif error_cats & {"structure", "duration", "rhythm", "semantic"}:
             redo_agent = "edit"
-        elif error_cats & {"animation", "transition"}:
+        elif error_cats & {"animation", "transition", "text_style", "contrast"}:
             redo_agent = "animation"
         elif "audio" in error_cats:
             redo_agent = "audio"
@@ -498,14 +575,16 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
         for t, c in texts:
             meta = getattr(c, "metadata", None) or {}
             style = meta.get("style") or {}
-            fill = str(style.get("fill") or getattr(c, "font_color", "") or "").lower()
+            fill_raw = QualityAgent._clip_text_color(meta, c)
+            fill_parsed = parse_color(fill_raw)
+            is_pure_white = bool(fill_parsed and fill_parsed[:3] == (255, 255, 255))
             has_box = bool(style.get("box"))
             try:
                 has_stroke = float(style.get("stroke_width") or getattr(c, "stroke_width", 0) or 0) > 0
             except (TypeError, ValueError):
                 has_stroke = False
             has_shadow = bool(style.get("shadow_color") or getattr(c, "shadow_color", ""))
-            if fill in ("#ffffff", "#fff") and not (has_box or has_stroke or has_shadow):
+            if is_pure_white and not (has_box or has_stroke or has_shadow):
                 issues.append(QualityIssue(
                     severity="warning", category="text_style",
                     message=f"文字动画 {c.id} 是纯白字且无描边/阴影/底板，可读性差",
@@ -1052,6 +1131,294 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
 
     # ── 动画生效检查 ──
 
+    @staticmethod
+    def _clip_text_color(meta: dict, clip: Any) -> str:
+        style = meta.get("style") if isinstance(meta.get("style"), dict) else {}
+        for cand in (
+            meta.get("font_color"),
+            meta.get("text_color"),
+            meta.get("color"),
+            meta.get("fill"),
+            style.get("fill"),
+            style.get("color"),
+            style.get("font_color"),
+            getattr(clip, "font_color", "") or "",
+        ):
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip()
+        return ""
+
+    @staticmethod
+    def _bg_for_clip(meta: dict, timeline: Any = None) -> tuple[str | None, str]:
+        """解析 clip 的背景色（显式 bg_color 优先，其次 bg_luminance 等灰反推）。"""
+        style = meta.get("style") if isinstance(meta.get("style"), dict) else {}
+        for cand in (
+            meta.get("bg_color"),
+            meta.get("background_color"),
+            style.get("background"),
+            style.get("bg_color"),
+            meta.get("background"),
+        ):
+            if isinstance(cand, str) and cand.strip().lower() not in ("", "transparent", "none"):
+                if parse_color(cand) is not None:
+                    return cand.strip(), "bg_color"
+        for cand in (
+            meta.get("bg_luminance"),
+            meta.get("background_luminance"),
+            style.get("bg_luminance"),
+        ):
+            if isinstance(cand, (int, float)):
+                lum = float(cand)
+                if lum > 1.5:
+                    lum /= 255.0
+                rgb = luminance_to_rgb(max(0.0, min(1.0, lum)))
+                return rgb_to_hex(rgb), f"bg_luminance={cand}"
+        return None, ""
+
+    @staticmethod
+    def _check_text_contrast_rules(timeline: Timeline, constraints: dict[str, Any] | None = None) -> list[QualityIssue]:
+        """确定性对比度硬检（支持 #ffffffff / #RRGGBBAA 8 位 hex）。
+
+        对文字/字幕轨读取 font_color/style.fill，并结合 bg_color 或 bg_luminance
+        估算背景亮度，WCAG 对比度 < 4.5 时产出 error(text_style) → redo_agent=animation。
+        """
+        issues: list[QualityIssue] = []
+        try:
+            min_ratio = float((constraints or {}).get("min_contrast_ratio", 4.5) or 4.5)
+        except (TypeError, ValueError):
+            min_ratio = 4.5
+        for track in timeline.tracks or []:
+            if track.kind not in (ClipKind.TEXT, ClipKind.CAPTION):
+                continue
+            for clip in track.clips or []:
+                meta = getattr(clip, "metadata", None) or {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                fg = QualityAgent._clip_text_color(meta, clip)
+                if not fg or parse_color(fg) is None:
+                    continue
+                bg, bg_note = QualityAgent._bg_for_clip(meta, timeline)
+                if not bg:
+                    continue
+                ratio = wcag_contrast_ratio(fg, bg)
+                if ratio is None:
+                    continue
+                if ratio < min_ratio:
+                    issues.append(QualityIssue(
+                        severity="error",
+                        category="text_style",
+                        message=(
+                            f"文字 clip {clip.id} 对比度不足 contrast={ratio:.2f} < {min_ratio:g}"
+                            f"（font_color={fg} 对背景 {bg} {bg_note}），"
+                            "高亮背景上的浅色/白字不可读，需重做动画配色"
+                        ),
+                        location=clip.id,
+                    ))
+        return issues
+
+    @staticmethod
+    def _check_mg_clip_rules(
+        timeline: Timeline, skip_clip_ids: set[str] | None = None,
+    ) -> list[QualityIssue]:
+        """共享确定性视觉规则：对 clip.metadata.mg_def 做文本卫生/空关键帧/对比度硬检。"""
+        issues: list[QualityIssue] = []
+        skip_ids = skip_clip_ids or set()
+        for track in timeline.tracks or []:
+            for clip in track.clips or []:
+                if str(getattr(clip, "id", "") or "") in skip_ids:
+                    continue
+                meta = getattr(clip, "metadata", None) or {}
+                if not isinstance(meta, dict):
+                    continue
+                mg = meta.get("mg_def")
+                if not isinstance(mg, dict):
+                    continue
+                style = mg.get("style") if isinstance(mg.get("style"), dict) else {}
+                bg: str | None = None
+                sb = style.get("background")
+                if (
+                    isinstance(sb, str)
+                    and sb.strip().lower() not in ("", "transparent", "none")
+                    and parse_color(sb) is not None
+                ):
+                    bg = sb
+                elif isinstance(mg.get("bg_luminance"), (int, float)):
+                    lum = float(mg["bg_luminance"])
+                    if lum > 1.5:
+                        lum /= 255.0
+                    bg = rgb_to_hex(luminance_to_rgb(max(0.0, min(1.0, lum))))
+                for idx, el in enumerate(mg.get("elements") or []):
+                    if not isinstance(el, dict):
+                        continue
+                    etype = str(el.get("type") or "")
+                    if etype == "text":
+                        content = str(el.get("content") or "")
+                        if re.search(r"\\n|\\t|\\r", content):
+                            issues.append(QualityIssue(
+                                severity="error", category="text_style",
+                                message=f"文字动画 {clip.id} 元素 #{idx} 文本残留字面转义符（如 \\n）",
+                                location=clip.id,
+                            ))
+                    if "keyframes" in el and isinstance(el.get("keyframes"), list) and len(el["keyframes"]) == 0:
+                        issues.append(QualityIssue(
+                            severity="error", category="animation",
+                            message=f"文字动画 {clip.id} 元素 #{idx} keyframes 为空，动画不会生效",
+                            location=clip.id,
+                        ))
+                    if bg and etype in ("text", "counter"):
+                        el_style = el.get("style") if isinstance(el.get("style"), dict) else {}
+                        fg = (
+                            el.get("font_color")
+                            or el.get("text_color")
+                            or el.get("color")
+                            or el_style.get("color")
+                            or el_style.get("fill")
+                        )
+                        ratio = wcag_contrast_ratio(fg, bg) if fg else None
+                        if ratio is not None and ratio < 4.5:
+                            issues.append(QualityIssue(
+                                severity="error", category="text_style",
+                                message=(
+                                    f"文字动画 {clip.id} 元素 #{idx} 对比度不足 "
+                                    f"contrast={ratio:.2f} < 4.5（{fg} 对 {bg}）"
+                                ),
+                                location=clip.id,
+                            ))
+        return issues
+
+    @staticmethod
+    def _persisted_visual_review_issues(
+        clip: Any, mg_def: dict[str, Any],
+    ) -> tuple[str, list[QualityIssue]]:
+        """将生成链落盘的视觉复核结论转换为质检问题。
+
+        返回 `(status, issues)`；`status` 为空表示缺少可用证据（或指纹已过期），
+        调用方应回退静态/工具检查。
+        """
+        from clipwright.animation.agentic_runtime import mg_fingerprint
+
+        meta = getattr(clip, "metadata", None) or {}
+        if not isinstance(meta, dict):
+            return "", []
+        review = meta.get("visual_review")
+        status = ""
+        findings: list[Any] = []
+        reasons: list[str] = []
+        if isinstance(review, dict):
+            review_fp = str(review.get("mg_fingerprint") or "").strip()
+            current_fp = mg_fingerprint(mg_def)
+            if review_fp and review_fp != current_fp:
+                return "", []
+            status = str(review.get("status") or "").strip().lower()
+            raw_findings = meta.get("visual_findings") or []
+            findings = raw_findings if isinstance(raw_findings, list) else []
+            raw_reasons = review.get("degraded_reasons") or []
+            if isinstance(raw_reasons, list):
+                reasons = [str(x) for x in raw_reasons if str(x).strip()]
+            if not reasons and review.get("evidence_status") == "incomplete_background":
+                reasons = ["incomplete_background"]
+        else:
+            status = str(meta.get("visual_status") or "").strip().lower()
+        clip_id = str(getattr(clip, "id", "") or "")
+        if status == "ok":
+            return "ok", []
+        if status == "degraded":
+            detail = ", ".join(reasons) or "visual_evidence_degraded"
+            return "degraded", [QualityIssue(
+                severity="warning", category="animation",
+                message=f"视觉质检降级（{clip_id}）: {detail}",
+                location=clip_id,
+            )]
+        if status == "failed":
+            observations = [
+                str(item.get("observation") or item.get("message") or "")
+                for item in findings
+                if isinstance(item, dict)
+                and str(item.get("severity") or "error").strip().lower()
+                in ("error", "blocking", "fatal", "critical", "high")
+            ]
+            detail = "；".join(x for x in observations if x) or "视觉质检未通过"
+            return "failed", [QualityIssue(
+                severity="error", category="animation",
+                message=f"持久视觉质检失败（{clip_id}）: {detail}",
+                location=clip_id,
+            )]
+        return "", []
+
+    async def _check_visual_judge_clips(
+        self, timeline: Timeline, skip_clip_ids: set[str] | None = None,
+    ) -> list[QualityIssue]:
+        """能力可用时经语义能力 visual_judge 抽检带 mg_def 的动画片段。"""
+        skip_ids = skip_clip_ids or set()
+        mg_clips: list[tuple[Any, dict[str, Any]]] = []
+        for track in timeline.tracks or []:
+            for clip in track.clips or []:
+                if str(getattr(clip, "id", "") or "") in skip_ids:
+                    continue
+                meta = getattr(clip, "metadata", None) or {}
+                if isinstance(meta, dict) and isinstance(meta.get("mg_def"), dict) and meta["mg_def"]:
+                    mg_clips.append((clip, meta["mg_def"]))
+        if not mg_clips:
+            return []
+        issues: list[QualityIssue] = []
+        for clip, mg_def in mg_clips:
+            try:
+                res = await self.call_tool(
+                    "visual_judge",
+                    mg_def=mg_def,
+                    texts=[getattr(clip, "text", "")] if getattr(clip, "text", "") else None,
+                    mode="fast_deterministic",
+                )
+            except Exception as exc:  # noqa: BLE001 — 能力异常不阻断质检
+                logger.debug("QualityAgent: visual_judge 调用跳过 clip=%s: %s", getattr(clip, "id", ""), exc)
+                continue
+            status = str(getattr(res, "status", "")).lower()
+            if not status.endswith("success"):
+                continue
+            verdict = getattr(res, "output", None) or {}
+            if not isinstance(verdict, dict):
+                continue
+            added_blocking = False
+            for it in verdict.get("issues") or []:
+                if not isinstance(it, dict):
+                    continue
+                if str(it.get("severity") or "error").strip().lower() not in ("error", "blocking"):
+                    continue
+                dim = str(it.get("dimension") or "").lower()
+                code = str(it.get("code") or "").lower()
+                if code in ("low_contrast", "duplicate_text", "escaped_newline_leak") or dim in (
+                    "readability", "text_hygiene"
+                ):
+                    category = "text_style"
+                elif dim == "subject_fidelity":
+                    category = "material"
+                else:
+                    category = "animation"
+                added_blocking = True
+                issues.append(QualityIssue(
+                    severity="error",
+                    category=category,
+                    message=(
+                        f"[{it.get('failure_id') or code or 'visual'}] "
+                        f"{it.get('message') or it.get('code') or '视觉体检未通过'}"
+                    ),
+                    location=getattr(clip, "id", None),
+                ))
+            verdict_status = str(verdict.get("status") or "").strip().lower()
+            if verdict.get("passed") is False and not added_blocking:
+                issues.append(QualityIssue(
+                    severity="error", category="animation",
+                    message=f"视觉体检未通过（status={verdict_status or 'failed'}）",
+                    location=getattr(clip, "id", None),
+                ))
+            elif verdict_status == "degraded":
+                issues.append(QualityIssue(
+                    severity="warning", category="animation",
+                    message=f"视觉体检降级（{getattr(clip, 'id', '')}）: {verdict.get('degraded_reasons') or 'visual_evidence_degraded'}",
+                    location=getattr(clip, "id", None),
+                ))
+        return issues
+
     def _check_animations(
         self, tracks: list[Track], timeline: Timeline, issues: list[QualityIssue]
     ) -> None:
@@ -1066,6 +1433,8 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                 meta = clip.metadata or {}
                 renderer = str(meta.get("renderer", "") or "").strip() or "drawtext"
                 reason = str(meta.get("mg_fallback_template") or "hyperframes 不可用/降级")
+                html_missing = not str(meta.get("mg_html", "") or "").strip()
+                mg_def_present = bool(meta.get("mg_def"))
                 if renderer not in _ANIMATION_RENDERERS:
                     issues.append(QualityIssue(
                         severity="warning", category="animation",
@@ -1073,15 +1442,21 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
                                 f"（renderer={renderer}），已降级: {reason}",
                         location=clip.id,
                     ))
-                elif renderer == "mg_hyperframes" and not str(
-                    meta.get("mg_html", "") or ""
-                ).strip():
-                    issues.append(QualityIssue(
-                        severity="warning", category="animation",
-                        message=f"动画 clip {clip.id} mg_hyperframes 缺少 mg_html"
-                                f"（{reason}），动画可能未生效",
-                        location=clip.id,
-                    ))
+                elif html_missing:
+                    if renderer == "mg_hyperframes":
+                        issues.append(QualityIssue(
+                            severity="warning", category="animation",
+                            message=f"动画 clip {clip.id} mg_hyperframes 缺少 mg_html"
+                                    f"（{reason}），动画可能未生效",
+                            location=clip.id,
+                        ))
+                    if not mg_def_present:
+                        issues.append(QualityIssue(
+                            severity="error", category="animation",
+                            message=f"动画 clip {clip.id} 缺少 mg_html 且无 mg_def"
+                                    f"（renderer={renderer}），动画无法渲染（需重做动画）",
+                            location=clip.id,
+                        ))
                 # 越界检查
                 end = clip.start_sec + clip.duration_sec
                 if clip.start_sec < 0 or end > timeline.duration_sec + _FLOAT_EPS:

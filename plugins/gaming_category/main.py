@@ -51,6 +51,26 @@ class GamingCategoryPlugin(BaseCategoryPlugin):
         """新契约（P1 迁移）：类型插件把自身作为「视频类型」贡献出去。"""
         return [Contribution(ContributionKind.CATEGORY, self.plugin_id, self)]
 
+    def get_creative_bundle(self):
+        """六元蓝图：继承官方预设的软性编排建议（预设缺失时兜底）。"""
+        bundle = super().get_creative_bundle()
+        if not bundle.stage_orchestration.recommended_order:
+            from clipwright.schema.creative_bundle import StageOrchestrationHint
+
+            bundle.stage_orchestration = StageOrchestrationHint(
+                recommended_order=[
+                    "structure", "material", "edit", "audio", "animation", "quality",
+                ],
+                optional_stages=["material"],
+                stage_notes={
+                    "edit": "按高光瞬态完成快切与回放节奏",
+                    "audio": "踩点音效与解说节奏对齐击杀节拍",
+                    "animation": "HUD 标注放在角落安全区，避开准星",
+                },
+                rationale="游戏集锦以高光素材与节奏剪辑为主，音效和 HUD 服从战局可读性",
+            ).normalized()
+        return bundle.normalized()
+
     def shutdown(self) -> None: pass
 
 __all__ = ["GamingCategoryPlugin"]

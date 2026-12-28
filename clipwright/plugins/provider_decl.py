@@ -42,6 +42,8 @@ PROVIDER_KINDS: frozenset[str] = frozenset({
     "renderer_backend",
     # 第 20 类：图像生成（2026-11-14 image-provider-plugin PRD M1）
     "image_provider",
+    # M4：主体检测 Provider（B4.1/B4.2）
+    "subject_detector_provider",
 })
 
 #: 协议能力键（PRD §8；未知键不报错，只做记录以便后续收敛）
@@ -61,6 +63,15 @@ PROVIDER_CAPABILITY_KEYS: frozenset[str] = frozenset({
     "concurrency",
     "cost_per_image_usd",
     "size_dialect",
+    # 主体检测 provider（M4 B4.2）
+    "local",
+    "is_local",
+    "backends",
+    "supports_frames",
+    "supports_video",
+    "vision",
+    "max_frames",
+    "priority",
 })
 
 #: (kind, id) → {"plugin_id", "config_schema", "capabilities", "unknown_capability_keys"}

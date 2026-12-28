@@ -60,6 +60,10 @@ class ContributionKind(str, Enum):
     TEXT_PROMPT_PACK = "text_prompt_pack"
     TEXT_STYLE_PACK = "text_style_pack"
     TEXT_ASSET_PACK = "text_asset_pack"
+    # ── M4：主体检测 Provider（B4.1/B4.2）──
+    #: 协议见 `providers/subject_base.py::SubjectDetectorProvider`；
+    #: 具体视觉检测算法归 Provider 插件，核心插件仅经注册表调度。
+    SUBJECT_DETECTOR_PROVIDER = "subject_detector_provider"
 
 
 class ConflictPolicy(str, Enum):
@@ -189,6 +193,13 @@ class ContributionRegistry:
             cls._owners[key] = owner
             report.accepted.append(item)
         return report
+
+    @classmethod
+    def register_many(cls, owner: str, items: Iterable[Contribution],
+                      policy: ConflictPolicy = ConflictPolicy.REJECT,
+                      dispatch: bool = True) -> RegistrationReport:
+        """批量注册别名（兼容 M4 契约测试 `register_many` 命名）。"""
+        return cls.register(owner, items, policy=policy, dispatch=dispatch)
 
     @classmethod
     def _validate(cls, owner: str, item: Contribution,

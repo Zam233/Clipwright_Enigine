@@ -78,12 +78,12 @@ class TestMGRendererBaseline:
     def test_render_element_style_linear_baseline(self) -> None:
         """元素级 animation 简写保留 linear（基线行为）。"""
         html = MGRenderer.render(_old_style_def())
-        assert "el.style.animation='mg_anim_0 4.0s linear forwards';" in html
+        assert "el.style.animation='mg_anim_0 4.0s linear both';" in html
 
     def test_render_shape_rect(self) -> None:
         """shape rect 元素内联样式。"""
         html = MGRenderer.render(_old_style_def())
-        assert "width:200px;height:3px;background:#4f8cff;border-radius:4;" in html
+        assert "width:200px;height:3px;background:#4f8cff;border-radius:4px;" in html
 
     def test_render_text_inline_style(self) -> None:
         """text 元素内联样式。"""
@@ -243,8 +243,8 @@ class TestMGRendererNewStyle:
     def test_easing_not_on_element_style_animation(self) -> None:
         """easing 禁止出现在元素级 animation 简写。"""
         html = MGRenderer.render(_new_style_def())
-        assert "el.style.animation='mg_anim_1 4.0s linear forwards';" in html
-        assert "el.style.animation='mg_anim_1 4.0s ease-out forwards';" not in html
+        assert "el.style.animation='mg_anim_1 4.0s linear both';" in html
+        assert "el.style.animation='mg_anim_1 4.0s ease-out both';" not in html
 
     def test_easing_cubic_bezier_array_verbatim(self) -> None:
         """cubic-bezier 数组透传为 cubic-bezier(x1,y1,x2,y2)。"""
@@ -316,7 +316,7 @@ class TestMGRendererNewStyle:
         html = MGRenderer.render(_old_style_def())
         assert "mg_anim_0" in html
         assert "mg_anim_1" in html
-        assert "linear forwards" in html
+        assert "linear both" in html
 
 
 class TestMGRendererTimelineDims:

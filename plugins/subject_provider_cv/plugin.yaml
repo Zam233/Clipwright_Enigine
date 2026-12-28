@@ -1,0 +1,33 @@
+id: "subject_provider_cv"
+name: "OpenCV / MediaPipe 本地主体检测 Provider"
+version: "1.0.0"
+kind: "capability"
+description: "毫秒级离线主体检测 Provider：懒加载 MediaPipe 或 OpenCV，输出归一化 persons/faces 框，缺失依赖时明确降级"
+author: "Clipwright Team"
+entry_point: "subject_provider_cv.main"
+api_version: "2"
+contributions:
+  - kind: subject_detector_provider
+    id: cv_local
+    config_schema:
+      backend:
+        type: string
+        label: 检测后端
+        default: auto
+        options: ["auto", "mediapipe", "opencv"]
+        description: "auto 优先 MediaPipe（若已安装），缺失时自动回落到 OpenCV"
+      min_confidence:
+        type: number
+        label: 最低置信度
+        default: 0.35
+        min: 0.0
+        max: 1.0
+      enable_pose:
+        type: boolean
+        label: 启用人姿/躯干估计
+        default: true
+    capabilities:
+      local: true
+      priority: 100
+      backends: ["mediapipe", "opencv"]
+      supports_frames: true

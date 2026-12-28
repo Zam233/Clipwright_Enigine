@@ -16,14 +16,23 @@ from clipwright.config import logger
 from clipwright.schema.agent import AgentContext
 
 #: 各阶段的**必需**黑板键（缺则 input_insufficient）
+#: M2-B5 软编排：edit 不再强制 candidate_clips（允许纯动画/口播原片时间线），
+#: audio 可仅凭 script_skeleton 先行（见 REQUIRED_ANY_OF），quality 仍要求 timeline。
 REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "requirements": (),
     "structure": (),
     "material": ("script_skeleton",),
-    "edit": ("script_skeleton", "candidate_clips"),
-    "animation": ("timeline",),
-    "audio": ("timeline",),
+    "edit": ("script_skeleton",),
+    "animation": (),
+    "audio": (),
     "quality": ("timeline",),
+}
+
+#: 允许"任一组合满足即可"的必需输入组（外层是候选组合，内层是组合内必须同时具备的键）。
+#: 例如 audio 只需 script_skeleton 或 timeline 二者之一；animation 可直接从分镜构造锚点。
+REQUIRED_ANY_OF: dict[str, tuple[tuple[str, ...], ...]] = {
+    "audio": (("script_skeleton",), ("timeline",)),
+    "animation": (("timeline",), ("script_skeleton",)),
 }
 
 #: 缺某个键时该先派哪个阶段（给主 Agent 的"下一步建议"，不是一句报错）
@@ -32,7 +41,20 @@ KEY_PRODUCER: dict[str, str] = {
     "scenes": "structure",
     "candidate_clips": "material",
     "timeline": "edit",
+    "audio_timeline": "audio",
+    "captions": "audio",
 }
+
+
+def _missing_required(stage: str, available: set[str]) -> list[str]:
+    missing = [k for k in REQUIRED_KEYS.get(stage, ()) if k not in available]
+    choices = REQUIRED_ANY_OF.get(stage, ())
+    if choices and not any(all(k in available for k in choice) for choice in choices):
+        for choice in choices:
+            for key in choice:
+                if key not in missing:
+                    missing.append(key)
+    return missing
 
 
 class StageInputMissing(RuntimeError):
@@ -64,7 +86,7 @@ def build_context(task: Any, *, extra: dict[str, Any] | None = None) -> AgentCon
 
 def missing_keys(stage: str, board: dict[str, Any], override: dict[str, Any] | None = None) -> list[str]:
     available = set(board or {}) | set(override or {})
-    return [k for k in REQUIRED_KEYS.get(stage, ()) if k not in available]
+    return _missing_required(stage, available)
 
 
 def preflight(stage: str, *, task: Any, board: dict[str, Any] | None = None,
@@ -136,7 +158,7 @@ def validate(stage: str, inputs: dict[str, Any],
     """
     given = dict(inputs or {})
     have = set(given) | {k for k, v in (board or {}).items() if v not in (None, "", [], {})}
-    missing = [k for k in REQUIRED_KEYS.get(stage, ()) if k not in have]
+    missing = _missing_required(stage, have)
     needs: list[dict[str, Any]] = []
     for key in missing:
         needs.append({
@@ -240,7 +262,14 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             data = resolve_refs(data, _ws_root)
         except Exception as exc:  # noqa: BLE001 — 解析失败不阻断，交给校验
             logger.warning("阶段输入：引用解析失败 %s: %s", stage, exc)
-    _flow_keys = ("script_skeleton", "candidate_clips", "scenes", "timeline")
+    _flow_keys = (
+        "script_skeleton",
+        "candidate_clips",
+        "scenes",
+        "timeline",
+        "audio_timeline",
+        "captions",
+    )
     for key in _flow_keys:
         board_value = (board or {}).get(key)
         if key == "timeline":
@@ -340,7 +369,8 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
         except Exception:  # noqa: BLE001
             pass
 
-    miss = [k for k in REQUIRED_KEYS.get(stage, ()) if k not in data]
+    _available = {k for k, v in data.items() if v is not None}
+    miss = _missing_required(stage, _available)
     if miss:
         raise StageInputMissing(stage, miss, suggestions_for(miss))
 
@@ -396,10 +426,16 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     if stage == "edit":
         from clipwright.schema.agent import EditInput
 
+        _audio_tl_raw = data.get("audio_timeline")
+        _captions_raw = data.get("captions")
         return EditInput(
             context=ctx,
             script_skeleton=data.get("script_skeleton", {}) or {},
             candidate_clips=data.get("candidate_clips", []) or [],
+            audio_timeline=_as_timeline(_audio_tl_raw) if _audio_tl_raw else None,
+            captions=[c for c in _captions_raw if isinstance(c, dict)]
+            if isinstance(_captions_raw, list)
+            else [],
             creative_brief=brief,
             creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
@@ -410,9 +446,12 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
         from clipwright.schema.agent import AnimationInput
         from clipwright.schema.timeline import Timeline
 
+        _animation_tl = _as_timeline(data.get("timeline")) if data.get("timeline") else None
+        if _animation_tl is None:
+            _animation_tl = _synthetic_animation_timeline(data, ctx, extra, plan)
         return AnimationInput(
             context=ctx,
-            timeline=_as_timeline(data.get("timeline")),
+            timeline=_animation_tl,
             visual_config=vm or data.get("visual_config", {}) or {},
             persona_prompt=visual_ctx.persona_prompt or data.get("persona_prompt"),
             vision_prompt=visual_ctx.vision_prompt or data.get("vision_prompt"),
@@ -427,9 +466,12 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     if stage == "audio":
         from clipwright.schema.agent import AudioInput
 
+        _timeline_raw = data.get("timeline")
         return AudioInput(
             context=ctx,
-            timeline=_as_timeline(data.get("timeline")),
+            timeline=_as_timeline(_timeline_raw) if _timeline_raw else None,
+            script_skeleton=data.get("script_skeleton", {}) or {},
+            creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             audio_config=_cfg("audio_config"),
             creative_brief=brief,
             production_plan=plan,
@@ -450,6 +492,145 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
         )
 
     raise ValueError(f"未知阶段: {stage}")
+
+
+def _synthetic_animation_timeline(
+    data: dict[str, Any], ctx: Any, extra: dict[str, Any], plan: Any,
+) -> Any:
+    """Build an animation anchor timeline when only script_skeleton is available."""
+    import copy
+    import re
+    from clipwright.schema.timeline import Clip, ClipKind, Timeline, Track
+
+    skeleton = dict(data.get("script_skeleton") or {})
+    scenes = list(skeleton.get("scenes") or data.get("scenes") or [])
+    if not scenes and isinstance(plan, dict):
+        scenes = list(plan.get("scenes") or plan.get("raw_scenes") or [])
+    if not scenes:
+        text = str(
+            skeleton.get("voiceover") or skeleton.get("script")
+            or (extra or {}).get("script_text") or skeleton.get("topic") or (extra or {}).get("topic") or ""
+        ).strip()
+        if text:
+            scenes = [{
+                "title": str(skeleton.get("title") or "口播"),
+                "description": text,
+                "voiceover_script": text,
+            }]
+    scene_dicts = [dict(s) if isinstance(s, dict) else {"description": str(s)} for s in scenes]
+    audio_tl = None
+    raw_audio_tl = data.get("audio_timeline")
+    if raw_audio_tl:
+        try:
+            audio_tl = _as_timeline(raw_audio_tl)
+        except Exception:
+            audio_tl = None
+    items: list[dict[str, Any]] = []
+    cursor = 0.0
+    for idx, scene in enumerate(scene_dicts):
+        text = str(
+            scene.get("voiceover_script") or scene.get("narration")
+            or scene.get("description") or scene.get("title") or ""
+        ).strip()
+        try:
+            dur = float(scene.get("duration_sec") or scene.get("scene_duration_sec") or 0.0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        if dur <= 0.0:
+            units = len(re.findall(r"[\u4e00-\u9fff]|[A-Za-z0-9]+", text))
+            dur = max(1.0, min(30.0, round(units / 4.0, 2) if units >= 4 else 2.5))
+        try:
+            start = float(scene.get("start_sec")) if scene.get("start_sec") is not None else cursor
+        except (TypeError, ValueError):
+            start = cursor
+        item = {
+            **scene,
+            "scene_id": str(scene.get("scene_id") or f"s{idx + 1}"),
+            "title": str(scene.get("title") or f"场景{idx + 1}"),
+            "description": str(scene.get("description") or text),
+            "narration": str(scene.get("narration") or scene.get("voiceover_script") or text),
+            "start_sec": round(max(0.0, start), 3),
+            "duration_sec": round(max(0.2, dur), 3),
+        }
+        items.append(item)
+        cursor = max(cursor, item["start_sec"] + item["duration_sec"])
+    total = cursor if items else 0.0
+    if audio_tl is not None:
+        audio_total = float(getattr(audio_tl, "duration_sec", 0.0) or 0.0)
+        if audio_total <= 0.0 and getattr(audio_tl, "tracks", None):
+            audio_total = float(audio_tl.total_duration_sec or 0.0)
+        if audio_total > 0.0 and total > 0.0 and abs(audio_total - total) > 0.05:
+            scale = audio_total / total
+            for item in items:
+                item["start_sec"] = round(item["start_sec"] * scale, 3)
+                item["duration_sec"] = round(max(0.2, item["duration_sec"] * scale), 3)
+            total = max(item["start_sec"] + item["duration_sec"] for item in items)
+        elif audio_total > total:
+            total = audio_total
+    try:
+        width = int((extra or {}).get("width") or getattr(audio_tl, "width", 0) or 1920)
+        height = int((extra or {}).get("height") or getattr(audio_tl, "height", 0) or 1080)
+        fps = float((extra or {}).get("fps") or getattr(audio_tl, "fps", 0) or 30.0)
+    except (TypeError, ValueError):
+        width, height, fps = 1920, 1080, 30.0
+    pure = str(getattr(ctx, "category_plugin_id", "") or "").strip().lower() == "explainer_animation"
+    for key in ("mode", "animation_mode", "video_mode", "render_mode"):
+        if str((extra or {}).get(key) or skeleton.get(key) or "").strip().lower() in (
+            "full_animation", "pure_animation", "animation_only", "explainer_animation",
+        ):
+            pure = True
+    if (extra or {}).get("full_animation") is True or (extra or {}).get("pure_animation") is True:
+        pure = True
+    bp = (extra or {}).get("creative_blueprint")
+    if isinstance(bp, dict) and str(bp.get("type_id") or bp.get("mode") or "").strip().lower() in (
+        "full_animation", "pure_animation", "animation_only", "explainer_animation",
+    ):
+        pure = True
+    if audio_tl is not None:
+        timeline = Timeline(**copy.deepcopy(audio_tl.model_dump(mode="json")))
+        timeline.width, timeline.height, timeline.fps = width, height, fps
+        timeline.tracks = [tr for tr in timeline.tracks if str(tr.kind) not in ("video", "image")]
+    else:
+        timeline = Timeline(id="tl_storyboard_anchor", width=width, height=height, fps=fps, tracks=[])
+    timeline.metadata = {
+        **dict(timeline.metadata or {}),
+        "storyboard_only": True,
+        "script_skeleton": skeleton,
+        "animation_scenes": items,
+        "storyboard": items,
+    }
+    if isinstance(skeleton.get("style_bible"), dict):
+        timeline.metadata["style_bible"] = copy.deepcopy(skeleton["style_bible"])
+    if pure:
+        timeline.metadata.update({
+            "mode": "full_animation", "pure_animation": True,
+            "pure_animation_scenes": items,
+        })
+    else:
+        timeline.metadata["mode"] = "overlay"
+        max_idx = max((int(tr.index or 0) for tr in timeline.tracks), default=-1)
+        anchor_track = Track(
+            id="t_storyboard_anchor", name="分镜锚点", kind=ClipKind.VIDEO,
+            index=max_idx + 1, metadata={"storyboard_anchor": True},
+        )
+        for idx, item in enumerate(items):
+            anchor_track.clips.append(Clip(
+                id=f"anchor_s{idx + 1}", kind=ClipKind.VIDEO, asset_id="",
+                track_id=anchor_track.id, start_sec=float(item["start_sec"]),
+                duration_sec=float(item["duration_sec"]),
+                text=str(item.get("title") or ""),
+                metadata={
+                    **{k: copy.deepcopy(v) for k, v in item.items()},
+                    "storyboard_anchor": True,
+                    "description": str(item.get("description") or ""),
+                    "title": str(item.get("title") or ""),
+                    "keywords": list(item.get("keywords") or []),
+                    "narration": str(item.get("narration") or ""),
+                },
+            ))
+        timeline.tracks.append(anchor_track)
+    timeline.duration_sec = round(max(total, timeline.total_duration_sec or 0.0, 0.0), 3)
+    return timeline
 
 
 def _as_timeline(value: Any):
@@ -488,6 +669,7 @@ def _as_timeline(value: Any):
 
 __all__ = [
     "KEY_PRODUCER",
+    "REQUIRED_ANY_OF",
     "REQUIRED_KEYS",
     "StageInputMissing",
     "assemble",

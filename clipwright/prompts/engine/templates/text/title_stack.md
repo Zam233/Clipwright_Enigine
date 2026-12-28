@@ -9,12 +9,12 @@
 - 层数 ≤3；主标题 ≤12 字、副标题 ≤14 字、说明行 ≤14 字
 - 主/副标题必须来自 brief 或旁白摘要，禁止自造口号
 - 主标题字号 > 副标题字号 > 说明字号，层级靠字号与字距，不靠装饰
-- `position=bottom` 禁止；整体底边 ≤920px，整体高度 ≤画面高 45%
+- 禁止落入底部字幕带；整体底边 ≤ height - 160px（1080p 下 ≤920px），整体高度 ≤ 画面高 45%
 
 ## Composition
 
-1920×1080 基准：主标题 48–64px 粗体、副标题 28–34px、说明 24–28px；
-层间距 ≥12px；左对齐或居中皆可，必须落在安全区内（x=8%–92%）。
+按 `width / 1920` 比例缩放：1080p 下主标题 64–96px 粗体、副标题 36–52px、说明 28–36px；
+层间距（`y[i+1] - (y[i] + font_size*line_height)`）≥24px；左对齐或居中皆可，必须落在安全区内（x=8%–92%）。
 
 ## Motion
 
@@ -45,56 +45,59 @@
   "width": 1920,
   "height": 1080,
   "duration_sec": 2.0,
+  "style": {
+    "background": "transparent",
+    "font_family": "system-ui, HF Symbols, sans-serif"
+  },
   "elements": [
     {
-      "id": "t",
       "type": "text",
       "content": "一期讲透剪辑",
-      "position": "center",
-      "x": 960,
-      "y": 380,
-      "props": {
-        "font_size": 116,
-        "color": "#111111",
-        "font_weight": 700
-      },
+      "x": "center",
+      "y": 340,
+      "font_size": 84,
+      "font_color": "#F8FAFC",
+      "font_weight": "bold",
+      "line_height": 1.2,
+      "text_shadow": "0 4px 10px rgba(0,0,0,0.78)",
       "keyframes": [
         {
           "time": 0,
           "opacity": 0,
           "translate_y": 12,
-          "easing": "ease-out",
-          "scale": 1.0
+          "scale": 1.0,
+          "easing": "ease-out"
         },
         {
           "time": 0.4,
           "opacity": 1,
           "translate_y": 0,
-          "easing": "linear",
-          "scale": 1.0
+          "scale": 1.0,
+          "easing": "linear"
         },
         {
           "time": 1.1,
-          "scale": 1.0,
-          "easing": "ease-out",
           "opacity": 1,
-          "translate_y": 0
+          "translate_y": 0,
+          "scale": 1.0,
+          "easing": "ease-out"
         },
         {
           "time": 1.2,
-          "scale": 1.015,
           "opacity": 1,
-          "translate_y": 0
+          "translate_y": 0,
+          "scale": 1.015,
+          "easing": "ease-out"
         },
         {
           "time": 1.3,
-          "scale": 1.0,
-          "easing": "linear",
           "opacity": 1,
-          "translate_y": 0
+          "translate_y": 0,
+          "scale": 1.0,
+          "easing": "linear"
         },
         {
-          "time": 1.8,
+          "time": 2.0,
           "opacity": 1,
           "translate_y": 0,
           "scale": 1.0
@@ -102,16 +105,15 @@
       ]
     },
     {
-      "id": "s",
       "type": "text",
       "content": "从素材到成片",
-      "position": "center",
-      "x": 960,
-      "y": 470,
-      "props": {
-        "font_size": 60,
-        "color": "#B23A2F"
-      },
+      "x": "center",
+      "y": 468,
+      "font_size": 48,
+      "font_color": "#E06D53",
+      "font_weight": "bold",
+      "line_height": 1.2,
+      "text_shadow": "0 4px 10px rgba(0,0,0,0.78)",
       "keyframes": [
         {
           "time": 0,
@@ -132,23 +134,22 @@
           "easing": "linear"
         },
         {
-          "time": 1.8,
+          "time": 2.0,
           "opacity": 1,
           "translate_y": 0
         }
       ]
     },
     {
-      "id": "n",
       "type": "text",
       "content": "第 3 期",
-      "position": "center",
-      "x": 960,
-      "y": 540,
-      "props": {
-        "font_size": 44,
-        "color": "#111111"
-      },
+      "x": "center",
+      "y": 552,
+      "font_size": 32,
+      "font_color": "#CBD5E1",
+      "font_weight": "normal",
+      "line_height": 1.2,
+      "text_shadow": "0 4px 10px rgba(0,0,0,0.78)",
       "keyframes": [
         {
           "time": 0,
@@ -166,7 +167,7 @@
           "easing": "linear"
         },
         {
-          "time": 1.8,
+          "time": 2.0,
           "opacity": 1
         }
       ]
@@ -174,21 +175,29 @@
   ],
   "text_animation": {
     "style": {
-      "font_size": 56,
-      "fill": "#ffffff",
-      "stroke_width": 2,
-      "stroke_color": "#000000",
-      "shadow_y": 4,
-      "shadow_color": "#000000b3",
+      "font": "system-ui, HF Symbols, sans-serif",
+      "font_size": 84,
+      "font_weight": "bold",
+      "letter_spacing": 0,
+      "text_align": "center",
+      "fill": "#F8FAFC",
       "box": false,
-      "position": "center"
+      "stroke_width": 0,
+      "stroke_color": "#000000",
+      "shadow_x": 0,
+      "shadow_y": 4,
+      "shadow_blur": 10,
+      "shadow_color": "rgba(0,0,0,0.78)",
+      "position": "center",
+      "offset_x": 0,
+      "offset_y": 0
     },
     "motion": {
-      "type": "fade_in",
-      "reveal_sec": 0.4
+      "type": "slide_in",
+      "reveal_sec": 0.85
     },
     "display_sec": 2.0,
-    "duration_reason": "示例：单条关键词的阅读时间"
+    "duration_reason": "主标题、副标题、期数说明三层错峰入场至 0.85s、收束至 1.3s 后静置 0.7s 供读者建立完整层级认知"
   }
 }
 ```
@@ -204,8 +213,8 @@ style_modules: [S10, S12, S1]
 
 | 常量 | 值 |
 |---|---|
-| 画布 | 1920 x 1080（任何分辨率按 `font_size * width / 1920` 缩放） |
-| 字幕带 | 底部 160px；元素底边不得超过 y=920px |
+| 画布 | 动态画布（默认 1920 x 1080，按实际 width × height 布局；字号按 `font_size * width / 1920` 适配） |
+| 字幕带 | 底部 160px；所有元素底边 ≤ height - 160px（1080p 下 ≤920px） |
 | 单行字数上限 | ≤14 字 |
 | 元素数上限 | ≤3（含装饰） |
 | 片段时长 | min_duration=0.8，max_duration=8.0；关键帧 ≤ 实际 duration_sec |
@@ -213,13 +222,13 @@ style_modules: [S10, S12, S1]
 
 ## Output
 
-只输出一个 JSON 对象（`animation_id` + `elements`，元素字段 `id/type/content/position/x/y/props/keyframes`）。
-关键帧为 `{"time": 秒, <属性>: 值, ...}` 的升序数组，每个元素至少 2 帧；不加围栏、不加注释、不写"其余同上"。
+只输出一个 JSON 对象（顶层含 `animation_id` / `duration_sec` / `width` / `height` / `style` / `elements` / `text_animation`；元素平铺字段 `type` / `content` / `x` / `y` / `font_size` / `font_color` / `font_weight` / `line_height` / `text_shadow` / `keyframes`，禁止使用 `props` 嵌套或 `position` 字段）。
+关键帧为 `{"time": 秒, <属性>: 值, ...}` 的升序数组，每个元素至少 2 帧（推荐 ≥3 帧），首帧 `time=0`、末帧 `time=duration_sec`；不加围栏、不加注释、不写"其余同上"。
 
 ## Self-check
 
 - [ ] 关键帧 time 全部落在 0–duration_sec，且严格升序。
-- [ ] 元素数 ≤3，单行 ≤14 字，底边 ≤920px，不压字幕带。
+- [ ] 元素数 ≤3，单行 ≤14 字，底边 ≤ height - 160px，不压字幕带。
 - [ ] 主体至少一个属性真在变（opacity/scale/translate 之一），不是只加装饰。
 - [ ] 末段静止 ≥0.6s，动画在 1.2s 内完成。
 - [ ] 每个事实值都能追到旁白/原文；同输入两次生成的关键帧时间完全一致。

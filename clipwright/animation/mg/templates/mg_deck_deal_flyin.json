@@ -69,7 +69,6 @@
       "x": 420,
       "y": 430,
       "font_size": 68,
-      "color": "#f4f6fb",
       "font_weight": "bold",
       "keyframes": [
         {
@@ -89,14 +88,14 @@
           "translate_x": 0
         }
       ],
-      "content": "{title}"
+      "content": "{title}",
+      "font_color": "#f4f6fb"
     },
     {
       "type": "text",
       "x": 420,
       "y": 560,
       "font_size": 38,
-      "color": "#aab4cc",
       "line_height": 1.5,
       "keyframes": [
         {
@@ -116,7 +115,8 @@
           "translate_x": 0
         }
       ],
-      "content": "{body}"
+      "content": "{body}",
+      "font_color": "#aab4cc"
     }
   ],
   "params": {

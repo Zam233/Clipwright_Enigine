@@ -95,7 +95,7 @@ def test_parse_llm_response_notes_truncation(monkeypatch) -> None:
     g = gen.MGGenerator.__new__(gen.MGGenerator)  # 不跑 __init__（无需配置/LLM）
     captured: list = []
     monkeypatch.setattr(gen, "_note", lambda kind, detail="", **kw: captured.append((kind, detail)))
-    bad = '{"elements": [{"type": "text", "keyframes": [{"time": 0.1'
+    bad = '{"elements": [{"type": "text", "keyframes": [{"time":'
     assert g._parse_llm_response(bad, finish_reason="length") is None  # noqa: SLF001
     assert captured and captured[0][0] == "llm_json_truncated"
     assert "finish_reason=length" in captured[0][1]

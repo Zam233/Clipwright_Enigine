@@ -24,7 +24,7 @@ class _FakeMG:
             "elements": [{"type": "text", "content": "A", "x": "center", "y": "center",
                           "font_size": 80, "font_color": "#fff",
                           "keyframes": [{"time": 0, "opacity": 0},
-                                        {"time": 0.5, "opacity": 1}]}],
+                                        {"time": 3, "opacity": 1}]}],
         }, "method": "test"}
 
 
@@ -49,7 +49,7 @@ def test_generate_mg_batch_prevalidates_supplied_mg(tmp_path) -> None:
           "elements": [{"type": "text", "content": "A", "x": "center", "y": "center",
                         "font_size": 80, "font_color": "#fff",
                         "keyframes": [{"time": 0, "opacity": 0},
-                                      {"time": 0.5, "opacity": 1}]}]}
+                                      {"time": 2, "opacity": 1}]}]}
     out = asyncio.run(tool.execute(
         items=[{"mg_def": mg}], workspace_root=str(tmp_path),
     ))

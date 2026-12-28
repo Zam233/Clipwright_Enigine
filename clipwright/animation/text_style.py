@@ -83,6 +83,22 @@ def _color(value: Any, default: str) -> str:
     return s if _COLOR_RE.match(s) else default
 
 
+def _normalize_font_weight(value: Any, *, allow_none: bool = False) -> str | None:
+    if value is None:
+        return None if allow_none else "normal"
+    s = str(value).strip().lower()
+    if not s:
+        return None if allow_none else "normal"
+    if s in ("bold", "bolder", "semibold", "semi-bold", "demibold", "heavy", "black", "extrabold", "extra-bold"):
+        return "bold"
+    try:
+        if float(s) >= 600:
+            return "bold"
+    except ValueError:
+        pass
+    return "normal"
+
+
 def resolve_style_placeholders(style: dict[str, Any], params: dict[str, Any] | None) -> dict[str, Any]:
     """把 style 里的 `{accent}` 等占位符用 mg_def.params 解析。
 
@@ -95,7 +111,14 @@ def resolve_style_placeholders(style: dict[str, Any], params: dict[str, Any] | N
     def _one(v: Any) -> Any:
         if isinstance(v, str) and v.startswith("{") and v.endswith("}") and len(v) > 2:
             key = v[1:-1].strip()
-            return p.get(key, v)
+            if key not in p:
+                return v
+            val = p[key]
+            if isinstance(val, dict):
+                val = val.get("default")
+                if val is None or val == "":
+                    return v
+            return val
         return v
     return {k: _one(v) for k, v in (style or {}).items()}
 
@@ -107,7 +130,7 @@ def normalize_style(raw: dict[str, Any] | None) -> dict[str, Any]:
     out.update({
         "font": str(src.get("font") or out["font"]),
         "font_size": _num(src.get("font_size"), out["font_size"], 8, 240),
-        "font_weight": "bold" if str(src.get("font_weight") or "").lower() == "bold" else "normal",
+        "font_weight": _normalize_font_weight(src.get("font_weight")),
         "font_italic": bool(src.get("font_italic", out["font_italic"])),
         "letter_spacing": _num(src.get("letter_spacing"), out["letter_spacing"], -10, 80),
         "line_height": _num(src.get("line_height"), out["line_height"], 0.8, 3.0),
@@ -232,7 +255,7 @@ def ensure_text_animation(mg_def: dict[str, Any], *, text: str,
         style_src = {
             "font_size": main.get("font_size"),
             "fill": main.get("font_color") or main.get("color"),
-            "font_weight": "bold" if str(main.get("font_weight") or "").lower() == "bold" else None,
+            "font_weight": _normalize_font_weight(main.get("font_weight"), allow_none=True),
             "stroke_width": main.get("border_width") if "text" not in str(main.get("border_color") or "") else 0,
             "stroke_color": main.get("border_color"),
             "letter_spacing": main.get("letter_spacing"),

@@ -1,0 +1,11 @@
+id: "subject_detector"
+name: "主体检测核心插件（frame_subject_detect）"
+version: "1.0.0"
+kind: "capability"
+description: "自适应抽帧、切镜检测、跨帧中值平滑、人脸/人物安全边距扩张与安全区反算；经 SubjectDetectorRegistry 调度 CV/VLM 等 Provider 插件"
+author: "Clipwright Team"
+entry_point: "subject_detector.main"
+api_version: "2"
+contributions:
+  - kind: tool
+    id: frame_subject_detect

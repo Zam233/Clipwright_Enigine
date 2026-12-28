@@ -21,8 +21,10 @@ from clipwright.services import stage_closure
 # ── 闭包语义 ────────────────────────────────────────────────
 
 
-def test_closure_of_edit_includes_animation_and_audio() -> None:
-    assert stage_closure.closure("edit") == ["animation", "audio"]
+def test_closure_of_edit_does_not_force_animation_or_audio() -> None:
+    """M2-B5 软编排：edit 重做不再强制串行带动 animation/audio（时间线按轨合并）。"""
+    assert stage_closure.closure("edit") == []
+    assert stage_closure.replan_plan("animation") == ["animation"]
 
 
 def test_closure_never_includes_quality() -> None:
@@ -35,23 +37,35 @@ def test_closure_of_audio_is_empty() -> None:
 
 
 def test_replan_plan_prefixes_redo_stage() -> None:
-    assert stage_closure.replan_plan("edit") == ["edit", "animation", "audio"]
+    assert stage_closure.replan_plan("edit") == ["edit"]
+    assert stage_closure.replan_plan("animation") == ["animation"]
     assert stage_closure.replan_plan("structure") == [
-        "structure", "material", "edit", "animation", "audio"]
+        "structure", "material", "edit", "audio"]
     assert stage_closure.replan_plan("不存在") == []
+    assert stage_closure.validate_plan(
+        ["structure", "audio", "edit", "animation", "quality"]
+    ) == []
+    assert stage_closure.validate_plan(
+        ["structure", "material", "edit", "animation", "audio", "quality"]
+    ) == []
 
 
 def test_stage_deps_is_the_single_source_of_truth() -> None:
-    """M3：老编排器的 DAG 已删除，`stage_closure.STAGE_DEPS` 是依赖关系的唯一真值。
+    """M3/M2-B5：`stage_closure.STAGE_DEPS` 只保留真实硬数据前提，软编排不写入硬依赖。
 
-    这里锁住它的**语义**（不是形状）：每个阶段只依赖上游，`structure` 无依赖。
+    edit/material 只依赖 structure；audio 也可由 structure 先产出；animation 与 quality
+    不硬绑定 edit/audio（timeline 数据前提由 stage_inputs 校验、时间线按轨合并保护）。
     """
     from clipwright.services.stage_closure import EXECUTION_ORDER, STAGE_DEPS
 
     assert STAGE_DEPS["structure"] == ()
-    for stage in EXECUTION_ORDER[1:]:
-        assert STAGE_DEPS[stage], f"{stage} 必须有上游依赖"
-        for dep in STAGE_DEPS[stage]:
+    assert STAGE_DEPS["material"] == ("structure",)
+    assert STAGE_DEPS["edit"] == ("structure",)
+    assert STAGE_DEPS["audio"] == ("structure",)
+    assert "edit" not in STAGE_DEPS["animation"]
+    assert "audio" not in STAGE_DEPS["quality"]
+    for stage, deps in STAGE_DEPS.items():
+        for dep in deps:
             assert EXECUTION_ORDER.index(dep) < EXECUTION_ORDER.index(stage)
 def test_capability_replan_closure_returns_stages(monkeypatch) -> None:
     from clipwright.schema.task import PlanStep
@@ -60,8 +74,8 @@ def test_capability_replan_closure_returns_stages(monkeypatch) -> None:
     step = PlanStep(id="p1", capability="replan_closure", args={"redo_agent": "edit"})
     out = asyncio.run(stage_closure.run(None, step))
     assert out["status"] == "ok"
-    assert out["output"]["stages"] == ["edit", "animation", "audio"]
-    assert "静默丢失" in out["output"]["reason"]
+    assert out["output"]["stages"] == ["edit"]
+    assert "保护" in out["output"]["reason"] or "轨" in out["output"]["reason"]
 
 
 def test_capability_replan_closure_refuses_without_redo(monkeypatch) -> None:

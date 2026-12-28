@@ -22,6 +22,7 @@ ANIMATION_STAGE_A_PLAN_SYSTEM = """你是两阶段动画生成的 Stage A（结�
 你的职责是输出严格符合 `AnimationBlueprint` 契约的 JSON 蓝图：
 - 明确镜头唯一主角与运动意图（motion_intent）；
 - 规划画布安全区内的 layout_zones 与时间节拍 beats；
+- 结合人物位置/安全区（safe_zones、recommended_avoid_boxes）、口播词级要点密度与字幕带高度自主规划构图（侧栏伴随、人物平滑侧移分屏、肩部轻量浮窗或短时全屏动画切出），不写死分屏条件；
 - 继承规划书的 visual_direction 配色与字体令牌；
 - 严禁在此阶段输出任何 HTML/JS/CSS 源码或外链资源。"""
 
@@ -37,6 +38,16 @@ VISUAL_COMMENT_REPAIR_SYSTEM = """你正在处理用户在预览画布上框选�
 - 优先通过 `send_message` 唤醒对应幕的既有 Subagent 做局部增量修复，保留未受影响幕的缓存与成果；
 - 如批注附带本地替换素材，优先使用用户提供的素材并核对画面主体一致性；
 - 修复完成后逐条回报改动位置与验证结论，不得伪造未执行的修复。"""
+
+
+COMPOSITION_AUTONOMY_HARNESS_GUIDE = (
+    "\n- **口播/实拍自主构图与运镜（不写死分屏条件）**：拿到口播/实拍素材时，先按需调用语义能力 "
+    "`frame_subject_detect` 获取人物锚点（subject_anchor）、safe_zones 与 recommended_avoid_boxes，"
+    "同时用口播词级节拍（speech_beats）与动态字幕带高度（caption_band）掌握要点密度与避让区；"
+    "结合人物位置 + 口播要点密度 + 视觉风格**自主决定**：侧栏伴随、人物平滑侧移分屏、"
+    "肩部轻量浮窗，或短时全屏动画切出。禁止把“人物居中就必须分屏/偏左就固定侧栏”写成固定阈值规则；"
+    "需要侧移时用 `set_clip_framing` 设置有缓动的 framing_keyframes，避免遮挡人物脸部安全区与底部字幕带。"
+)
 
 
 def build_stage_b_prompt(
@@ -86,6 +97,7 @@ def build_stage_b_prompt(
 __all__ = [
     "ANIMATION_STAGE_A_PLAN_SYSTEM",
     "ANIMATION_STAGE_B_CODEGEN_SYSTEM",
+    "COMPOSITION_AUTONOMY_HARNESS_GUIDE",
     "VISUAL_COMMENT_REPAIR_SYSTEM",
     "VISUAL_JUDGE_SYSTEM",
     "build_stage_b_prompt",

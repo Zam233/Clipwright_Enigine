@@ -207,9 +207,10 @@ _TIMELINE_CONTINUE_HINT = (
     "上一轮结束时黑板里**还没有 `final_timeline`**，所以任务不算完成。请立刻继续推进：\n"
     "1. 若还没有 timeline → `delegate_agent(stage=\"edit\")`"
     "（script_skeleton / scenes / candidate_clips 都在黑板上，显式输入可以不传或传空，会自动回退）；\n"
-    "2. 再派 `animation`；\n"
-    "3. **必须再派 `audio`** —— 只有 audio 阶段会落下 `final_timeline`，"
-    "并把上传配音铺进音频轨、把字幕对齐到配音；跳过 audio = 成片没有声音；\n"
+    "2. 再派 `animation`（兜底补派不得跳过 animation；否则成片缺少 MG 动画）；\n"
+    "3. **必须再派 `audio`** —— 把上传配音铺进音频轨、把字幕对齐到配音；"
+    "（软性编排下 edit/animation/audio 任一阶段合并都会刷新 `final_timeline`，"
+    "顺序可由你自主决定；跳过 audio = 成片没有声音）；\n"
     "4. 只有在黑板里出现 `final_timeline` 之后，才能收尾汇报。\n"
     "不要再说\"接下来我准备…\"这类话，直接调用工具。"
 )
@@ -799,6 +800,118 @@ def _closeout_of(task: Any) -> Any:
     return closeout
 
 
+def _stage_orchestration_soft_hint(task: Task) -> str:
+    """把视频类型的软性编排建议注入主 Agent prompt，并明确标注非强约束。"""
+    try:
+        req = getattr(task, "request", None)
+        extra = getattr(req, "extra", {}) if req is not None else {}
+        bp = extra.get("creative_blueprint") if isinstance(extra, dict) else None
+        if not isinstance(bp, dict) and req is not None:
+            cid = str(getattr(req, "category_plugin_id", "") or "").strip()
+            pid = str(getattr(req, "persona_id", "") or "").strip()
+            if cid or (pid and pid != "default"):
+                from clipwright.services.blueprint_resolver import resolve_creative_blueprint
+
+                bp = resolve_creative_blueprint(
+                    cid or "knowledge_longform", pid or None
+                ).model_dump(mode="json")
+        if not isinstance(bp, dict):
+            return ""
+        orch = bp.get("stage_orchestration")
+        if hasattr(orch, "model_dump"):
+            orch = orch.model_dump(mode="json")
+        if not isinstance(orch, dict):
+            return ""
+        order = [
+            str(x).strip() for x in (orch.get("recommended_order") or []) if str(x).strip()
+        ]
+        optional = [
+            str(x).strip() for x in (orch.get("optional_stages") or []) if str(x).strip()
+        ]
+        notes_raw = orch.get("stage_notes") if isinstance(orch.get("stage_notes"), dict) else {}
+        notes = [
+            f"{str(k).strip()}：{str(v).strip()}"
+            for k, v in notes_raw.items()
+            if str(k).strip() and str(v).strip()
+        ]
+        rationale = str(orch.get("rationale") or "").strip()
+        if not (order or optional or notes or rationale):
+            return ""
+        lines = [
+            "## 视频类型软性编排建议（软建议，非强约束）",
+            "以下排序与备注仅作参考，不是固定串行管线；请由主 Agent 结合实际需求、"
+            "已有产物与成本自主决定派发顺序、跳过可选阶段或重派。",
+        ]
+        if order:
+            lines.append("- 推荐顺序（参考）：" + " → ".join(order))
+        if optional:
+            lines.append("- 可选/可跳过阶段：" + "、".join(optional))
+        if notes:
+            lines.append("- 阶段备注：" + "；".join(notes))
+        if rationale:
+            lines.append("- 编排依据：" + rationale)
+        return "\n".join(lines)
+    except Exception:  # noqa: BLE001 — 软建议注入失败不阻断任务
+        return ""
+
+
+def _timeline_has_animation(timeline: Any) -> bool:
+    if not isinstance(timeline, dict):
+        return False
+    if timeline.get("path") and not timeline.get("tracks"):
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+
+            raw = _json.loads(_Path(str(timeline["path"])).read_text(encoding="utf-8"))
+            timeline = raw if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        from clipwright.agents.quality_agent import has_animation_coverage
+        from clipwright.services.stage_inputs import _as_timeline
+
+        return has_animation_coverage(_as_timeline(timeline))
+    except Exception:
+        for track in timeline.get("tracks") or []:
+            if not isinstance(track, dict):
+                continue
+            if str(track.get("kind") or "") == "animation" and (track.get("clips") or []):
+                return True
+        return False
+
+
+def _animation_gate_missing(task: Any, board: dict[str, Any]) -> bool:
+    """True only when the project requires animation and final timeline lacks playable MG."""
+    if not isinstance(board, dict):
+        return False
+    raw = board.get("final_timeline") or board.get("timeline")
+    if not raw:
+        return False
+    try:
+        from clipwright.agents.quality_agent import (
+            animation_coverage_required,
+            has_animation_coverage,
+        )
+        from clipwright.services.stage_inputs import _as_timeline
+
+        timeline = _as_timeline(raw)
+        request = getattr(task, "request", task)
+        category_id = str(getattr(request, "category_plugin_id", "") or "")
+        return animation_coverage_required(timeline, category_id) and not has_animation_coverage(timeline)
+    except Exception:
+        return False
+
+
+def _next_kernel_recovery_stage(board: dict[str, Any]) -> str:
+    """Kernel 兜底补派选阶：缺 timeline → edit；缺 animation → animation（不得跳过）；否则 audio。"""
+    if not isinstance(board, dict) or not board.get("timeline"):
+        return "edit"
+    if not _timeline_has_animation(board.get("timeline")):
+        return "animation"
+    return "audio"
+
+
 class AgentKernel:
     def __init__(self, deps: Optional[KernelDeps] = None, *,
                  kernel_mode: Optional[str] = None) -> None:
@@ -1251,6 +1364,9 @@ class AgentKernel:
                   "budget": loaded.get("budget", 0), "phase": "run"})
         except Exception as exc:  # noqa: BLE001 — 上下文失败不能阻断主循环
             logger.warning("上下文装载失败 %s: %s", task.id, exc)
+        _soft_orch = _stage_orchestration_soft_hint(task)
+        if _soft_orch:
+            context_text = f"{context_text}{_soft_orch}" if not context_text else f"{context_text}\n\n{_soft_orch}"
         if extra_hint:
             context_text = f"{context_text}{extra_hint}"
 
@@ -1495,16 +1611,25 @@ class AgentKernel:
 
         finish = outcome.get("finish") or {}
         plan_only = bool(getattr(getattr(task, "request", None), "plan_only", False))
-        if status == "ok":
+        if status in ("ok", "done"):
             conclusion = str(finish.get("conclusion") or "")
             # 收尾守门（§18.10.4）：声称完成但黑板里没有可渲染时间线 → 如实标失败
             gate_reason = "dry_run_preview" if dry_run else "tool_loop_completed"
             # plan_only（主 agent 派发规划书，PRD plan-dispatch D1/D2）：守门换成
             # "有没有分镜场景 + reports/plan.json 落盘"，**不要求 final_timeline**——
             # 出片是用户点「确认实施」之后的事。
-            if plan_only and not shadow and not dry_run:
+            _pre_board: dict[str, Any] = {}
+            if not shadow and not dry_run:
+                try:
+                    from clipwright.services import task_blackboard as _bb0
+
+                    _pre_board = _bb0.get(task.id) or {}
+                except Exception:  # noqa: BLE001 — 守门失败不阻断收尾
+                    _pre_board = {}
+            _has_final_timeline = bool(_pre_board.get("final_timeline"))
+            if plan_only and not shadow and not dry_run and not _has_final_timeline:
                 gate_reason = await self._finish_plan_only(task)
-            if not shadow and not dry_run and not plan_only:
+            if not shadow and not dry_run and (not plan_only or _has_final_timeline):
                 try:
                     from clipwright.services import task_blackboard as _bb
 
@@ -1533,7 +1658,7 @@ class AgentKernel:
                         recovered = int(_KERNEL_RECOVERY.get(task.id, 0))
                         if recovered < _MAX_KERNEL_RECOVERY:
                             _KERNEL_RECOVERY[task.id] = recovered + 1
-                            _stage = "audio" if board.get("timeline") else "edit"
+                            _stage = _next_kernel_recovery_stage(board)
                             _rec = await _kernel_recover_stage(
                                 task, _stage,
                                 f"final_timeline 缺失（第 {recovered + 1} 次补派）")
@@ -1550,7 +1675,28 @@ class AgentKernel:
                         gate_reason = "缺少可渲染时间线（final_timeline 为空）"
                     else:
                         _TIMELINE_CONTINUATIONS.pop(task.id, None)
-                        if bool(getattr(settings, "agent_quality_gate", True)):
+                        if _animation_gate_missing(task, board):
+                            recovered_anim = int(_KERNEL_RECOVERY.get(task.id, 0))
+                            if recovered_anim < _MAX_KERNEL_RECOVERY:
+                                _KERNEL_RECOVERY[task.id] = recovered_anim + 1
+                                emit(task.id, "narration",
+                                     "收尾守门：项目要求动画但当前时间线无可渲染动画，补派 animation",
+                                     {"kind": "animation_gate_continue",
+                                      "attempt": recovered_anim + 1}, span="kernel")
+                                _rec_anim = await _kernel_recover_stage(
+                                    task, "animation", "必需动画缺失")
+                                if str(_rec_anim.get("status") or "") in ("ok", "dry_run"):
+                                    return await self._run_tool_loop(
+                                        task, started=started, shadow=shadow,
+                                        extra_hint="项目要求动画，请派 animation 生成可渲染动画后重新质检并收尾。",
+                                    )
+                                gate_reason = (
+                                    "animation_missing（补派 animation 未成功："
+                                    f"{_rec_anim.get('error') or _rec_anim.get('status')}）"
+                                )
+                            else:
+                                gate_reason = "animation_missing"
+                        elif bool(getattr(settings, "agent_quality_gate", True)):
                             _qstate = _quality_state(task.id)
                             if _qstate != "passed":
                                 done = int(_QUALITY_CONTINUATIONS.get(task.id, 0))

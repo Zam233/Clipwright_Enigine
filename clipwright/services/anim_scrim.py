@@ -82,37 +82,156 @@ def sample_brightness(video: str, at_sec: float) -> float:
             Path(png).unlink(missing_ok=True)
 
 
+def _scrim_fps(fps: float) -> str:
+    try:
+        from clipwright.utils.timebase import FrameRate
+        f = float(fps or 30.0)
+        if f <= 0:
+            f = 30.0
+        return FrameRate.from_fps(f).name
+    except Exception:
+        return f"{float(fps or 30.0):.6f}"
+
+
+def _read_exact(stream, n: int) -> bytes:
+    """从管道精确读取 n 字节，避免单次 read() 短读截断完整帧。"""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _split_alpha_regions(
+    a_thresh,
+    width: int,
+    height: int,
+    *,
+    min_v_gap: int,
+    min_h_gap: int,
+) -> list[tuple[int, int, int, int]]:
+    """通过行列投影把离散的 alpha 区域拆分成独立紧密包围盒，避免全局全屏黑箱。"""
+    bbox = a_thresh.getbbox()
+    if not bbox:
+        return []
+    bx0, by0, bx1, by1 = bbox
+    raw = a_thresh.tobytes()
+
+    # 1. 垂直分段（空行间距 >= min_v_gap 时切分）
+    v_bands: list[tuple[int, int]] = []
+    cur_start: int | None = None
+    empty_run = 0
+    last_active = by0
+    for y in range(by0, by1):
+        row = raw[y * width + bx0 : y * width + bx1]
+        if row.strip(b"\x00"):
+            if cur_start is None:
+                cur_start = y
+            last_active = y + 1
+            empty_run = 0
+        else:
+            if cur_start is not None:
+                empty_run += 1
+                if empty_run >= min_v_gap:
+                    v_bands.append((cur_start, last_active))
+                    cur_start = None
+                    empty_run = 0
+    if cur_start is not None:
+        v_bands.append((cur_start, last_active))
+
+    # 2. 每个垂直段内做水平分段（按列投影）
+    regions: list[tuple[int, int, int, int]] = []
+    from PIL import Image
+
+    for vy0, vy1 in v_bands:
+        band = a_thresh.crop((bx0, vy0, bx1, vy1))
+        trans = band.transpose(Image.Transpose.ROTATE_270)
+        tw, th = trans.size  # tw = vy1 - vy0, th = bx1 - bx0
+        t_raw = trans.tobytes()
+        h_start: int | None = None
+        h_empty = 0
+        h_last = 0
+        h_bands: list[tuple[int, int]] = []
+        for col_idx in range(th):
+            col = t_raw[col_idx * tw : (col_idx + 1) * tw]
+            if col.strip(b"\x00"):
+                if h_start is None:
+                    h_start = col_idx
+                h_last = col_idx + 1
+                h_empty = 0
+            else:
+                if h_start is not None:
+                    h_empty += 1
+                    if h_empty >= min_h_gap:
+                        h_bands.append((bx0 + h_start, bx0 + h_last))
+                        h_start = None
+                        h_empty = 0
+        if h_start is not None:
+            h_bands.append((bx0 + h_start, bx0 + h_last))
+        for rx0, rx1 in h_bands:
+            sub = a_thresh.crop((rx0, vy0, rx1, vy1)).getbbox()
+            if sub:
+                regions.append((rx0 + sub[0], vy0 + sub[1], rx0 + sub[2], vy0 + sub[3]))
+    return regions
+
+
 def scrim_frame(rgba, alpha: float = DEFAULT_SCRIM_ALPHA, grow: int = DEFAULT_SCRIM_GROW,
                 blur: float = DEFAULT_SCRIM_BLUR):
     """把一帧动画（RGBA）转成「纯黑 + 柔和遮罩 alpha」的底板帧。"""
-    from PIL import Image, ImageFilter
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
     grow = max(0, int(grow))
     a = rgba.getchannel("A")
     factor = max(0.0, min(1.0, float(alpha)))
 
-    bbox = a.getbbox()
-    if not bbox:
+    # 阈值滤除微弱抗锯齿/阴影噪点（alpha < 12），避免首帧暴闪
+    a_thresh = a.point(lambda p: p if p >= 12 else 0)
+    if not a_thresh.getbbox():
         return Image.new("RGBA", rgba.size, (0, 0, 0, 0))
 
-    # 视频里通行做法是「规整的文字条/卡片」而不是沿笔画膨胀几像素：
-    # 前者能真正把文字与背景隔开，后者只是给笔画描一圈边（实测对比度几乎不变）。
-    # 用 alpha 的包围盒 + padding 画圆角矩形，再做高斯模糊柔化边缘。
-    from PIL import ImageDraw
-
+    w, h = rgba.size
     pad_x = int(max(12, grow * 3))
     pad_y = int(max(10, grow * 2))
-    left = max(0, bbox[0] - pad_x)
-    top = max(0, bbox[1] - pad_y)
-    right = min(rgba.size[0], bbox[2] + pad_x)
-    bottom = min(rgba.size[1], bbox[3] + pad_y)
+    regions = _split_alpha_regions(
+        a_thresh, w, h,
+        min_v_gap=max(24, h // 20),
+        min_h_gap=max(32, w // 20),
+    )
+    if not regions:
+        return Image.new("RGBA", rgba.size, (0, 0, 0, 0))
 
     mask = Image.new("L", rgba.size, 0)
-    draw = ImageDraw.Draw(mask)
-    radius = max(6, min(28, (bottom - top) // 3))
-    draw.rounded_rectangle(
-        [left, top, right, bottom], radius=radius, fill=int(round(factor * 255)),
-    )
+    canvas_area = max(1, w * h)
+    drew_any = False
+    for rx0, ry0, rx1, ry1 in regions:
+        # 跳过占画幅 > 55% 的全屏级包围盒（避免退化为全屏黑箱）
+        if ((rx1 - rx0) * (ry1 - ry0)) / canvas_area > 0.55:
+            continue
+        peak_alpha = a_thresh.crop((rx0, ry0, rx1, ry1)).getextrema()[1]
+        if peak_alpha < 12:
+            continue
+        fill_alpha = int(round(factor * 255 * min(1.0, peak_alpha / 255.0)))
+        if fill_alpha <= 0:
+            continue
+        left = max(0, rx0 - pad_x)
+        top = max(0, ry0 - pad_y)
+        right = min(w, rx1 + pad_x)
+        bottom = min(h, ry1 + pad_y)
+        radius = max(6, min(28, (bottom - top) // 3))
+        card = Image.new("L", rgba.size, 0)
+        ImageDraw.Draw(card).rounded_rectangle(
+            [left, top, right, bottom], radius=radius, fill=fill_alpha,
+        )
+        mask = ImageChops.lighter(mask, card)
+        drew_any = True
+
+    if not drew_any:
+        return Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+
     if blur and blur > 0:
         mask = mask.filter(ImageFilter.GaussianBlur(radius=float(blur)))
 
@@ -144,16 +263,18 @@ def build_scrim_mov(
     encode = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{width}x{height}",
-        "-r", f"{fps:.6f}", "-i", "-",
+        "-r", _scrim_fps(fps), "-i", "-",
         "-c:v", "qtrle", "-pix_fmt", "argb", str(out),
     ]
+    dec = None
+    enc = None
     try:
         dec = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         enc = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert dec.stdout is not None and enc.stdin is not None
         frames = 0
         while True:
-            buf = dec.stdout.read(frame_bytes)
+            buf = _read_exact(dec.stdout, frame_bytes)
             if not buf or len(buf) < frame_bytes:
                 break
             img = Image.frombytes("RGBA", (width, height), buf)
@@ -167,11 +288,19 @@ def build_scrim_mov(
         enc.wait(timeout=timeout)
         if frames == 0 or enc.returncode != 0 or not out.exists():
             logger.warning("Scrim: 底板 MOV 生成失败（frames=%d rc=%s）", frames, enc.returncode)
+            out.unlink(missing_ok=True)
             return None
         logger.info("Scrim: 生成底板 %s（%d 帧，alpha=%.2f grow=%d）", out.name, frames, alpha, grow)
         return str(out)
     except Exception as e:  # noqa: BLE001
         logger.warning("Scrim: 底板生成异常: %s", e)
+        for proc in (dec, enc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        out.unlink(missing_ok=True)
         return None
 
 
@@ -229,15 +358,17 @@ def bake_scrim_into_mov(
               "-pix_fmt", "rgba", "-"]
     encode = ["ffmpeg", "-y", "-loglevel", "error",
               "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{width}x{height}",
-              "-r", f"{fps:.6f}", "-i", "-",
+              "-r", _scrim_fps(fps), "-i", "-",
               "-c:v", "qtrle", "-pix_fmt", "argb", str(out)]
+    dec = None
+    enc = None
     try:
         dec = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         enc = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert dec.stdout is not None and enc.stdin is not None
         frames = 0
         while True:
-            buf = dec.stdout.read(frame_bytes)
+            buf = _read_exact(dec.stdout, frame_bytes)
             if not buf or len(buf) < frame_bytes:
                 break
             img = Image.frombytes("RGBA", (width, height), buf)
@@ -254,12 +385,84 @@ def bake_scrim_into_mov(
         enc.wait(timeout=timeout)
         if frames == 0 or enc.returncode != 0 or not out.exists():
             logger.warning("Scrim: 烘焙失败（frames=%d rc=%s）", frames, enc.returncode)
+            out.unlink(missing_ok=True)
             return None
         logger.info("Scrim: 已烘焙底板 %s（%d 帧 alpha=%.2f）", out.name, frames, alpha)
         return str(out)
     except Exception as e:  # noqa: BLE001
         logger.warning("Scrim: 烘焙异常: %s", e)
+        for proc in (dec, enc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        out.unlink(missing_ok=True)
         return None
+
+
+def sample_overlay_luma(mov: str) -> float:
+    """采样动画 MOV 中段不透明前景像素的平均亮度（0-255）。失败或全透明返回 -1。"""
+    png = None
+    try:
+        import tempfile
+        from PIL import Image
+
+        if not mov or not Path(mov).is_file():
+            return -1.0
+        _w, _h, _fps, dur = probe_frame(mov)
+        at = max(0.0, dur * 0.5) if dur > 0 else 0.0
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            png = fh.name
+        r = _run([
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{at:.3f}", "-i", mov,
+            "-frames:v", "1", "-pix_fmt", "rgba", png,
+        ])
+        if r.returncode != 0:
+            return -1.0
+        with Image.open(png) as im:
+            rgba = im.convert("RGBA")
+            w, h = rgba.size
+            if w > 320:
+                rgba = rgba.resize((320, max(1, int(h * 320 / w))), Image.Resampling.BILINEAR)
+            data = rgba.tobytes()
+        total = 0.0
+        count = 0
+        for idx in range(0, len(data), 4):
+            a = data[idx + 3]
+            if a < 64:
+                continue
+            r_c, g_c, b_c = data[idx], data[idx + 1], data[idx + 2]
+            total += 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+            count += 1
+        return (total / count) if count > 0 else -1.0
+    except Exception:  # noqa: BLE001
+        return -1.0
+    finally:
+        if png:
+            Path(png).unlink(missing_ok=True)
+
+
+def needs_dark_scrim(
+    video: str,
+    mov: str,
+    at_sec: float,
+    light_threshold: float = DEFAULT_LIGHT_THRESHOLD,
+    *,
+    dark_fg_threshold: float = 115.0,
+) -> bool:
+    """判定亮背景上的动画是否真的需要深色底板。
+
+    背景偏亮且前景本身已是深色字/深色图形（如暖纸手绘风深墨文字）时，
+    烘焙黑色 scrim 会把「浅底深字」毁成「黑框黑字」，必须跳过。
+    """
+    if not should_scrim(video, at_sec, light_threshold):
+        return False
+    fg_luma = sample_overlay_luma(mov)
+    if 0.0 <= fg_luma < float(dark_fg_threshold):
+        return False
+    return True
 
 
 __all__ = [
@@ -269,8 +472,10 @@ __all__ = [
     "DEFAULT_SCRIM_GROW",
     "bake_scrim_into_mov",
     "build_scrim_mov",
+    "needs_dark_scrim",
     "probe_frame",
     "sample_brightness",
+    "sample_overlay_luma",
     "scrim_frame",
     "settings_of",
     "should_scrim",

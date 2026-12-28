@@ -54,51 +54,53 @@ def test_dual_animation_roles_fallback_to_main_and_independent_binding(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_animation_agent_defaults_to_two_stage_and_supports_ab_toggle(tmp_path: Path) -> None:
-    """animation_two_stage_enabled 默认为 True；开启走两阶段落盘产物，关闭可回落单步对比。"""
-    assert settings.animation_two_stage_enabled is True
+async def test_animation_agent_single_main_path_produces_mg_passing_visual_judge(monkeypatch) -> None:
+    """两阶段孤岛归档后，动画生成收口到单一主路径（agent_tool_impl + visual_judge）。"""
+    import copy as _copy
 
-    agent = AnimationAgent()
-    plan = {
-        "visual_direction": {
-            "animation_style": "editorial_clean",
-            "color_palette": {"primary": "#4F6BED", "accent": "#F59E0B", "surface": "#0E101A", "caption_text": "#FFFFFF"},
-        },
-        "scenes": [
-            {"scene_id": "A02", "style_override": {"color_palette": {"accent": "#EF4444"}}},
+    from clipwright.animation import agent_tool_impl
+    from clipwright.animation.mg.generator import MGGenerator
+
+    assert not hasattr(AnimationAgent, "generate_two_stage_clip")
+    assert not hasattr(AnimationAgent, "generate_animation_clip")
+
+    valid_mg = {
+        "animation_id": "main_path_mg",
+        "width": 1920,
+        "height": 1080,
+        "duration_sec": 3.0,
+        "elements": [
+            {
+                "type": "text",
+                "content": "核心结论",
+                "x": 160,
+                "y": 360,
+                "width": 1600,
+                "font_size": 64,
+                "font_color": "#f8fafc",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1.0},
+                    {"time": 3.0, "opacity": 1.0},
+                ],
+            }
         ],
     }
 
-    res_two = await agent.generate_animation_clip(
-        workspace_root=tmp_path,
-        clip_id="clip_two",
-        scene_id="A02",
-        text_segments=["核心结论"],
-        duration_sec=3.0,
-        plan=plan,
-    )
-    assert res_two["mode"] == "two_stage"
-    assert res_two["plan_artifact_path"]
-    assert res_two["prompt_artifact_path"]
-    assert (tmp_path / res_two["plan_artifact_path"]).is_file()
-    assert (tmp_path / res_two["prompt_artifact_path"]).is_file()
-    import json
+    async def fake_generate(self, **kwargs):
+        return {
+            "success": True,
+            "mg_def": _copy.deepcopy(valid_mg),
+            "html": "<html></html>",
+        }
 
-    saved_plan = json.loads((tmp_path / res_two["plan_artifact_path"]).read_text(encoding="utf-8"))
-    assert saved_plan["palette"]["accent"] == "#EF4444"
+    monkeypatch.setattr(MGGenerator, "generate", fake_generate)
+    res = await agent_tool_impl.generate_mg(description="核心结论", text_content="核心结论")
+    assert res["success"] is True and res["mg_def"]
 
-    res_single = await agent.generate_animation_clip(
-        workspace_root=tmp_path,
-        clip_id="clip_single",
-        scene_id="A02",
-        text_segments=["核心结论"],
-        duration_sec=3.0,
-        plan=plan,
-        two_stage=False,
-    )
-    assert res_single["mode"] == "single_step"
-    assert res_single["passed"] is True
-    assert isinstance(res_single["mg_def"].get("elements"), list)
+    from plugins.visual_judge.judge import evaluate_visual_rules
+
+    verdict = evaluate_visual_rules(mg_def=res["mg_def"])
+    assert verdict["passed"] is True
 
 
 @pytest.mark.asyncio

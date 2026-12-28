@@ -1252,7 +1252,12 @@ async def execute(
         except Exception:  # noqa: BLE001 — schema 拿不到就不注入
             props = {}
         for key, value in provided.items():
-            if value and key in props and not str(payload.get(key) or ""):
+            if value and key in props:
+                # Task context is a trust boundary: models may not redirect task/workspace scope.
+                if payload.get(key) not in (None, "") and str(payload.get(key)) != str(value):
+                    logger.warning(
+                        "工具 %s 忽略调用方覆盖的 %s，使用当前任务绑定值", name, key
+                    )
                 payload[key] = value
     if name in AGENT_TOOLS:
         return await _execute_agent(name, payload, pipeline_id=pipeline_id,

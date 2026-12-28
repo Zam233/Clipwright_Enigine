@@ -16,11 +16,21 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from clipwright.schema.category_spec import PromptBundle, PromptSlot
 from clipwright.schema.creative_skill import CreativeSkillSummary
 from clipwright.schema.visual_theme import VisualStyleTheme
+
+#: 合法阶段名（与主 Agent 可派发的创作阶段保持一致）
+ORCHESTRATION_STAGES: tuple[str, ...] = (
+    "structure",
+    "material",
+    "edit",
+    "animation",
+    "audio",
+    "quality",
+)
 
 
 def _dedupe_str(items: list[str] | tuple[str, ...] | None) -> list[str]:
@@ -32,6 +42,109 @@ def _dedupe_str(items: list[str] | tuple[str, ...] | None) -> list[str]:
             seen.add(s)
             out.append(s)
     return out
+
+
+class StageOrchestrationHint(BaseModel):
+    """视频类型给主 Agent 的子 Agent 软性编排建议（非强约束、非串行管线）。
+
+    所有字段均允许为空：空对象表示该类型不提供编排偏好。
+    `recommended_order` / `optional_stages` / `stage_notes` 只接受合法阶段名，
+    未知阶段、未知字段或非字符串备注一律校验失败（见 B2.3 / F21_T2_02/04）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    recommended_order: list[str] = Field(
+        default_factory=list,
+        description="推荐阶段顺序（软建议，主 Agent 可自主调整）",
+    )
+    optional_stages: list[str] = Field(
+        default_factory=list,
+        description="可跳过/可选的阶段列表",
+    )
+    stage_notes: dict[str, str] = Field(
+        default_factory=dict,
+        description="按阶段给出的自然语言备注",
+    )
+    rationale: str = Field(
+        default="",
+        description="给出该编排建议的自然语言依据",
+    )
+
+    @field_validator("recommended_order", "optional_stages", mode="before")
+    @classmethod
+    def _validate_stage_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ValueError("阶段列表必须是字符串列表")
+        out: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str):
+                raise ValueError(f"阶段名必须是字符串，收到 {type(raw).__name__}")
+            name = raw.strip()
+            if name not in ORCHESTRATION_STAGES:
+                raise ValueError(
+                    f"未知阶段名 {raw!r}（合法阶段：{', '.join(ORCHESTRATION_STAGES)}）"
+                )
+            out.append(name)
+        return out
+
+    @field_validator("stage_notes", mode="before")
+    @classmethod
+    def _validate_stage_notes(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("stage_notes 必须是 {阶段名: 字符串} 映射")
+        out: dict[str, str] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise ValueError("stage_notes 的阶段名必须是字符串")
+            key = raw_key.strip()
+            if key not in ORCHESTRATION_STAGES:
+                raise ValueError(
+                    f"stage_notes 含未知阶段名 {raw_key!r}"
+                    f"（合法阶段：{', '.join(ORCHESTRATION_STAGES)}）"
+                )
+            if not isinstance(raw_val, str):
+                raise ValueError(
+                    f"stage_notes[{key!r}] 的值必须是字符串，收到 {type(raw_val).__name__}"
+                )
+            out[key] = raw_val
+        return out
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _validate_rationale(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"rationale 必须是字符串，收到 {type(value).__name__}")
+        return value
+
+    def normalized(self) -> "StageOrchestrationHint":
+        """去重空白与重复项，保留用户语义与顺序。"""
+        notes: dict[str, str] = {}
+        for key, val in (self.stage_notes or {}).items():
+            k = str(key or "").strip()
+            v = str(val or "").strip()
+            if k and v:
+                notes[k] = v
+        return StageOrchestrationHint(
+            recommended_order=_dedupe_str(self.recommended_order),
+            optional_stages=_dedupe_str(self.optional_stages),
+            stage_notes=notes,
+            rationale=str(self.rationale or "").strip(),
+        )
+
+    def is_empty(self) -> bool:
+        return not (
+            self.recommended_order
+            or self.optional_stages
+            or self.stage_notes
+            or (self.rationale or "").strip()
+        )
 
 
 class CapabilityPrefs(BaseModel):
@@ -91,6 +204,9 @@ class CreativeBundle(BaseModel):
     visual_theme_id: str = ""
     animation_style: AnimationStyleGuide = Field(default_factory=AnimationStyleGuide)
     prompts: PromptBundle = Field(default_factory=PromptBundle)
+    stage_orchestration: StageOrchestrationHint = Field(
+        default_factory=StageOrchestrationHint
+    )
 
     def normalized(self) -> "CreativeBundle":
         return CreativeBundle(
@@ -105,6 +221,7 @@ class CreativeBundle(BaseModel):
                 forbidden_effects=_dedupe_str(self.animation_style.forbidden_effects),
             ),
             prompts=self.prompts.normalized(),
+            stage_orchestration=self.stage_orchestration.normalized(),
         )
 
 
@@ -122,6 +239,7 @@ class BlueprintProvenance(BaseModel):
     animation_style_temperament: ProvenanceSource = "default"
     prompts: dict[str, ProvenanceSource] = Field(default_factory=dict)
     voice_id: ProvenanceSource = "default"
+    stage_orchestration: ProvenanceSource = "default"
 
 
 class EffectiveCreativeBlueprint(BaseModel):
@@ -138,6 +256,9 @@ class EffectiveCreativeBlueprint(BaseModel):
     visual_theme: Optional[VisualStyleTheme] = None
     animation_style: AnimationStyleGuide = Field(default_factory=AnimationStyleGuide)
     prompts: PromptBundle = Field(default_factory=PromptBundle)
+    stage_orchestration: StageOrchestrationHint = Field(
+        default_factory=StageOrchestrationHint
+    )
     voice_id: str = ""
     positioning: str = ""
     audience: str = ""

@@ -88,7 +88,7 @@ def test_align_animations_to_nel_postpass():
             }),
             Track(id="anim", name="动画", kind=ClipKind.ANIMATION, index=1, clips=[
                 Clip(id="mg1", kind=ClipKind.ANIMATION, asset_id="", track_id="anim",
-                     start_sec=2.0, duration_sec=3.0,
+                     start_sec=2.0, duration_sec=2.0,
                      metadata={"renderer": "mg_hyperframes"}),
                 Clip(id="mg2", kind=ClipKind.ANIMATION, asset_id="", track_id="anim",
                      start_sec=5.2, duration_sec=3.0,

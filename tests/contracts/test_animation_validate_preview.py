@@ -16,7 +16,7 @@ def _mg() -> dict:
             "type": "text", "content": "A", "x": "center", "y": "center",
             "font_size": 80, "font_color": "#ffffff",
             "keyframes": [{"time": 0, "opacity": 0},
-                          {"time": 0.5, "opacity": 1}],
+                          {"time": 3.0, "opacity": 1}],
         }],
     }
 

@@ -11,10 +11,15 @@ from clipwright.schema.plugin import PluginManifest, PluginKind
 from .diagrams.all import RENDERER_MAP
 
 
-def register_diagrams(context: dict[str, Any]) -> dict[str, Any]:
-    """Hook 回调：注册所有图解类型到 DIAGRAM_RENDERER_EXTEND。"""
-    renderers = []
+def register_diagrams(context: dict[str, Any] | None) -> dict[str, Any]:
+    """Hook 回调：合并注册所有图解类型到 DIAGRAM_RENDERER_EXTEND（不覆盖前序插件）。"""
+    ctx = context if isinstance(context, dict) else {}
+    raw_renderers = ctx.get("renderers")
+    renderers = list(raw_renderers) if isinstance(raw_renderers, (list, tuple)) else []
+    existing_ids = {r.get("id") for r in renderers if isinstance(r, dict)}
     for fid, (name, fn) in RENDERER_MAP.items():
+        if fid in existing_ids:
+            continue
         renderers.append({
             "id": fid,
             "name": name,

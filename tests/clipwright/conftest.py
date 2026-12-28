@@ -11,6 +11,8 @@ provider 类型」这类单测出现环境相关的失败。
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 
@@ -21,6 +23,56 @@ def _isolate_provider_sources(tmp_path):
     ps.reset_for_tests(tmp_path / "provider_sources.json")
     yield
     ps.reset_for_tests(None)
+
+
+@pytest.fixture(autouse=True)
+def _load_subject_detector_providers(tmp_path):
+    """测试期显式经真实 PluginLoader 装载主体检测 Provider 插件。
+
+    生产代码无插件 import 期注册副作用；但 E2E/集成用例会直接实例化
+    ``FrameSubjectDetectTool``，因此仅测试期经
+    ``PluginLoader.load`` → ``ContributionRegistry`` 声明授权 →
+    ``contribution_dispatch`` → ``SubjectDetectorRegistry`` 注册内置 Provider，
+    并在用例结束后完整停用/回收（含 E2E ``registry_snapshot`` 清理后的兜底）。
+    """
+    from clipwright.plugins import provider_decl
+    from clipwright.plugins.contribution import ContributionRegistry
+    from clipwright.plugins.loader import PluginLoader
+    from clipwright.providers.subject_base import SubjectDetectorRegistry
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "plugins"
+    plugin_ids = ("subject_provider_cv", "subject_provider_vlm")
+    subject_snapshot = SubjectDetectorRegistry.snapshot()
+    loader = PluginLoader(
+        plugin_dir=plugin_dir,
+        data_dir=tmp_path / "PluginData_subject_providers",
+    )
+    loaded: list[str] = []
+    try:
+        for pid in plugin_ids:
+            if loader.load(pid) is not None:
+                loaded.append(pid)
+        yield
+    finally:
+        for pid in reversed(loaded):
+            try:
+                loader.unload(pid)
+            except Exception:  # noqa: BLE001 — teardown 必须继续清理其余项
+                pass
+            try:
+                ContributionRegistry.clear_declared(pid)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                provider_decl.forget_plugin(pid)
+            except Exception:  # noqa: BLE001
+                pass
+        for pid in plugin_ids:
+            try:
+                SubjectDetectorRegistry.unregister_owner(pid)
+            except Exception:  # noqa: BLE001
+                pass
+        SubjectDetectorRegistry.restore(subject_snapshot)
 
 
 @pytest.fixture(scope="session", autouse=True)

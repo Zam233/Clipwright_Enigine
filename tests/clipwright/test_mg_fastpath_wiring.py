@@ -191,14 +191,149 @@ class TestFastpathUsed:
             {"mg_html": "<html></html>", "mg_def": SAFE_DEF}, 640, 360, 30.0))
         assert out is None and chrome.calls == 1, "快路径产物无效时必须试过 Chrome"
 
-    def test_empty_html_returns_none_without_any_render(self, tmp_path, monkeypatch) -> None:
+    def test_empty_html_and_no_mg_def_returns_none_without_any_render(self, tmp_path, monkeypatch) -> None:
         svc = _service(tmp_path)
         chrome = _ChromeSpy()
         import clipwright.animation.hyperframes_renderer as hr
         monkeypatch.setattr(hr.HyperframesRenderer, "render_mg_html_to_mov",
                             staticmethod(chrome))
-        assert asyncio.run(svc._render_mg_mov({"mg_def": SAFE_DEF}, 640, 360, 30.0)) is None
+        assert asyncio.run(svc._render_mg_mov({}, 640, 360, 30.0)) is None
+        assert asyncio.run(
+            svc._render_mg_mov({"mg_def": {"animation_id": "empty", "elements": []}}, 640, 360, 30.0)
+        ) is None
         assert chrome.calls == 0
+
+    def test_mg_def_without_html_generates_html_and_renders(self, tmp_path, monkeypatch) -> None:
+        """B1.6: 无 mg_html 但有合法 mg_def 的 clip 由 MGRenderer 生成 HTML 后渲染。"""
+        svc = _service(tmp_path)
+        monkeypatch.setenv("CLIPWRIGHT_MG_FASTPATH", "0")
+        import clipwright.animation.hyperframes_renderer as hr
+        import clipwright.services.render as render_mod
+
+        seen: dict[str, str] = {}
+
+        async def fake_render(html, out_dir, mov_path, **kwargs):
+            seen["html"] = html
+            Path(mov_path).write_bytes(b"\x00" * 4096)
+            return str(mov_path)
+
+        monkeypatch.setattr(hr.HyperframesRenderer, "render_mg_html_to_mov",
+                            staticmethod(fake_render))
+        monkeypatch.setattr(
+            render_mod, "_is_valid_video",
+            lambda p, **k: Path(p).is_file() and Path(p).stat().st_size >= 1024,
+        )
+        out = asyncio.run(svc._render_mg_mov({"mg_def": SAFE_DEF}, 640, 360, 30.0))
+        assert out and Path(out).is_file()
+        assert "<html" in seen.get("html", "").lower()
+        assert 'data-width="640"' in seen.get("html", "")
+        assert 'data-height="360"' in seen.get("html", "")
+
+    def test_no_variables_uses_resident_pool(self, tmp_path, monkeypatch) -> None:
+        """B1.6: 无 mg_params/variables 时 RenderService 走常驻池，不触发 CLI 追踪调用。"""
+        svc = _service(tmp_path)
+        monkeypatch.setenv("CLIPWRIGHT_MG_FASTPATH", "0")
+        import clipwright.animation.browser_pool as bp
+        import clipwright.animation.hyperframes_renderer as hr
+        import clipwright.services.render as render_mod
+
+        pool_calls: list[str] = []
+
+        async def fake_pool(html, out_dir, mov_path, **kwargs):
+            pool_calls.append(html)
+            Path(mov_path).write_bytes(b"\x00" * 4096)
+            return str(mov_path)
+
+        async def forbidden_ff(cmd, **kwargs):
+            raise AssertionError("常驻池成功时不应回退 run_cmd/CLI")
+
+        monkeypatch.setattr(bp.BrowserRenderPool, "is_available", staticmethod(lambda: True))
+        monkeypatch.setattr(hr.HyperframesRenderer, "render_with_pool",
+                            staticmethod(fake_pool))
+        monkeypatch.setattr(svc, "_ff", forbidden_ff)
+        monkeypatch.setattr(
+            render_mod, "_is_valid_video",
+            lambda p, **k: Path(p).is_file() and Path(p).stat().st_size >= 1024,
+        )
+
+        out = asyncio.run(svc._render_mg_mov(
+            {"mg_def": SAFE_DEF, "mg_html": "<html></html>"}, 640, 360, 30.0,
+        ))
+        assert out and Path(out).is_file()
+        assert len(pool_calls) == 1
+
+    def test_pool_failure_falls_back_to_tracked_cli(self, tmp_path, monkeypatch) -> None:
+        """常驻池失败后仍走 run_cmd(self._ff) 追踪路径，不改变失败回退语义。"""
+        svc = _service(tmp_path)
+        monkeypatch.setenv("CLIPWRIGHT_MG_FASTPATH", "0")
+        import clipwright.animation.browser_pool as bp
+        import clipwright.animation.hyperframes_renderer as hr
+        import clipwright.services.render as render_mod
+
+        async def fail_pool(*args, **kwargs):
+            return None
+
+        cli_cmds: list[list[str]] = []
+
+        async def fake_ff(cmd, **kwargs):
+            cli_cmds.append(list(cmd))
+            mov_path = cmd[cmd.index("-o") + 1]
+            Path(mov_path).write_bytes(b"\x00" * 4096)
+            return type("R", (), {"returncode": 0})()
+
+        monkeypatch.setattr(bp.BrowserRenderPool, "is_available", staticmethod(lambda: True))
+        monkeypatch.setattr(hr.HyperframesRenderer, "render_with_pool",
+                            staticmethod(fail_pool))
+        monkeypatch.setattr(svc, "_ff", fake_ff)
+        monkeypatch.setattr(
+            render_mod, "_is_valid_video",
+            lambda p, **k: Path(p).is_file() and Path(p).stat().st_size >= 1024,
+        )
+
+        out = asyncio.run(svc._render_mg_mov(
+            {"mg_def": SAFE_DEF, "mg_html": "<html></html>"}, 640, 360, 30.0,
+        ))
+        assert out and Path(out).is_file()
+        assert len(cli_cmds) == 1 and "hyperframes" in " ".join(cli_cmds[0]).lower()
+
+    def test_variables_keep_cli_variables_flag(self, tmp_path, monkeypatch) -> None:
+        """有 mg_params/variables 时不走常驻池，保持 --variables CLI 兼容。"""
+        svc = _service(tmp_path)
+        monkeypatch.setenv("CLIPWRIGHT_MG_FASTPATH", "0")
+        import clipwright.animation.browser_pool as bp
+        import clipwright.animation.hyperframes_renderer as hr
+        import clipwright.services.render as render_mod
+
+        pool_calls: list[object] = []
+
+        async def fail_pool(*args, **kwargs):
+            pool_calls.append(args)
+            return None
+
+        cli_cmds: list[list[str]] = []
+
+        async def fake_ff(cmd, **kwargs):
+            cli_cmds.append(list(cmd))
+            mov_path = cmd[cmd.index("-o") + 1]
+            Path(mov_path).write_bytes(b"\x00" * 4096)
+            return type("R", (), {"returncode": 0})()
+
+        monkeypatch.setattr(bp.BrowserRenderPool, "is_available", staticmethod(lambda: True))
+        monkeypatch.setattr(hr.HyperframesRenderer, "render_with_pool",
+                            staticmethod(fail_pool))
+        monkeypatch.setattr(svc, "_ff", fake_ff)
+        monkeypatch.setattr(
+            render_mod, "_is_valid_video",
+            lambda p, **k: Path(p).is_file() and Path(p).stat().st_size >= 1024,
+        )
+
+        out = asyncio.run(svc._render_mg_mov(
+            {"mg_def": SAFE_DEF, "mg_html": "<html></html>", "mg_params": {"text": "标题"}},
+            640, 360, 30.0,
+        ))
+        assert out and Path(out).is_file()
+        assert pool_calls == []
+        assert len(cli_cmds) == 1 and "--variables" in cli_cmds[0]
 
 
 class TestOverlayExtractionCarriesMgDef:

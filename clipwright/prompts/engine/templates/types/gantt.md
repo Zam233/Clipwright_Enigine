@@ -17,7 +17,7 @@
 
 ## Motion
 
-数据元素从基线生长/扫入（bars: scaleY 0→1；line: stroke-dashoffset 描线；pie: 扇形依次扫开），
+数据元素从基线生长/扫入（进度条: width/scale_x 0→1 展开；节点/区块: 错峰 opacity/scale 入场），
 数值与图例同步出现；末段 0.6–0.8s 静止供阅读。
 
 ## Anti-patterns

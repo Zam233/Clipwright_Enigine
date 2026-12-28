@@ -39,7 +39,6 @@
       "x": 480,
       "y": 540,
       "font_size": 64,
-      "color": "#f4f6fb",
       "font_weight": "bold",
       "keyframes": [
         {
@@ -59,14 +58,14 @@
           "translate_y": 0
         }
       ],
-      "content": "{label_a}"
+      "content": "{label_a}",
+      "font_color": "#f4f6fb"
     },
     {
       "type": "text",
       "x": 960,
       "y": 540,
       "font_size": 64,
-      "color": "#7fd1ae",
       "font_weight": "bold",
       "keyframes": [
         {
@@ -86,14 +85,14 @@
           "translate_y": 0
         }
       ],
-      "content": "{label_b}"
+      "content": "{label_b}",
+      "font_color": "#7fd1ae"
     },
     {
       "type": "text",
       "x": 1440,
       "y": 540,
       "font_size": 64,
-      "color": "#f4b450",
       "font_weight": "bold",
       "keyframes": [
         {
@@ -113,7 +112,8 @@
           "translate_y": 0
         }
       ],
-      "content": "{label_c}"
+      "content": "{label_c}",
+      "font_color": "#f4b450"
     },
     {
       "type": "line",

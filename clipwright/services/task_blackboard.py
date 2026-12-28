@@ -219,6 +219,11 @@ def reset(task_id: str = "") -> None:
         _REV.clear()
 
 
+def clear(task_id: str = "") -> None:
+    """清空单个任务（或全部）黑板状态；与 `reset` 同义，兼容测试/调用方命名。"""
+    reset(task_id)
+
+
 def claim_asset(
     task_id: str,
     scene_id: str,
@@ -309,6 +314,7 @@ __all__ = [
     "TIMELINE_STAGE_ORDER",
     "BlackboardError",
     "claim_asset",
+    "clear",
     "describe",
     "get",
     "list_claimed_assets",

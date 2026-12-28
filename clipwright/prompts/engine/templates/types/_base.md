@@ -1,13 +1,13 @@
 # {{type_name}}（{{type_id}}）MG 类型提示词 v2 骨架
 
-> 这是**模板**，不是类型提示词本体：`text_specs.load_text_prompt` 只读同目录下的类型文件。
+> 这是**模板**，不是类型提示词本体：`type_specs.load_type_prompt` 只读同目录下的类型文件。
 > 类型文件必须保留七段旧标题（Intent / Semantic constraints / Composition / Motion /
-> Anti-patterns / Example / Style reference，`validate_text_registry` 会检查），
+> Anti-patterns / Example / Style reference，`type_specs.validate_registry` 会检查），
 > 并按本骨架补上 Constants / Output / Self-check / Fallback 四段。
 
 ## ① 角色与交付物
 你是 {{role}}，把输入 {{source_text}} 转换成一个 {{single_deliverable}}。
-目标渲染路径：{{drawtext 关键帧 | mg_fastpath | MG HTML}}。只实现该路径明确支持的能力，
+目标渲染路径：{{MG HTML | mg_fastpath}}（统一输出平铺 MGDef JSON，不再走 drawtext 路径）。只实现该路径明确支持的能力，
 不得把静态描述冒充成已实现的动画。
 
 ## ② 硬约束
@@ -21,12 +21,12 @@
 ## ③ 常量表
 | 常量 | 值 |
 |---|---|
-| 画布 | {{width}} x {{height}}（默认 1920 x 1080） |
+| 画布 | {{width}} x {{height}}（默认 1920 x 1080，按实际运行时画布尺寸布局） |
 | 字幕带高度 | 160px |
 | 单行文字上限 | {{max_line_chars}} 字 |
 | 元素上限 | {{max_elements}} |
 | 片段时长 | {{min_duration}}–{{max_duration}}s，本次 = {{duration_sec}}s |
-| 安全区 | x=8%–92%，y=8%–{{safe_bottom_percent}}%（={{safe_bottom_px}}px） |
+| 安全区 | x=8%–92%，y=8%–{{safe_bottom_percent}}%（所有元素底边 ≤ height - 160px） |
 
 ## ④ 分段关键帧公式与 easing 词典
 先给不重叠的阶段表：{{阶段名 / t_start / t_end / 目标元素 / 属性起止值}}。
@@ -36,8 +36,8 @@ MG 路径允许的 easing（必须命中 `mg.validator.VALID_EASINGS` 或 cubic-
 linear / ease / ease-in / ease-out / ease-in-out /
 back-out / elastic-out / bounce / cubic-bezier(x1,y1,x2,y2)
 
-禁止在 drawtext 提示词里使用上述 MG 名（drawtext 只认 `EASING_EXPR` 的 21 个名字）；
-MG 提示词里出现 `粒子` / 模糊 / 3D / 遮罩 等属性时，必须在本行标注「MG HTML 路径」或「本期不落」。
+所有类型提示词统一输出平铺 MGDef JSON（禁止使用 `props` 包裹、`position` 字段或对非 `text` 元素写 `content`）；
+MG 提示词里出现 `模糊` / `blur` / `3D` / `遮罩` / `mask` 等属性时，必须在本行标注「MG HTML 路径」或「本期不落」。
 
 ## ⑤ 风格模块引用
 主画风：{{S 编号}}（正文见 `prompts/styles/{{S 编号}}.md`）；只用该模块的配色、形状、线宽与层数。
@@ -61,12 +61,12 @@ MG 提示词里出现 `粒子` / 模糊 / 3D / 遮罩 等属性时，必须在�
 - [ ] 所用属性都在 {{renderer}} 支持范围内。
 
 ## ⑧ 输出格式
-只输出一个 JSON 对象，结构见：{{type_specific_json_schema}}。
+只输出一个平铺 MGDef JSON 对象（顶层含 `animation_id` / `duration_sec` / `width` / `height` / `style` / `params` / `elements`，禁止使用 `props` 包裹或 `position` 字段），结构见：{{type_specific_json_schema}}。
 禁止注释、围栏、"其余同上"。
 
 ## ⑨ 失败回退
 1. 解析失败按 `_extract_json` 顺序重试：裸 JSON → ```json 围栏 → 首个 `{` 至末个 `}`。
 2. 结构问题交给 `_normalize`：时长钳制、关键帧夹取、元素截断到 {{max_elements}}、文字键收敛到 `content`；归一化不算语义修复。
-3. 校验失败最多重试 {{max_attempts}} 次；仍失败则返回失败并走模板/降级 kind。
-4. 超长文本先语义摘要，禁止静默截断；字幕带冲突时移到 upper/center，仍冲突则减元素或降级。
-5. 降级必须记 type_id、prompt_version、失败字段、fallback kind；不得把回退描述成成功生成。
+3. 校验失败最多重试 {{max_attempts}} 次；仍失败则返回显式失败（记录 `type_id`、`prompt_version`、失败字段与原因，不静默回退旧模板）。
+4. 超长文本先语义摘要，禁止静默截断；字幕带冲突时移到上部安全区，仍冲突则精简元素。
+5. 降级/失败必须记 `type_id`、`prompt_version`、失败字段与原因；不得把失败/降级描述成生成成功。

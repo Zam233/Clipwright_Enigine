@@ -1,0 +1,35 @@
+id: "subject_provider_vlm"
+name: "VLM 多模态主体检测 Provider"
+version: "1.0.0"
+kind: "capability"
+description: "将采样帧拼接为带 0..1 网格标尺的 Contact Sheet，单次调用 vision 角色模型输出 persons/faces/salient_regions 归一化框"
+author: "Clipwright Team"
+entry_point: "subject_provider_vlm.main"
+api_version: "2"
+contributions:
+  - kind: subject_detector_provider
+    id: vlm_vision
+    config_schema:
+      max_grid_frames:
+        type: integer
+        label: Contact Sheet 最大帧数
+        default: 9
+        min: 1
+        max: 16
+        description: "单次多模态调用最多拼接的采样帧数量"
+      model_role:
+        type: string
+        label: 模型角色
+        default: vision
+        description: "LLMService 角色绑定名（默认 vision）"
+      detect_gestures_and_props:
+        type: boolean
+        label: 检测手势与道具
+        default: true
+    capabilities:
+      local: false
+      priority: 60
+      supports_frames: true
+      supports_video: true
+      vision: true
+      max_frames: 16

@@ -58,3 +58,14 @@ prompt:
 templates_search:
   similarity_threshold: 0.6
   max_candidates: 3
+
+# 视觉体检（M2 B2.2）：确定性硬检始终开启，VLM 多模态按档位走 LLMService(role="vision")。
+# VLM 失败/不可用时一律回落确定性检查，绝不伪造通过。
+visual_judge:
+  # 档位：fast_deterministic（仅确定性硬检，默认） / full_vlm（确定性硬检 + VLM 多模态审片）
+  mode: "fast_deterministic"
+  vlm_enabled: true
+  vlm_role: "vision"
+  max_vlm_frames: 5
+  min_contrast_ratio: 4.5
+  vlm_timeout_sec: 60

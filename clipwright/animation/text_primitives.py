@@ -27,7 +27,7 @@ def char_width(ch: str, size: float) -> float:
         return float(size)
     if ch == " ":
         return float(size) * 0.35
-    return float(size) * 0.95
+    return float(size) * 0.58
 
 
 def tokens(text: str, word_mode: bool) -> list[str]:

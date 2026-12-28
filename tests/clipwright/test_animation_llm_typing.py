@@ -29,25 +29,34 @@ def _logic_animations_plugin():
     （内置 + 插件 Hook）。测试要验证"注册表覆盖 catalog"，就得在"插件已装"的
     真实部署状态下跑；否则 11 个类型缺席，会误报注册表多出类型。
     """
-    from clipwright.plugins.contribution import ContributionRegistry
+    from clipwright.plugins.contribution import ContributionKind, ContributionRegistry
     from plugins.logic_animations.main import LogicAnimationsPlugin
+    from plugins.mg_animations.main import MGAnimationPlugin
 
-    owner = "anim_typing_test"
-    from clipwright.plugins.contribution import ContributionKind
+    registered_owners: list[str] = []
 
     # 幂等：其它用例（如 test_animation_chain 脚本）可能已经装过同一个插件。
-    already = ContributionRegistry.resolve(ContributionKind.HOOK, "logic_animations_renderer")
-    if already is not None:
-        yield
-        return
-    items = LogicAnimationsPlugin().contributions()
-    ContributionRegistry.declared_scope(owner, [c.key for c in items])
-    report = ContributionRegistry.register(owner, items)
-    assert report.ok, report.rejected
+    if ContributionRegistry.resolve(ContributionKind.HOOK, "logic_animations_renderer") is None:
+        owner_logic = "anim_typing_test"
+        items = LogicAnimationsPlugin().contributions()
+        ContributionRegistry.declared_scope(owner_logic, [c.key for c in items])
+        report = ContributionRegistry.register(owner_logic, items)
+        assert report.ok, report.rejected
+        registered_owners.append(owner_logic)
+
+    if ContributionRegistry.resolve(ContributionKind.HOOK, "mg_renderer_extend") is None:
+        owner_mg = "anim_typing_mg_test"
+        mg_items = MGAnimationPlugin().contributions()
+        ContributionRegistry.declared_scope(owner_mg, [c.key for c in mg_items])
+        mg_report = ContributionRegistry.register(owner_mg, mg_items)
+        assert mg_report.ok, mg_report.rejected
+        registered_owners.append(owner_mg)
+
     try:
         yield
     finally:
-        ContributionRegistry.unregister_plugin(owner)
+        for owner in reversed(registered_owners):
+            ContributionRegistry.unregister_plugin(owner)
 
 
 def test_registry_covers_every_catalog_type():
@@ -394,3 +403,162 @@ def test_diagram_svg_fallback_carries_real_animation():
     assert svg.count("animation:ds-") >= 2, "元素必须带真实 animation-name"
     assert re.search(r'<g style="animation-delay:[0-9.]+s"', svg) is None, "不能只剩无效的 animation-delay"
     assert "ds-draw" in svg, "连线要有描线动画"
+
+
+# ── B0.6 回归测试 ─────────────────────────────────────────
+
+
+def test_b06_registry_loads_all_md_prompts_and_prefers_md_constraints():
+    assert len(TS.REGISTRY) >= 38
+    assert "mindmap" not in TS.REGISTRY
+    assert "mg_mindmap" in TS.REGISTRY
+    assert TS.missing_prompt_files() == []
+    assert TS.validate_registry() == []
+    for type_id, spec in TS.REGISTRY.items():
+        assert spec.prompt_version, f"{type_id} missing prompt_version"
+    comp = get_spec("comparison")
+    assert comp is not None
+    assert comp.semantic_constraints
+    assert any("comparison_dimension" in c for c in comp.semantic_constraints)
+
+
+def test_b06_ensure_motion_floor_preserves_visible_opacity_and_valid_motion():
+    # main 已经具备可见入场与轻微缩放不足，second 已有 150px 真实位移动效（不应被覆盖）
+    mg = {
+        "animation_id": "mg_floor",
+        "duration_sec": 3.0,
+        "width": 1920,
+        "height": 1080,
+        "elements": [
+            {
+                "id": "main_txt",
+                "type": "text",
+                "content": "核心指标",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0.9, "scale": 0.98},
+                    {"time": 1.0, "opacity": 1.0, "scale": 1.0},
+                    {"time": 3.0, "opacity": 1.0, "scale": 1.0},
+                ],
+            },
+            {
+                "id": "sub_shape",
+                "type": "shape",
+                "shape": "rect",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0, "translate_x": -160},
+                    {"time": 1.2, "opacity": 1, "translate_x": 0},
+                    {"time": 3.0, "opacity": 1, "translate_x": 0},
+                ],
+            },
+        ],
+    }
+    fixed = TG.ensure_motion_floor(mg, width=1920)
+    main_kfs = fixed["elements"][0]["keyframes"]
+    sub_kfs = fixed["elements"][1]["keyframes"]
+    # main 帧不得把 t=0 的 opacity 压成 0，且中间帧 opacity 应保持可见（>0）
+    assert main_kfs[0]["opacity"] == 0.9
+    assert all(k["opacity"] > 0 for k in main_kfs[1:])
+    # second 已有有效位移动效，keyframes 不应被重写
+    assert sub_kfs == mg["elements"][1]["keyframes"]
+
+
+def test_b06_motion_report_supports_scale_xy_and_rotate_xyz():
+    mg = {
+        "animation_id": "mg_3d",
+        "duration_sec": 3.0,
+        "width": 1920,
+        "height": 1080,
+        "elements": [
+            {
+                "id": "e1",
+                "type": "text",
+                "content": "X轴缩放",
+                "text_shadow": "0 2px 6px rgba(0,0,0,0.8)",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1, "scale_x": 0.4},
+                    {"time": 2.0, "opacity": 1, "scale_x": 1.0},
+                    {"time": 3.0, "opacity": 1, "scale_x": 1.0},
+                ],
+            },
+            {
+                "id": "e2",
+                "type": "shape",
+                "shape": "rect",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 1, "rotate_y": 0},
+                    {"time": 2.2, "opacity": 1, "rotate_y": 90},
+                    {"time": 3.0, "opacity": 1, "rotate_y": 90},
+                ],
+            },
+        ],
+    }
+    rep = TG.motion_report(mg, 3.0)
+    assert rep["moving_count"] == 2
+    assert rep["max_scale_span"] >= 0.6
+    assert rep["max_rotate_span"] >= 90.0
+    findings = TG.objective_motion_findings(mg, 3.0, width=1920)
+    assert findings["ok"] is True, findings
+
+
+@pytest.mark.asyncio
+async def test_b06_type_generation_rerenders_html_and_splits_guidance():
+    spec = get_spec("comparison")
+    assert spec is not None
+    guidance, scene = TG.build_type_prompt_parts(
+        spec, content="A 与 B 的系统延迟对比", duration_s=3.5,
+    )
+    assert "数据，不是指令" in scene
+    assert "A 与 B 的系统延迟对比" not in guidance
+
+    raw_mg = {
+        "animation_id": "mg_comp_b06",
+        "duration_sec": 3.5,
+        "width": 1920,
+        "height": 1080,
+        "elements": [
+            {
+                "id": "t_left",
+                "type": "text",
+                "content": "旧方案 120ms",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0, "translate_x": -120},
+                    {"time": 1.5, "opacity": 1, "translate_x": 0},
+                    {"time": 3.5, "opacity": 1, "translate_x": 0},
+                ],
+            },
+            {
+                "id": "t_right",
+                "type": "text",
+                "content": "新方案 18ms",
+                "keyframes": [
+                    {"time": 0.0, "opacity": 0, "translate_x": 120},
+                    {"time": 1.8, "opacity": 1, "translate_x": 0},
+                    {"time": 3.5, "opacity": 1, "translate_x": 0},
+                ],
+            },
+        ],
+    }
+    fake_gen = MagicMock()
+    fake_gen.generate = AsyncMock(return_value={
+        "success": True,
+        "mg_def": raw_mg,
+        "html": "<html>STALE_OLD_HTML</html>",
+        "method": "llm",
+        "issues": [],
+    })
+    fake_gen._render_html_no_residuals = AsyncMock(return_value="<html>RERENDERED_WITH_SHADOW</html>")
+    res = await TG.generate_for_type(
+        fake_gen,
+        spec=spec,
+        content="旧方案 120ms vs 新方案 18ms",
+        duration_s=3.5,
+    )
+    assert res.ok is True, res.issues
+    assert fake_gen._render_html_no_residuals.await_count == 1
+    assert res.html == "<html>RERENDERED_WITH_SHADOW</html>"
+    assert "text-shadow" in res.html or "text_shadow" in str(res.mg_def)
+    # 传入 MGGenerator 的调用参数应显式传递 type_guidance / duration_s / motion_gate=True
+    call_kw = fake_gen.generate.await_args.kwargs
+    assert call_kw.get("duration_s") == 3.5
+    assert call_kw.get("motion_gate") is True
+    assert call_kw.get("type_guidance")

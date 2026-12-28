@@ -120,11 +120,14 @@ def test_assemble_material_without_skeleton_reports_upstream() -> None:
     assert exc.value.suggestion == ["structure"]
 
 
-def test_assemble_edit_needs_two_keys() -> None:
+def test_assemble_edit_allows_missing_candidate_clips_with_skeleton() -> None:
+    """M2-B5：edit 只强制 script_skeleton；candidate_clips 可空（纯动画/口播原片）。"""
+    obj = stage_inputs.assemble("edit", task=_Task(), board={"script_skeleton": {}})
+    assert list(obj.candidate_clips) == []
     with pytest.raises(stage_inputs.StageInputMissing) as exc:
-        stage_inputs.assemble("edit", task=_Task(), board={"script_skeleton": {}})
-    assert "candidate_clips" in exc.value.missing
-    assert "material" in exc.value.suggestion
+        stage_inputs.assemble("edit", task=_Task(), board={})
+    assert "script_skeleton" in exc.value.missing
+    assert "structure" in exc.value.suggestion
 
 
 def test_assemble_structure_builds_real_input() -> None:

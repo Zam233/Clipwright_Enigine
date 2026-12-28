@@ -55,6 +55,15 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "enable_kernel_recovery: 允许 Kernel 确定性补派（默认关闭，避免单测触发真实派发）",
+    "e2e_tier1: E2E Tier 1 - Feature contract and equivalence-class coverage",
+    "e2e_tier2: E2E Tier 2 - Boundary, corner, negative, and invariant coverage",
+    "e2e_tier3: E2E Tier 3 - Cross-feature pairwise and multi-feature seam coverage",
+    "e2e_tier4: E2E Tier 4 - Real-world full-pipeline application workload scenarios",
+    "m0: Milestone 0 full-pipeline hemostasis features (#1-#14)",
+    "m1: Milestone 1 SceneGraph, LayoutSolver, MGDef v2 & render stack features (#15-#19)",
+    "m2: Milestone 2 visual loop, soft orchestration & Golden 12 features (#20-#23)",
+    "m3: Milestone 3 pure-animation standalone mode (#24)",
+    "m4: Milestone 4 layered subject detector & autonomous framing (#25-#27)",
 ]
 
 [tool.ruff]

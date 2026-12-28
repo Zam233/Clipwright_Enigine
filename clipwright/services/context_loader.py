@@ -67,6 +67,250 @@ def _scenes_table(plan_md: str, limit: int) -> str:
     return plan_md[:limit]
 
 
+def _latest_subject_cache(root: Path | None, timeline: Any = None) -> dict[str, Any] | None:
+    """Read a subject detection cache only when it matches the current timeline media."""
+    if root is None:
+        return None
+    cache_dir = root / ".clipwright_cache" / "subject_detector"
+    if not cache_dir.is_dir():
+        return None
+    candidates: list[dict[str, Any]] = []
+    if timeline is not None:
+        tracks = timeline.get("tracks") if isinstance(timeline, dict) else getattr(timeline, "tracks", None)
+        for track in tracks or []:
+            kind = str(
+                track.get("kind") if isinstance(track, dict) else getattr(track, "kind", "")
+            ).lower()
+            if kind not in ("video", "image"):
+                continue
+            clips = track.get("clips") if isinstance(track, dict) else getattr(track, "clips", None)
+            for clip in clips or []:
+                meta = (
+                    clip.get("metadata") if isinstance(clip, dict) else getattr(clip, "metadata", None)
+                ) or {}
+                if meta.get("storyboard_anchor"):
+                    continue
+                raw = meta.get("local_path") or meta.get("source_path") or (
+                    clip.get("asset_id") if isinstance(clip, dict) else getattr(clip, "asset_id", "")
+                )
+                source = str(raw or "").strip()
+                if not source or source.startswith(("http://", "https://", "data:")):
+                    continue
+                path = Path(source)
+                if not path.is_absolute():
+                    try:
+                        from clipwright.security import safe_join
+                        path = safe_join(root, source)
+                    except Exception:
+                        continue
+                try:
+                    stat = path.resolve().stat()
+                except OSError:
+                    continue
+                offset = float((clip.get("source_offset_sec") if isinstance(clip, dict)
+                                else getattr(clip, "source_offset_sec", 0.0)) or 0.0)
+                dur = float((clip.get("duration_sec") if isinstance(clip, dict)
+                             else getattr(clip, "duration_sec", 0.0)) or 0.0)
+                candidates.append({
+                    "path": str(path.resolve()), "mtime_ns": stat.st_mtime_ns,
+                    "size": stat.st_size, "start": offset, "end": offset + max(0.05, dur),
+                })
+        if not candidates:
+            return None
+    try:
+        files = sorted(
+            (p for p in cache_dir.glob("*.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    for path in files[:32]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict) or "subject_anchor" not in data:
+            continue
+        if timeline is None:
+            return data
+        cached_path = str(data.get("video_path") or "").strip()
+        if not cached_path:
+            continue
+        try:
+            cached_resolved = str(Path(cached_path).resolve())
+        except OSError:
+            continue
+        for cand in candidates:
+            same_path = cached_resolved.casefold() == cand["path"].casefold()
+            if not same_path:
+                continue
+            if data.get("source_mtime_ns") is not None and int(data["source_mtime_ns"]) != cand["mtime_ns"]:
+                continue
+            if data.get("source_size") is not None and int(data["source_size"]) != cand["size"]:
+                continue
+            if data.get("source_mtime_ns") is None and data.get("source_size") is None:
+                continue
+            try:
+                c_start = float(data.get("start_sec", 0.0) or 0.0)
+                c_end = float(data.get("end_sec", c_start) or c_start)
+            except (TypeError, ValueError):
+                continue
+            if c_end >= cand["start"] - 1e-3 and c_start <= cand["end"] + 1e-3:
+                return data
+    return None
+
+
+def _composition_context_digest(
+    task: Any, root: Path | None
+) -> tuple[str, dict[str, Any] | None]:
+    """M4：把口播节拍 / 字幕带 / 人物安全区注入 Harness 主 Agent 上下文。"""
+    try:
+        request = getattr(task, "request", task)
+        extra = dict(getattr(request, "extra", {}) or {})
+    except Exception:  # noqa: BLE001
+        return "", None
+
+    timeline: Any = None
+    subject: dict[str, Any] | None = None
+    try:
+        from clipwright.services import task_blackboard as bb
+
+        board = bb.get(str(getattr(task, "id", "") or ""))
+        if isinstance(board, dict):
+            timeline = board.get("final_timeline") or board.get("timeline")
+            subject = (
+                board.get("composition_context")
+                or board.get("subject_detection")
+                or board.get("frame_subject_detect")
+                or board.get("subject_detect")
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    if timeline is None and isinstance(extra.get("timeline"), dict):
+        timeline = extra.get("timeline")
+    if subject is None:
+        subject = (
+            extra.get("composition_context")
+            or extra.get("subject_detection")
+            or extra.get("frame_subject_detect")
+            or extra.get("subject_detect")
+            or extra.get("speech_context")
+        )
+    if not isinstance(subject, dict):
+        subject = None
+
+    # timeline.metadata.composition_context 也可以携带上一次 AnimationAgent 的装配结果
+    if timeline is not None and subject is None:
+        meta = getattr(timeline, "metadata", None)
+        if isinstance(meta, dict):
+            cand = meta.get("composition_context") or meta.get("subject_detection")
+            if isinstance(cand, dict):
+                subject = cand
+
+    speech: dict[str, Any] = {}
+    if timeline is not None:
+        try:
+            from clipwright.animation.speech_beats import extract_speech_context
+
+            speech = extract_speech_context(timeline)
+        except Exception as exc:  # noqa: BLE001 — 上下文辅助失败不阻断装载
+            logger.debug("context_loader: speech context 提取失败: %s", exc)
+            speech = {}
+    if not subject:
+        subject = _latest_subject_cache(root, timeline)
+    if not speech and isinstance(subject, dict) and isinstance(subject.get("speech_beats"), list):
+        band = subject.get("caption_band") if isinstance(subject.get("caption_band"), dict) else {}
+        beats = list(subject.get("speech_beats") or [])
+        speech = {
+            "beats": beats,
+            "caption_band": band,
+            "speech_beat_count": len(beats),
+            "emphasis_beat_count": sum(1 for b in beats if isinstance(b, dict) and b.get("emphasis")),
+            "beats_per_sec": 0.0,
+        }
+    band = speech.get("caption_band") if isinstance(speech.get("caption_band"), dict) else {}
+    beats = list(speech.get("beats") or speech.get("triggers") or [])
+    subject_dict = subject if isinstance(subject, dict) else {}
+    subject_core = (
+        subject_dict.get("subject_detection")
+        if isinstance(subject_dict.get("subject_detection"), dict)
+        else subject_dict
+    )
+    anchor = str(
+        subject_core.get("subject_anchor")
+        or subject_dict.get("subject_anchor")
+        or "none"
+    )
+    avoid = (
+        subject_dict.get("recommended_avoid_boxes")
+        or subject_core.get("recommended_avoid_boxes")
+        or []
+    )
+    safe_zones = (
+        subject_dict.get("safe_zones")
+        or subject_core.get("safe_zones")
+        or {}
+    )
+    has_caption = bool(band.get("present") or band.get("height_px"))
+    has_subject = bool(
+        avoid
+        or (isinstance(subject_core, dict) and subject_core.get("available"))
+        or anchor not in ("", "none")
+        or (isinstance(safe_zones, dict) and bool(safe_zones))
+    )
+    if not beats and not has_caption and not has_subject:
+        return "", None
+
+    lines: list[str] = []
+    if has_caption:
+        lines.append(
+            f"- 动态字幕带 caption_band: y={band.get('y')}, height={band.get('height')}, "
+            f"height_px={band.get('height_px')}（所有动画与人物构图不得遮挡）"
+        )
+    else:
+        lines.append("- 动态字幕带 caption_band: 当前无字幕轨（如后续生成需预留底部安全区）")
+    lines.append(
+        f"- 口播词级节拍 speech_beats: 共 {len(beats)} 个（强调 {speech.get('emphasis_beat_count', 0)} 个，"
+        f"密度 {speech.get('beats_per_sec', 0.0)}/s）"
+    )
+    for beat in beats[:12]:
+        if not isinstance(beat, dict):
+            continue
+        mark = "强调" if beat.get("emphasis") else "常规"
+        at = beat.get("trigger_sec", beat.get("time_sec", 0.0))
+        lines.append(f"  - [{at}s] ({mark}) {str(beat.get('text') or '')[:40]}")
+    if has_subject:
+        lines.append(
+            f"- 人物位置/锚点 subject_anchor={anchor}；"
+            f"推荐避让框 recommended_avoid_boxes={json.dumps(avoid[:8], ensure_ascii=False)[:500]}"
+        )
+        if safe_zones:
+            lines.append(
+                "- 安全区 safe_zones=" + json.dumps(safe_zones, ensure_ascii=False)[:350]
+            )
+    else:
+        lines.append(
+            "- 人物位置/安全区：尚未检测；口播/实拍构图前可按需调用语义能力 "
+            "`frame_subject_detect` 获取 subject_anchor、safe_zones 与 recommended_avoid_boxes"
+        )
+    lines.append(
+        "- 自主构图（禁止写死分屏条件）：综合人物位置 + 口播要点密度 + 视觉风格，"
+        "自主决定侧栏伴随、人物平滑侧移分屏（set_clip_framing 设置平滑 framing_keyframes）、"
+        "肩部轻量浮窗或短时全屏动画切出；必须避让人物安全区与底部字幕带。"
+    )
+    text = "\n".join(lines)[:2400]
+    src = {
+        "name": "composition_context",
+        "bytes": len(text),
+        "missing": False,
+        "speech_beats": len(beats),
+        "caption_band": has_caption,
+        "subject_available": has_subject,
+    }
+    return text, src
+
+
 def load(task: Any, *, failure: dict[str, Any] | None = None,
          budget_note: str = "") -> dict[str, Any]:
     """装载上下文；返回 `{text, sources, trimmed, bytes}`。"""
@@ -150,6 +394,13 @@ def load(task: Any, *, failure: dict[str, Any] | None = None,
             "count": bp_skills_count,
             "missing": False,
         })
+
+    # ①0a2d M4：口播词级节拍 / 动态字幕带 / frame_subject_detect 安全区（自主构图依据）
+    comp_txt, comp_src = _composition_context_digest(task, root)
+    if comp_txt:
+        parts.append(("composition", "## 口播节拍与自主构图上下文（M4）\n" + comp_txt, 2))
+        if comp_src:
+            sources.append(comp_src)
 
     # ①0b 会话对话 + 上一轮执行轨迹（工具 / 技能 / 子 agent）
     conv_txt, run_txt, sess_sources = _session_digest(task)
@@ -515,6 +766,40 @@ def _creative_blueprint_digest(task: Any) -> tuple[str, int]:
         txt = slot.get("text", "") if isinstance(slot, dict) else (slot if isinstance(slot, str) else "")
         if txt.strip():
             lines.append(f"- {label}：{txt.strip()[:280]}")
+
+    # 5.5 子 Agent 软性编排建议（软建议，非强约束，由主 Agent 自主编排）
+    orch_raw = bp.get("stage_orchestration")
+    if hasattr(orch_raw, "model_dump"):
+        orch_raw = orch_raw.model_dump(mode="json")
+    orch = orch_raw if isinstance(orch_raw, dict) else {}
+    order = [
+        str(x).strip() for x in (orch.get("recommended_order") or []) if str(x).strip()
+    ]
+    optional = [
+        str(x).strip() for x in (orch.get("optional_stages") or []) if str(x).strip()
+    ]
+    notes_raw = orch.get("stage_notes") if isinstance(orch.get("stage_notes"), dict) else {}
+    notes = {
+        str(k).strip(): str(v).strip()
+        for k, v in notes_raw.items()
+        if str(k).strip() and str(v).strip()
+    }
+    rationale = str(orch.get("rationale") or "").strip()
+    if order or optional or notes or rationale:
+        lines.append(
+            "- 子 Agent 软性编排建议（软建议，非强约束，"
+            "由主 Agent 结合实际需求自主编排；可跳过可选阶段或按需调整顺序）："
+        )
+        if order:
+            lines.append(f"  - 推荐顺序（仅供参考）：{' → '.join(order)}")
+        if optional:
+            lines.append(f"  - 可选/可跳过阶段：{'、'.join(optional)}")
+        if notes:
+            lines.append("  - 阶段备注：")
+            for stage_name, note in notes.items():
+                lines.append(f"    - {stage_name}：{note}")
+        if rationale:
+            lines.append(f"  - 建议依据：{rationale}")
 
     # 6. Persona 真实范例摘录
     exemplars = bp.get("exemplars") if isinstance(bp.get("exemplars"), list) else []

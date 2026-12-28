@@ -93,6 +93,21 @@ class StyleInterpreter:
         cls._order.clear()
         cls._refresh_active()
 
+    @staticmethod
+    def _sync_color_keys(
+        data: dict[str, Any], *, fallback: str | None = None,
+    ) -> dict[str, Any]:
+        """保持 font_color 与 text_color 双键同步（上游/下游读取口径兼容）。"""
+        fc = data.get("font_color")
+        tc_raw = data.get("text_color")
+        fc_val = str(fc).strip() if fc is not None and str(fc).strip() != "" else None
+        tc_val = str(tc_raw).strip() if tc_raw is not None and str(tc_raw).strip() != "" else None
+        tc = fc_val or tc_val or fallback
+        if tc:
+            data["text_color"] = tc
+            data["font_color"] = tc
+        return data
+
     @classmethod
     async def interpret(
         cls,
@@ -108,20 +123,38 @@ class StyleInterpreter:
         Returns:
             DiagramStyle 兼容参数字典
         """
-        # 1. 优先用插件解释器（D3：多注册场景下用当前活跃项）
-        cls._refresh_active()
-        if cls._plugin is not None:
-            try:
-                result = await cls._plugin.interpret(visual_config, persona_context)
-                if result:
-                    # 结构化字段覆盖插件结果
-                    result = cls._apply_structured_overrides(result, visual_config)
-                    logger.debug("StyleInterpreter: 插件返回 %s", result)
-                    return result
-            except Exception as e:
-                logger.warning("StyleInterpreter: 插件异常 %s，回退到默认", e)
+        visual_config = visual_config or {}
+        persona_context = persona_context or {}
 
-        # 2. 无插件 → LLM 驱动解释
+        # 1. 优先按 priority 尝试已注册的插件解释器；高优先级弃权（返回 {}）时继续尝试下一位
+        active_plugin = cls._plugin
+        if active_plugin is not None:
+            candidates = [active_plugin] + [
+                pl for _o, _p, pl in cls.list_plugins() if pl is not active_plugin
+            ]
+            for pl in candidates:
+                try:
+                    result = await pl.interpret(visual_config, persona_context)
+                    if result:
+                        result = dict(result)
+                        has_style_colors = any(
+                            k in result
+                            for k in (
+                                "primary_color", "secondary_color", "accent_color",
+                                "text_color", "font_color",
+                            )
+                        )
+                        if not has_style_colors:
+                            # 仅提供 LUT 等辅助元数据的插件：底层补齐 LLM 样式解释
+                            llm_res = await cls._llm_interpret(visual_config, persona_context)
+                            result = {**llm_res, **result}
+                        result = cls._apply_structured_overrides(result, visual_config)
+                        logger.debug("StyleInterpreter: 插件返回 %s", result)
+                        return result
+                except Exception as e:
+                    logger.warning("StyleInterpreter: 插件异常 %s，回退到下一候选/默认", e)
+
+        # 2. 无插件或插件全部弃权 → LLM 驱动解释
         result = await cls._llm_interpret(visual_config, persona_context)
 
         # 3. 结构化字段覆盖
@@ -135,35 +168,45 @@ class StyleInterpreter:
         persona_context: dict[str, Any],
     ) -> dict[str, Any]:
         """LLM 解析自然语言风格描述。"""
+        visual_config = visual_config or {}
+        persona_context = persona_context or {}
+
         # 收集可用的自然语言字段
         palette = visual_config.get("palette", "")
         font_desc = visual_config.get("font", "")
         style_desc = visual_config.get("style_description", "")
-        tone = persona_context.get("identity", {}).get("tone", "")
+        _identity = persona_context.get("identity")
+        tone = str(_identity.get("tone") or "") if isinstance(_identity, dict) else ""
+        vision_prompt = str(persona_context.get("vision_prompt") or "").strip()
 
-        # 如果有精确的结构化字段，直接返回（无需 LLM）
+        # 如果有精确的结构化字段且无自然语言/vision_prompt，直接返回（无需 LLM）
         has_exact = any(
             visual_config.get(k) for k in (
                 "primary_color", "secondary_color", "font_size",
             )
         )
-        if has_exact and not style_desc and not palette:
+        if has_exact and not style_desc and not palette and not vision_prompt:
+            tc = (
+                str(visual_config.get("font_color") or "").strip()
+                or str(visual_config.get("text_color") or "").strip()
+                or "#ffffff"
+            )
             return {
                 "primary_color": visual_config.get("primary_color", "#4f8cff"),
                 "secondary_color": visual_config.get("secondary_color", "#ff6b6b"),
                 "accent_color": visual_config.get("accent_color", "#fbbf24"),
-                "text_color": visual_config.get("font_color", "#ffffff"),
+                "text_color": tc,
+                "font_color": tc,
                 "font_size": visual_config.get("font_size", 28),
                 "title_font_size": visual_config.get("title_font_size", 36),
                 "stagger_delay": visual_config.get("stagger_delay", 0.25),
             }
 
-        # 没有精确值 + 无自然语言描述 → 按 tone 回退
-        if not style_desc and not palette and not font_desc:
+        # 没有精确值 + 无自然语言描述 + 无 vision_prompt → 按 tone 回退
+        if not style_desc and not palette and not font_desc and not vision_prompt:
             return cls._tone_fallback(tone)
 
-        # 有自然语言描述 → 调 LLM 解析
-        vision_prompt = persona_context.get("vision_prompt", "") or ""
+        # 有自然语言描述或 vision_prompt → 调 LLM 解析
         prompt = (
             f"你是一个视频图解风格设计师。请根据以下描述返回 JSON。\n\n"
             f"内容基调: {tone or '通用'}\n"
@@ -176,7 +219,7 @@ class StyleInterpreter:
         if vision_prompt:
             prompt += (
                 "## 创作者视觉需求（vision_prompt，最高优先级）\n"
-                f"{vision_prompt[:1500]}\n\n"
+                f"{vision_prompt}\n\n"
             )
         prompt += (
             f"返回以下 JSON（只返回 JSON，不要其他文字）：\n"
@@ -203,18 +246,43 @@ class StyleInterpreter:
             resp = await llm.ask(prompt, temperature=0.3)
             if resp.success and resp.content:
                 import json, re
-                content = resp.content.strip()
-                # 提取 JSON
-                json_match = re.search(r'\{.*\}', content, re.DOTALL)
-                if json_match:
-                    parsed = json.loads(json_match.group())
+                content = re.sub(r"<think>.*?</think>", "", resp.content, flags=re.DOTALL).strip()
+                unclosed_think = "<think>" in content.lower()
+                if unclosed_think:
+                    # 若模型输出了未闭合的 <think>...，优先剥离含 <think> 的前导行或跳过其中的假 JSON
+                    think_idx = content.lower().find("<think>")
+                    nl_after = content.find("\n", think_idx)
+                    if nl_after != -1:
+                        content = content[nl_after + 1:].strip()
+                decoder = json.JSONDecoder()
+                parsed_dicts: list[dict[str, Any]] = []
+                scan_pos = 0
+                while scan_pos < len(content):
+                    brace = content.find("{", scan_pos)
+                    if brace == -1:
+                        break
+                    try:
+                        obj, end_off = decoder.raw_decode(content[brace:])
+                        if isinstance(obj, dict):
+                            parsed_dicts.append(obj)
+                        scan_pos = brace + max(1, end_off)
+                    except json.JSONDecodeError:
+                        scan_pos = brace + 1
+                parsed = (parsed_dicts[-1] if unclosed_think else parsed_dicts[0]) if parsed_dicts else None
+                if isinstance(parsed, dict):
                     logger.info("StyleInterpreter LLM: %s",
-                                parsed.get("reason", parsed.get("primary_color", ""))[:80])
+                                str(parsed.get("reason", parsed.get("primary_color", "")))[:80])
+                    tc = (
+                        str(parsed.get("text_color") or "").strip()
+                        or str(parsed.get("font_color") or "").strip()
+                        or "#ffffff"
+                    )
                     return {
                         "primary_color": parsed.get("primary_color", "#4f8cff"),
                         "secondary_color": parsed.get("secondary_color", "#ff6b6b"),
                         "accent_color": parsed.get("accent_color", "#fbbf24"),
-                        "text_color": parsed.get("text_color", "#ffffff"),
+                        "text_color": tc,
+                        "font_color": tc,
                         "font_size": parsed.get("font_size", 28),
                         "title_font_size": parsed.get("title_font_size", 36),
                         "stagger_delay": parsed.get("stagger_delay", 0.25),
@@ -230,11 +298,18 @@ class StyleInterpreter:
         cls, base: dict[str, Any], visual_config: dict[str, Any],
     ) -> dict[str, Any]:
         """结构化字段覆盖 LLM/插件结果。"""
+        visual_config = visual_config or {}
+        fc = visual_config.get("font_color")
+        tc = visual_config.get("text_color")
+        fc_valid = fc if (fc is not None and str(fc).strip() != "") else None
+        tc_valid = tc if (tc is not None and str(tc).strip() != "") else None
+        tc_override = fc_valid if fc_valid is not None else tc_valid
         overrides = {
             "primary_color": visual_config.get("primary_color"),
             "secondary_color": visual_config.get("secondary_color"),
             "accent_color": visual_config.get("accent_color"),
-            "text_color": visual_config.get("font_color"),
+            "text_color": tc_override,
+            "font_color": tc_override,
             "font_size": visual_config.get("font_size"),
             "title_font_size": visual_config.get("title_font_size"),
             "stagger_delay": visual_config.get("stagger_delay"),
@@ -242,7 +317,7 @@ class StyleInterpreter:
         for k, v in overrides.items():
             if v is not None:
                 base[k] = v
-        return base
+        return cls._sync_color_keys(base)
 
     @classmethod
     def _tone_fallback(cls, tone: str) -> dict[str, Any]:
@@ -252,28 +327,28 @@ class StyleInterpreter:
         if any(w in tone_lower for w in ["批判", "冷峻", "理性", "严肃", "科技"]):
             return {
                 "primary_color": "#3b82f6", "secondary_color": "#64748b",
-                "accent_color": "#f59e0b", "text_color": "#f1f5f9",
+                "accent_color": "#f59e0b", "text_color": "#f1f5f9", "font_color": "#f1f5f9",
                 "font_size": 28, "title_font_size": 36, "stagger_delay": 0.25,
                 "font": "sans-serif",
             }
         if any(w in tone_lower for w in ["热情", "温暖", "幽默", "吐槽", "轻松"]):
             return {
                 "primary_color": "#ea580c", "secondary_color": "#f97316",
-                "accent_color": "#fbbf24", "text_color": "#fff7ed",
+                "accent_color": "#fbbf24", "text_color": "#fff7ed", "font_color": "#fff7ed",
                 "font_size": 30, "title_font_size": 38, "stagger_delay": 0.2,
                 "font": "sans-serif",
             }
         if any(w in tone_lower for w in ["学术", "深度", "严肃"]):
             return {
                 "primary_color": "#1e3a5f", "secondary_color": "#4a5568",
-                "accent_color": "#c5a55a", "text_color": "#e2e8f0",
+                "accent_color": "#c5a55a", "text_color": "#e2e8f0", "font_color": "#e2e8f0",
                 "font_size": 26, "title_font_size": 34, "stagger_delay": 0.3,
                 "font": "serif",
             }
         # 默认
         return {
             "primary_color": "#4f8cff", "secondary_color": "#ff6b6b",
-            "accent_color": "#fbbf24", "text_color": "#ffffff",
+            "accent_color": "#fbbf24", "text_color": "#ffffff", "font_color": "#ffffff",
             "font_size": 28, "title_font_size": 36, "stagger_delay": 0.25,
             "font": "sans-serif",
         }
