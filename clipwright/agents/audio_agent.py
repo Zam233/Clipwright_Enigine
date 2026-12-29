@@ -68,6 +68,119 @@ async def _search_bgm_from_library(bgm_slots: dict, top_k: int = 3,
         return []
 
 
+def apply_sound_intents_to_timeline(
+    timeline: Timeline,
+    sound_intents: list[dict[str, Any]],
+    *,
+    notes: list[str] | None = None,
+) -> dict[str, int]:
+    """将 EditAgent 提交的 ``sound_intents`` 落实到时间线音画轨（M3-04 / EDT-03 / EDT-04）。
+
+    - 补画面/画中画 ``mute_embedded=True`` 时将对应视频片段内嵌音量置 0，杜绝双份原声；
+    - 带签名 ``offset_ticks`` 的 J/L-cut 精确偏移对应非 BGM 音轨片段并写入 ``planned_offset_sec``；
+    - 对同源重叠的非 BGM 原声片段去重（仅保留第一份）。
+    """
+    from clipwright.utils.timebase import ticks_to_seconds
+
+    stats = {"muted_video": 0, "jl_applied": 0, "deduped_voice": 0}
+    if timeline is None or not getattr(timeline, "tracks", None):
+        return stats
+
+    intents_by_dec = {
+        str(s.get("decision_id") or ""): s
+        for s in (sound_intents or [])
+        if isinstance(s, dict) and s.get("decision_id")
+    }
+    if intents_by_dec:
+        video_by_dec: dict[str, Clip] = {}
+        for tr in timeline.tracks:
+            if str(tr.kind) == str(ClipKind.VIDEO) or tr.kind == ClipKind.VIDEO:
+                for c in tr.clips:
+                    did = str((c.metadata or {}).get("decision_id") or "")
+                    if did:
+                        video_by_dec[did] = c
+
+        audio_clips: list[Clip] = []
+        for tr in timeline.tracks:
+            if str(tr.kind) == str(ClipKind.AUDIO) or tr.kind == ClipKind.AUDIO:
+                for c in tr.clips:
+                    if not (c.metadata or {}).get("bgm"):
+                        audio_clips.append(c)
+
+        for did, intent in intents_by_dec.items():
+            vclip = video_by_dec.get(did)
+            if vclip is not None and intent.get("mute_embedded"):
+                vclip.volume = 0.0
+                vclip.metadata = dict(vclip.metadata or {})
+                vclip.metadata["muted_for_primary_voice"] = True
+                stats["muted_video"] += 1
+
+            offset_ticks = int(intent.get("offset_ticks") or 0)
+            if offset_ticks != 0:
+                off_sec = round(ticks_to_seconds(offset_ticks), 6)
+                edge = str(intent.get("anchor_edge") or "in")
+                target_start = vclip.start_sec if vclip is not None else round(
+                    ticks_to_seconds(int(intent.get("timeline_in_ticks") or 0)), 6
+                )
+                # 定位与该视频段起止最接近的非 BGM 音轨片段
+                acl = min(
+                    audio_clips,
+                    key=lambda a: abs(float(a.start_sec) - float(target_start)),
+                    default=None,
+                )
+                if acl is not None and abs(float(acl.start_sec) - float(target_start)) <= max(1.0, float(acl.duration_sec)):
+                    if edge == "in" and off_sec < 0:
+                        # J-cut：声音提前进入（起点前移、时长增加、源偏移相应前移）
+                        shift = min(abs(off_sec), float(acl.start_sec))
+                        acl.start_sec = round(max(0.0, float(acl.start_sec) - shift), 6)
+                        acl.duration_sec = round(float(acl.duration_sec) + shift, 6)
+                        acl.source_offset_sec = round(max(0.0, float(acl.source_offset_sec) - shift), 6)
+                    elif edge == "out" and off_sec > 0:
+                        # L-cut：声音延后退出（时长延长）
+                        acl.duration_sec = round(float(acl.duration_sec) + off_sec, 6)
+                    acl.metadata = dict(acl.metadata or {})
+                    acl.metadata["j_l_cut"] = str(intent.get("transition") or ("j_cut" if off_sec < 0 else "l_cut"))
+                    acl.metadata["planned_offset_sec"] = off_sec
+                    acl.metadata["sound_intent_decision_id"] = did
+                    stats["jl_applied"] += 1
+
+    # 同源原声去重：同一 source_asset_id + 近似相同源起止且时间轴重叠的非 BGM 音轨片段仅留第一条
+    seen_voice: list[tuple[str, float, float, float, float]] = []
+    for tr in timeline.tracks:
+        if not (str(tr.kind) == str(ClipKind.AUDIO) or tr.kind == ClipKind.AUDIO):
+            continue
+        kept: list[Clip] = []
+        for c in tr.clips:
+            meta = c.metadata or {}
+            if meta.get("bgm") or not (c.source_asset_id or c.asset_id):
+                kept.append(c)
+                continue
+            src_id = str(c.source_asset_id or c.asset_id)
+            s0 = float(c.source_start_sec if c.source_start_sec is not None else c.source_offset_sec)
+            s1 = float(c.source_end_sec if c.source_end_sec is not None else (s0 + c.duration_sec))
+            t0 = float(c.start_sec)
+            t1 = t0 + float(c.duration_sec)
+            is_dup = any(
+                prev_src == src_id
+                and abs(prev_s0 - s0) < 0.08
+                and abs(prev_s1 - s1) < 0.08
+                and min(t1, prev_t1) > max(t0, prev_t0) + 0.05
+                for prev_src, prev_s0, prev_s1, prev_t0, prev_t1 in seen_voice
+            )
+            if is_dup:
+                stats["deduped_voice"] += 1
+                continue
+            seen_voice.append((src_id, s0, s1, t0, t1))
+            kept.append(c)
+        tr.clips = kept
+
+    if notes is not None and any(stats.values()):
+        notes.append(
+            f"声画意图已落实：静音补画面 {stats['muted_video']} 段 / J-L 切 {stats['jl_applied']} 处 / 去重原声 {stats['deduped_voice']} 条"
+        )
+    return stats
+
+
 def _audio_gate_problems(timeline: Any, *, expect_voice: bool = False) -> list[str]:
     """B18：音频交付前固定清单自检（只读，不改时间线）。"""
     problems: list[str] = []
@@ -1193,6 +1306,50 @@ class AudioAgent(BaseAgent[AudioInput, AudioOutput]):
                     notes.append(f"字幕与章节初始生成: {len(_sync_res['actions'])} 项")
             except Exception as _sp_exc:  # noqa: BLE001
                 logger.warning("AudioAgent: 规划书字幕/章节初始同步跳过: %s", _sp_exc)
+
+            # M3-04 / M3-05：落实 Edit 提交的 sound_intents（J/L-cut 偏移、补画面静音、去重原声）
+            _sound_intents = list(getattr(input_data, "sound_intents", None) or [])
+            if _sound_intents or any(
+                (str(t.kind) == str(ClipKind.AUDIO) or t.kind == ClipKind.AUDIO)
+                for t in (timeline.tracks or [])
+            ):
+                apply_sound_intents_to_timeline(timeline, _sound_intents, notes=notes)
+
+            # 后配音局部重排：仅调整锁定边界间的可伸缩片段并推进 local_retime_version 通知动画/收尾
+            _retime_req = (context.extra_params or {}).get("dub_retime_updates")
+            if isinstance(_retime_req, dict) and _retime_req.get("target_clip_id") and _retime_req.get("actual_dub_sec"):
+                from clipwright.services.edit_planner import retime_local_for_dub
+                from clipwright.utils.timebase import seconds_to_ticks, ticks_to_seconds
+
+                v_track = next((t for t in timeline.tracks if t.kind == ClipKind.VIDEO), None)
+                if v_track is not None and v_track.clips:
+                    seg_rows = [
+                        {
+                            "id": c.id,
+                            "duration_ticks": seconds_to_ticks(c.duration_sec),
+                            "min_ticks": seconds_to_ticks(max(0.5, c.duration_sec * 0.5)),
+                            "max_ticks": seconds_to_ticks(c.duration_sec * 2.0),
+                            "locked": bool(v_track.locked or ((c.metadata or {}).get("locks") or {}).get("lock_timeline_slot")),
+                        }
+                        for c in v_track.clips
+                    ]
+                    rt = retime_local_for_dub(
+                        seg_rows,
+                        target_segment_id=str(_retime_req["target_clip_id"]),
+                        actual_dub_ticks=seconds_to_ticks(float(_retime_req["actual_dub_sec"])),
+                    )
+                    if rt.get("ok"):
+                        cursor_s = 0.0
+                        by_id = {s["id"]: s["duration_ticks"] for s in rt["segments"]}
+                        for c in v_track.clips:
+                            c.start_sec = round(cursor_s, 6)
+                            c.duration_sec = round(ticks_to_seconds(by_id[c.id]), 6)
+                            cursor_s += c.duration_sec
+                        timeline.metadata["local_retime_version"] = int(timeline.metadata.get("local_retime_version") or 0) + 1
+                        timeline.duration_sec = timeline.total_duration_sec
+                        notes.append(f"后配音局部重排成功：调整 {len(rt.get('adjusted_ids') or [])} 段，锚点版本 v{timeline.metadata['local_retime_version']}")
+                    else:
+                        notes.append(f"后配音局部重排受限（保留原稿）：{rt.get('reason')}")
 
             # B18：交付前自检（固定清单）。不通过不失败——降级交付并留痕。
             _gate = _audio_gate_problems(
