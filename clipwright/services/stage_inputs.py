@@ -475,6 +475,9 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             creative_brief=brief,
             creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
+            cut_decisions=[c for c in (data.get("cut_decisions") or []) if isinstance(c, dict)]
+            if isinstance(data.get("cut_decisions"), list)
+            else [],
         )
 
     if stage == "audio":
@@ -490,11 +493,22 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             creative_brief=brief,
             production_plan=plan,
             image_assets=_image_assets,
+            sound_intents=[s for s in (data.get("sound_intents") or []) if isinstance(s, dict)]
+            if isinstance(data.get("sound_intents"), list)
+            else [],
+            cut_decisions=[c for c in (data.get("cut_decisions") or []) if isinstance(c, dict)]
+            if isinstance(data.get("cut_decisions"), list)
+            else [],
         )
 
     if stage == "quality":
         from clipwright.schema.agent import QualityInput
 
+        _exported = str(
+            data.get("exported_video_path")
+            or extra.get("exported_video_path")
+            or ""
+        ).strip()
         return QualityInput(
             context=ctx,
             timeline=_as_timeline(data.get("timeline")),
@@ -503,6 +517,19 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             creative_brief=brief,
             production_plan=plan,
             image_assets=_image_assets,
+            cut_decisions=[c for c in (data.get("cut_decisions") or []) if isinstance(c, dict)]
+            if isinstance(data.get("cut_decisions"), list)
+            else [],
+            sound_intents=[s for s in (data.get("sound_intents") or []) if isinstance(s, dict)]
+            if isinstance(data.get("sound_intents"), list)
+            else [],
+            material_gaps=[g for g in (data.get("material_gaps") or []) if isinstance(g, dict)]
+            if isinstance(data.get("material_gaps"), list)
+            else [],
+            edit_gaps=[g for g in (data.get("edit_gaps") or []) if isinstance(g, dict)]
+            if isinstance(data.get("edit_gaps"), list)
+            else [],
+            exported_video_path=_exported,
         )
 
     raise ValueError(f"未知阶段: {stage}")
