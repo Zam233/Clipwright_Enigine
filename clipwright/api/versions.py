@@ -62,6 +62,30 @@ async def create_snapshot(project_id: str, req: SnapshotRequest, request: Reques
     return {"version_id": version_id, "count": len(_vm(project_id).get_version_list())}
 
 
+@router.post("/{project_id}/versions/by-id/{version_id}/restore")
+async def restore_version_by_id(project_id: str, version_id: str, request: Request) -> dict[str, Any]:
+    """按稳定 version_id 恢复版本快照（M4-02：避免版本列表变化导致恢复错位）。"""
+    _owned_project(request, project_id)
+    vm = _vm(project_id)
+    version = vm.goto_by_id(version_id)
+    if version is None or "data" not in version:
+        raise HTTPException(status_code=404, detail=f"版本 {version_id} 不存在")
+    timeline = version["data"]
+    try:
+        saved = _manager.save(project_id, {"timeline": timeline})
+    except (FileNotFoundError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    from clipwright import audit
+    audit.record("project_version_restore", current_user_id(request), {
+        "project_id": project_id, "version_id": version_id,
+    })
+    return {
+        "version_id": version.get("meta", {}).get("version_id", version_id),
+        "revision": int(saved.get("revision") or 0),
+        "timeline": timeline,
+    }
+
+
 @router.post("/{project_id}/versions/{position}/restore")
 async def restore_version(project_id: str, position: int, request: Request) -> dict[str, Any]:
     """恢复指定版本：返回快照 timeline 并写回项目（G1）。"""
