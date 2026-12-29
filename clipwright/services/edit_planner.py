@@ -795,3 +795,323 @@ def evaluate_music_phrase_gate(
     if (beat_confidence or 0.0) < 0.65 or (phrase_confidence or 0.0) < 0.65:
         return {"use_music_phrases": False, "fallback_reason": "low_music_structure_confidence_use_action_rhythm"}
     return {"use_music_phrases": True, "fallback_reason": ""}
+
+
+# ── 9. LLM 全片导演规划（M3-01） ──────────────────────────────
+
+
+async def plan_whole_film_with_llm(
+    scenes: Sequence[dict[str, Any]],
+    candidates_by_scene: dict[int, list[dict[str, Any]]],
+    *,
+    audio_strategy: str = "use_original_speech",
+    llm: Any = None,
+    local_only: bool = False,
+) -> dict[str, Any]:
+    """调用 LLM 通读整片脚本与已解析候选摘要，输出受严格校验的全片导演规划。
+
+    严格校验：
+    - 仅接受各场候选池中真实存在的 ``window_id`` / ``shot_ref`` / ``asset_id``，拒绝编造；
+    - 严禁覆写 ``hard_locked`` 场景；
+    - J/L-cut 偏移钳制在 ``[-2.0, 2.0]`` 秒内，最终仍须过余量校验。
+    """
+    empty: dict[str, Any] = {
+        "used_llm": False,
+        "preferred_windows": {},
+        "intentional_callbacks": set(),
+        "j_l_cuts": {},
+        "chapter_notes": [],
+        "rejected_hallucinations": [],
+    }
+    if local_only or llm is None or not scenes:
+        return empty
+
+    import json
+
+    try:
+        from clipwright.prompts import EDIT_WHOLE_FILM_PLAN_SYSTEM
+
+        compact_scenes = []
+        valid_ids_by_scene: dict[int, set[str]] = {}
+        for idx, sc in enumerate(scenes):
+            cands = candidates_by_scene.get(idx) or []
+            ids: set[str] = set()
+            cand_briefs = []
+            for c in cands[:4]:
+                cid = str(c.get("window_id") or c.get("shot_ref") or c.get("asset_id") or "")
+                if cid:
+                    ids.add(cid)
+                cand_briefs.append({
+                    "id": cid,
+                    "rank": int(c.get("rank") or 1),
+                    "verification": str(c.get("verification") or "unverified"),
+                    "in_sec": c.get("source_in_sec", 0.0),
+                    "out_sec": c.get("source_out_sec", c.get("duration_sec", 0.0)),
+                    "desc": str(c.get("description") or c.get("title") or "")[:80],
+                })
+            valid_ids_by_scene[idx] = ids
+            compact_scenes.append({
+                "scene_index": idx,
+                "scene_id": str(sc.get("scene_id") or f"scene_{idx}"),
+                "title": str(sc.get("title") or "")[:60],
+                "voiceover": str(sc.get("voiceover_script") or sc.get("description") or "")[:140],
+                "hard_locked": bool(sc.get("hard_locked")),
+                "candidates": cand_briefs,
+            })
+
+        prompt = json.dumps(
+            {
+                "audio_strategy": audio_strategy,
+                "scenes": compact_scenes,
+                "output_schema": {
+                    "preferred_windows": {"<scene_index>": "<resolved_candidate_id>"},
+                    "intentional_callbacks": ["<scene_index>"],
+                    "j_l_cuts": [{"scene_index": 0, "edge": "in|out", "offset_sec": -0.3}],
+                    "chapter_notes": ["<note>"],
+                },
+            },
+            ensure_ascii=False,
+        )
+        raw = await llm.ask(prompt=prompt, system_prompt=EDIT_WHOLE_FILM_PLAN_SYSTEM)
+        text = str(raw or "").strip()
+        s, e = text.find("{"), text.rfind("}")
+        if s < 0 or e <= s:
+            return empty
+        parsed = json.loads(text[s: e + 1])
+        if not isinstance(parsed, dict):
+            return empty
+
+        preferred: dict[int, str] = {}
+        rejected: list[str] = []
+        raw_pref = parsed.get("preferred_windows")
+        if isinstance(raw_pref, dict):
+            for k, v in raw_pref.items():
+                try:
+                    si = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if si < 0 or si >= len(scenes) or scenes[si].get("hard_locked"):
+                    continue
+                vid = str(v or "").strip()
+                if vid and vid in valid_ids_by_scene.get(si, set()):
+                    preferred[si] = vid
+                elif vid:
+                    rejected.append(f"scene_{si}:{vid}")
+
+        callbacks: set[int] = set()
+        for item in parsed.get("intentional_callbacks") or []:
+            try:
+                si = int(item)
+                if 0 <= si < len(scenes):
+                    callbacks.add(si)
+            except (TypeError, ValueError):
+                continue
+
+        jl_cuts: dict[int, tuple[str, float]] = {}
+        for row in parsed.get("j_l_cuts") or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                si = int(row.get("scene_index"))
+                off = max(-2.0, min(2.0, float(row.get("offset_sec") or 0.0)))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= si < len(scenes) and abs(off) >= 0.05:
+                edge = "out" if str(row.get("edge") or "").lower() == "out" else "in"
+                jl_cuts[si] = (edge, round(off, 3))
+
+        notes = [str(n)[:160] for n in (parsed.get("chapter_notes") or []) if str(n).strip()][:8]
+        return {
+            "used_llm": True,
+            "preferred_windows": preferred,
+            "intentional_callbacks": callbacks,
+            "j_l_cuts": jl_cuts,
+            "chapter_notes": notes,
+            "rejected_hallucinations": rejected,
+        }
+    except Exception:  # noqa: BLE001 — 模型规划异常不影响确定性分配
+        return empty
+
+
+# ── 10. P2 真实音频互相关同步与音乐拍点实测（M3-06） ────────────
+
+
+def _decode_energy_envelope(
+    media_path: str,
+    *,
+    sample_rate: int = 4000,
+    hop_ms: int = 20,
+    max_duration_sec: float = 20.0,
+) -> list[float]:
+    """用 FFmpeg 解码单声道 PCM 并按 20ms 帧计算能量包络（仅用标准库）。"""
+    import struct
+    import subprocess
+
+    cmd = [
+        "ffmpeg", "-v", "error", "-nostdin",
+        "-t", f"{max(1.0, float(max_duration_sec)):.2f}",
+        "-i", str(media_path),
+        "-vn", "-ac", "1", "-ar", str(sample_rate),
+        "-f", "f32le", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False, timeout=20)
+    if res.returncode != 0 or not res.stdout:
+        return []
+    n_samples = len(res.stdout) // 4
+    if n_samples <= 0:
+        return []
+    samples = struct.unpack(f"<{n_samples}f", res.stdout[: n_samples * 4])
+    hop = max(1, int(sample_rate * hop_ms / 1000))
+    env: list[float] = []
+    for i in range(0, len(samples) - hop + 1, hop):
+        chunk = samples[i: i + hop]
+        env.append(math.sqrt(sum(s * s for s in chunk) / float(hop)))
+    return env
+
+
+def _best_lag_correlation(a: list[float], b: list[float], max_lag_frames: int) -> tuple[int, float]:
+    """归一化互相关，返回 ``(best_lag_frames, correlation_0_to_1)``。"""
+    n = min(len(a), len(b))
+    if n < 10:
+        return 0, 0.0
+    ma = sum(a[:n]) / n
+    mb = sum(b[:n]) / n
+    za = [x - ma for x in a[:n]]
+    zb = [x - mb for x in b[:n]]
+    best_lag = 0
+    best_corr = 0.0
+    for lag in range(-max_lag_frames, max_lag_frames + 1):
+        if lag >= 0:
+            xs, ys = za[: n - lag], zb[lag:n]
+        else:
+            xs, ys = za[-lag:n], zb[: n + lag]
+        if len(xs) < 8:
+            continue
+        num = sum(x * y for x, y in zip(xs, ys))
+        den_a = math.sqrt(sum(x * x for x in xs))
+        den_b = math.sqrt(sum(y * y for y in ys))
+        if den_a <= 1e-9 or den_b <= 1e-9:
+            continue
+        corr = num / (den_a * den_b)
+        if corr > best_corr:
+            best_corr = corr
+            best_lag = lag
+    return best_lag, round(max(0.0, min(1.0, best_corr)), 4)
+
+
+def measure_audio_sync_correlation(
+    primary_path: str,
+    secondary_path: str,
+    *,
+    max_lag_sec: float = 1.5,
+    hop_ms: int = 20,
+    fps: float = 30.0,
+) -> dict[str, Any]:
+    """实测两路机位音轨的同步延迟、相关性与首尾漂移，再送入 P2 多机位门控。"""
+    env_a = _decode_energy_envelope(primary_path, hop_ms=hop_ms)
+    env_b = _decode_energy_envelope(secondary_path, hop_ms=hop_ms)
+    if len(env_a) < 20 or len(env_b) < 20:
+        gate = evaluate_multicam_sync(correlation_score=0.0, measured_drift_ms=None, fps=fps)
+        return {**gate, "offset_sec": 0.0, "correlation_score": 0.0, "measured_drift_ms": None}
+
+    max_lag = max(1, int((max_lag_sec * 1000.0) / hop_ms))
+    lag_all, corr_all = _best_lag_correlation(env_a, env_b, max_lag)
+
+    # 切前后两半检查时钟漂移（若总长 >= 6s）
+    n = min(len(env_a), len(env_b))
+    drift_ms: float | None = 0.0
+    if n >= int(6000 / hop_ms):
+        half = n // 2
+        lag_head, _ = _best_lag_correlation(env_a[:half], env_b[:half], min(max_lag, half // 3))
+        lag_tail, _ = _best_lag_correlation(env_a[half:n], env_b[half:n], min(max_lag, half // 3))
+        drift_ms = round(abs(lag_tail - lag_head) * float(hop_ms), 2)
+
+    gate = evaluate_multicam_sync(
+        correlation_score=corr_all,
+        measured_drift_ms=drift_ms,
+        fps=fps,
+    )
+    return {
+        **gate,
+        "offset_sec": round((lag_all * hop_ms) / 1000.0, 4),
+        "correlation_score": corr_all,
+        "measured_drift_ms": drift_ms,
+    }
+
+
+def measure_music_beat_grid(
+    audio_path: str,
+    *,
+    has_authorized_music: bool = True,
+    hop_ms: int = 20,
+    max_duration_sec: float = 24.0,
+) -> dict[str, Any]:
+    """用能量通量自相关实测音乐 BPM、非零首拍偏移与置信度，再经 P2 门控决策。"""
+    env = _decode_energy_envelope(audio_path, hop_ms=hop_ms, max_duration_sec=max_duration_sec)
+    if len(env) < 40:
+        gate = evaluate_music_phrase_gate(
+            beat_confidence=0.0, phrase_confidence=0.0, has_authorized_music=has_authorized_music,
+        )
+        return {**gate, "bpm": 0.0, "beat_zero_sec": 0.0, "beat_confidence": 0.0}
+
+    flux = [max(0.0, env[i] - env[i - 1]) for i in range(1, len(env))]
+    mean_f = sum(flux) / len(flux)
+    centered = [x - mean_f for x in flux]
+    energy = sum(x * x for x in centered)
+    if energy <= 1e-10:
+        gate = evaluate_music_phrase_gate(
+            beat_confidence=0.0, phrase_confidence=0.0, has_authorized_music=has_authorized_music,
+        )
+        return {**gate, "bpm": 0.0, "beat_zero_sec": 0.0, "beat_confidence": 0.0}
+
+    # 70..180 BPM 对应周期 0.333s..0.857s
+    min_lag = max(5, int((60.0 / 180.0) * 1000.0 / hop_ms))
+    max_lag = min(len(centered) // 3, int((60.0 / 70.0) * 1000.0 / hop_ms))
+    best_lag = min_lag
+    best_r = 0.0
+    for lag in range(min_lag, max(min_lag + 1, max_lag + 1)):
+        num = sum(centered[i] * centered[i + lag] for i in range(len(centered) - lag))
+        den = math.sqrt(
+            sum(centered[i] ** 2 for i in range(len(centered) - lag))
+            * sum(centered[i + lag] ** 2 for i in range(len(centered) - lag))
+        )
+        r = (num / den) if den > 1e-10 else 0.0
+        if r > best_r:
+            best_r = r
+            best_lag = lag
+
+    beat_sec = (best_lag * hop_ms) / 1000.0
+    bpm = round(60.0 / beat_sec, 2) if beat_sec > 0 else 0.0
+    # 寻找 [0, best_lag) 内最强的非零首拍相位
+    best_phase = 0
+    best_phase_sum = -1.0
+    for phase in range(best_lag):
+        s = sum(flux[pos] for pos in range(phase, len(flux), best_lag))
+        if s > best_phase_sum:
+            best_phase_sum = s
+            best_phase = phase
+    beat_zero_sec = round(((best_phase + 1) * hop_ms) / 1000.0, 4)
+    beat_conf = round(max(0.0, min(1.0, best_r)), 4)
+    # 4 拍一小节的乐句周期检验
+    bar_lag = best_lag * 4
+    phrase_conf = 0.0
+    if bar_lag < len(centered) - 4:
+        num_b = sum(centered[i] * centered[i + bar_lag] for i in range(len(centered) - bar_lag))
+        den_b = math.sqrt(
+            sum(centered[i] ** 2 for i in range(len(centered) - bar_lag))
+            * sum(centered[i + bar_lag] ** 2 for i in range(len(centered) - bar_lag))
+        )
+        phrase_conf = round(max(0.0, min(1.0, (num_b / den_b) if den_b > 1e-10 else 0.0)), 4)
+
+    gate = evaluate_music_phrase_gate(
+        beat_confidence=beat_conf,
+        phrase_confidence=phrase_conf,
+        has_authorized_music=has_authorized_music,
+    )
+    return {
+        **gate,
+        "bpm": bpm,
+        "beat_zero_sec": beat_zero_sec,
+        "beat_confidence": beat_conf,
+        "phrase_confidence": phrase_conf,
+    }
