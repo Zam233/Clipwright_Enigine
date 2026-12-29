@@ -40,6 +40,7 @@ from clipwright.tool.effects import (
 # 本地 tool/quality.py、tool/material.py 真实实现，替代远程 stubs 占位版。
 from clipwright.tool.frame_context_tool import FrameContextSampleTool
 from clipwright.tool.frame_validator import FrameValidatorTool
+from clipwright.tool.timeline_grid import VideoTimelineGridTool
 from clipwright.tool.material_query import (
     CandidateQueryTool, CandidateRerankTool, MaterialDedupeTool,
 )
@@ -150,6 +151,7 @@ def register_builtin_tools() -> None:
         BPMDetectTool(),
         # ── 视觉 ──
         FrameContextSampleTool(),
+        VideoTimelineGridTool(),
         SceneDetectTool(),
         SemanticMatchTool(),
         ReadImageTool(),
@@ -261,6 +263,7 @@ __all__ = [
     "BPMDetectTool",
     # Vision
     "FrameContextSampleTool",
+    "VideoTimelineGridTool",
     "SceneDetectTool",
     "SemanticMatchTool",
     "ReadImageTool",
