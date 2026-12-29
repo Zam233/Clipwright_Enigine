@@ -104,3 +104,10 @@ EDIT_WHOLE_FILM_PLAN_SYSTEM = (
     "- 只能从已解析的 window_id / shot_ref 中选择，严禁编造路径或时间戳；\n"
     "- 明确写出跨镜对白与 J/L-cut 意图，不得为卡拍截断半句对白或移动锁定段。"
 )
+
+TIMELINE_GRID_AGENT_GUIDE = (
+    "需要全局把握长视频或复核成片结构时，优先调用 `video_timeline_grid`：\n"
+    "1. 粗览阶段：不传 interval_sec（默认 4×4 自适应间隔）一次看清全片叙事弧线与黑场/转场；\n"
+    "2. 放大阶段：对目标区间传入 start_sec/end_sec 与较小 interval_sec（1-3s）精准定位切点；\n"
+    "3. 引用结论时务必绑定清单中的格号(#01..)与精确 timestamp_sec，严禁猜测时间戳。"
+)
