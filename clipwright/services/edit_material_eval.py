@@ -418,7 +418,7 @@ def generate_color_segment_video(
         expr = f"if(between(t,{t_start:.4f},{t_end:.4f}),0.8*sin(2*PI*1000*t),0)"
         inputs.extend([
             "-f", "lavfi",
-            "-i", f"aevalsrc={expr}:s=48000:d={total_sec:.3f}",
+            "-i", f"aevalsrc='{expr}':s=48000:d={total_sec:.3f}",
         ])
     else:
         inputs.extend([
