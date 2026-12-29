@@ -26,8 +26,8 @@ CONTROL_KEYS: frozenset[str] = frozenset({
 #: 各阶段输出里可以进黑板的业务键（白名单，防止 Agent 私货污染下游）
 MERGE_KEYS: dict[str, tuple[str, ...]] = {
     "structure": ("script_skeleton", "scenes"),
-    "material": ("candidate_clips", "material_notes"),
-    "edit": ("edit_notes",),
+    "material": ("candidate_clips", "material_notes", "material_gaps"),
+    "edit": ("edit_notes", "cut_decisions", "sound_intents", "edit_gaps"),
     "animation": ("animation_plan", "generated_mg_count"),
     "audio": ("audio_notes", "audio_timeline", "captions"),
     "quality": ("issues", "redo_agent"),
@@ -346,14 +346,27 @@ def merge(stage: str, payload: dict[str, Any], *, task_id: str,
                 value = value.model_dump()
         data[key] = value
 
+    prepared: dict[str, Any] = {}
     for key, value in data.items():
+        if bb._size_of(value) > bb.MAX_BLACKBOARD_BYTES and not (  # noqa: SLF001
+            isinstance(value, dict) and str(value.get("path") or "").strip()
+        ):
+            spilled = _spill_payload(task_id, key, value)
+            if spilled is not None:
+                value = spilled
+        prepared[key] = value
+
+    if prepared:
         try:
-            bb.put(task_id, key, value, by=stage)
-            written.append(key)
+            ok, cur_rev, w_keys = bb.commit(
+                task_id, prepared, by=stage, expect_revision=expect_revision,
+            )
+            if not ok:
+                return [], [f"board_conflict: 期望 r{int(expect_revision or 0)}，当前 r{cur_rev}"]
+            written.extend(w_keys)
         except bb.BlackboardError as exc:
-            # 合并失败要可见，但不能让整个阶段失败（产物已经跑出来了）
-            logger.warning("黑板书合并被拒绝 %s.%s: %s", task_id, key, exc)
-            errors.append(f"{key}: {exc}")
+            logger.warning("黑板书批量合并被拒绝 %s（by=%s）: %s", task_id, stage, exc)
+            errors.append(f"batch: {exc}")
 
     timeline = payload.get("timeline")
     timeline_dict = _as_timeline_dict(timeline) if timeline else None
@@ -427,6 +440,44 @@ def merge(stage: str, payload: dict[str, Any], *, task_id: str,
             errors.append(f"timeline: {exc}")
 
     return written, errors
+
+
+def _spill_payload(task_id: str, key: str, value: Any) -> dict[str, Any] | None:
+    """将超出黑板上限的大证据/候选对象落盘到任务工件缓存，返回带摘要的文件指针。"""
+    import hashlib
+    import json
+    import os
+    import tempfile
+    import uuid
+
+    try:
+        cache_dir = _task_cache_dir(task_id)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        art_id = f"{key}_{uuid.uuid4().hex[:8]}"
+        target = cache_dir / f"{art_id}.json"
+        fd, tmp = tempfile.mkstemp(dir=str(cache_dir), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp, str(target))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return {
+            "artifact": art_id,
+            "path": str(target),
+            "sha256": digest,
+            "bytes": len(raw),
+            "count": len(value) if isinstance(value, (list, dict)) else 1,
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("黑板大对象落盘失败 %s.%s: %s", task_id, key, exc)
+        return None
 
 
 def _task_cache_dir(task_id: str) -> "Path":
