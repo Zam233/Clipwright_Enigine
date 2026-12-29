@@ -265,6 +265,10 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     _flow_keys = (
         "script_skeleton",
         "candidate_clips",
+        "material_gaps",
+        "cut_decisions",
+        "sound_intents",
+        "edit_gaps",
         "scenes",
         "timeline",
         "audio_timeline",
@@ -413,6 +417,7 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
     if stage == "material":
         from clipwright.schema.agent import MaterialInput
 
+        _scope_policy = data.get("scope_policy") or extra.get("scope_policy")
         return MaterialInput(
             context=ctx,
             script_skeleton=data.get("script_skeleton", {}) or {},
@@ -421,6 +426,7 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             creative_brief=brief,
             production_plan=plan,
             image_assets=_image_assets,
+            scope_policy=dict(_scope_policy) if isinstance(_scope_policy, dict) else None,
         )
 
     if stage == "edit":
@@ -428,6 +434,9 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
 
         _audio_tl_raw = data.get("audio_timeline")
         _captions_raw = data.get("captions")
+        _scope_policy = data.get("scope_policy") or extra.get("scope_policy")
+        _locks = data.get("locks") or extra.get("locks") or {}
+        _mat_gaps = data.get("material_gaps") or []
         return EditInput(
             context=ctx,
             script_skeleton=data.get("script_skeleton", {}) or {},
@@ -440,6 +449,11 @@ def assemble(stage: str, *, task: Any, board: dict[str, Any],
             creative_blueprint=creative_bp if isinstance(creative_bp, dict) else None,
             production_plan=plan,
             image_assets=_image_assets,
+            material_gaps=[g for g in _mat_gaps if isinstance(g, dict)]
+            if isinstance(_mat_gaps, list)
+            else [],
+            scope_policy=dict(_scope_policy) if isinstance(_scope_policy, dict) else None,
+            locks=dict(_locks) if isinstance(_locks, dict) else {},
         )
 
     if stage == "animation":
