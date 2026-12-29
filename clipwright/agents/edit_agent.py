@@ -1038,18 +1038,36 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             scene_concurrency = max(1, int(getattr(settings, "material_concurrency", 6)))
             scene_sem = asyncio.Semaphore(scene_concurrency)
             _pure_skeleton = _pure_intent or (_audio_first and not _has_visual_material)
-            # M1-06 / M3-02：全片视角稀缺分配 + 生成一份不可变 CutDecision 供预取与执行共用
+            # M1-06 / M3-01 / M3-02：全片导演规划（按 edit_planning_mode=off|shadow|on 分流）+ 稀缺分配 + 不可变 CutDecision
             from clipwright.services.edit_planner import (
                 allocate_film_candidates,
                 build_scene_cut_decisions,
                 build_sound_intents,
                 order_scene_candidates,
+                plan_whole_film_with_llm,
                 snap_cut_time_preserving_speech,
+            )
+
+            planning_mode = str(
+                (context.extra_params or {}).get("edit_planning_mode")
+                or getattr(settings, "edit_planning_mode", "off")
+                or "off"
+            ).strip().lower()
+            if planning_mode not in ("off", "shadow", "on"):
+                planning_mode = "off"
+            _local_only = bool(
+                (getattr(input_data, "scope_policy", None) or {}).get("local_only")
+                or (context.extra_params or {}).get("local_only")
+            )
+            _audio_strategy = str(
+                (context.extra_params or {}).get("audio_strategy")
+                or ("use_uploaded_dub" if (context.extra_params or {}).get("uploaded_audio_path") else "use_original_speech")
             )
 
             film_allocations: dict[int, dict[str, Any]] = {}
             edit_gaps_models: list[Any] = []
             decisions_by_scene: dict[int, list[Any]] = {}
+            llm_film_plan: dict[str, Any] = {"used_llm": False, "j_l_cuts": {}}
             if not _pure_skeleton:
                 _cands_by_scene: dict[int, list[dict[str, Any]]] = {}
                 for _si, _sc in enumerate(scenes):
@@ -1063,6 +1081,58 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                             _pool.extend(_c.get("suggested_assets") or [])
                             _extra_refs.extend(str(r) for r in (_c.get("material_refs") or []) if r)
                     _cands_by_scene[_si] = order_scene_candidates(_sc, _pool, extra_refs=_extra_refs)
+
+                if planning_mode in ("on", "shadow") and not _local_only and getattr(self, "_llm", None) is not None:
+                    llm_film_plan = await plan_whole_film_with_llm(
+                        scenes,
+                        _cands_by_scene,
+                        audio_strategy=_audio_strategy,
+                        llm=self._llm,
+                        local_only=_local_only,
+                    )
+                    if planning_mode == "on" and llm_film_plan.get("used_llm"):
+                        for _si, _pref_id in (llm_film_plan.get("preferred_windows") or {}).items():
+                            _pool_i = _cands_by_scene.get(_si) or []
+                            _hit = next(
+                                (a for a in _pool_i if _pref_id in (a.get("window_id"), a.get("shot_ref"), a.get("asset_id"))),
+                                None,
+                            )
+                            if _hit is not None:
+                                _cands_by_scene[_si] = [_hit] + [a for a in _pool_i if a is not _hit]
+                        for _cb_i in (llm_film_plan.get("intentional_callbacks") or set()):
+                            if 0 <= _cb_i < len(scenes):
+                                scenes[_cb_i] = {**scenes[_cb_i], "intentional_callback": True}
+                        if llm_film_plan.get("chapter_notes"):
+                            notes.extend(f"全片规划：{n}" for n in llm_film_plan["chapter_notes"][:4])
+                    elif planning_mode == "shadow":
+                        notes.append(f"全片剪辑影子记录：mode=shadow used_llm={llm_film_plan.get('used_llm', False)}")
+                        _ws_root = str((context.extra_params or {}).get("workspace_root") or "").strip()
+                        if _ws_root:
+                            try:
+                                import json as _json
+                                from pathlib import Path as _Path
+
+                                _sp = _Path(_ws_root) / "reports" / "shadow-edit.json"
+                                _sp.parent.mkdir(parents=True, exist_ok=True)
+                                _sp.write_text(
+                                    _json.dumps(
+                                        {
+                                            "mode": "shadow",
+                                            "used_llm": bool(llm_film_plan.get("used_llm")),
+                                            "preferred_windows": llm_film_plan.get("preferred_windows") or {},
+                                            "intentional_callbacks": sorted(llm_film_plan.get("intentional_callbacks") or []),
+                                            "j_l_cuts": {
+                                                str(k): list(v) for k, v in (llm_film_plan.get("j_l_cuts") or {}).items()
+                                            },
+                                            "rejected_hallucinations": llm_film_plan.get("rejected_hallucinations") or [],
+                                        },
+                                        ensure_ascii=False,
+                                        indent=2,
+                                    ),
+                                    encoding="utf-8",
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
 
                 film_allocations, edit_gaps_models = allocate_film_candidates(
                     scenes, _cands_by_scene,
@@ -1703,13 +1773,17 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             final_decisions = [
                 _executed_by_id.get(d.decision_id, d) for d in all_cut_decisions
             ]
-            _audio_strategy = str(
-                context.extra_params.get("audio_strategy")
-                or ("use_uploaded_dub" if context.extra_params.get("uploaded_audio_path") else "use_original_speech")
-            )
+            _requested_offsets: dict[str, tuple[str, float]] = {}
+            if planning_mode == "on" and llm_film_plan.get("j_l_cuts"):
+                for _si, (_edge, _off) in (llm_film_plan.get("j_l_cuts") or {}).items():
+                    _s_decs = decisions_by_scene.get(_si) or []
+                    if _s_decs:
+                        _target_dec = _s_decs[-1] if _edge == "out" else _s_decs[0]
+                        _requested_offsets[_target_dec.decision_id] = (_edge, float(_off))
             sound_intents = build_sound_intents(
                 final_decisions,
                 audio_strategy=_audio_strategy,
+                requested_offsets_sec=_requested_offsets,
             )
             return EditOutput(
                 decision=AgentDecision.PASS,
