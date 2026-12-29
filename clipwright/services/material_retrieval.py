@@ -575,6 +575,8 @@ def fuse_and_deduplicate_candidates(
     channel_weight = {
         "explicit": 4.0,
         "project_shots": 2.0,
+        "project_visual_vec": 1.8,
+        "project_semantic": 1.6,
         "project_images": 1.4,
         "local_sources": 1.3,
         "external_sources": 1.0,
@@ -859,3 +861,374 @@ class GapBudgetTracker:
 
     def to_dict(self) -> dict[str, dict[str, int]]:
         return {k: dict(v) for k, v in self._counts.items()}
+
+
+# ── 向量多路召回（CLIP 视觉向量 + BGE 文本向量，离线安全降级） ────
+
+
+def recall_vector_channels(
+    need: MaterialNeed,
+    scene: dict[str, Any],
+    indexes: Sequence[ContentIndex],
+    *,
+    policy: MaterialScopePolicy | None = None,
+    max_hits: int = 8,
+    min_visual_score: float = 0.22,
+) -> dict[str, list[dict[str, Any]]]:
+    """从项目索引提取视觉向量（CLIP）与文本语义向量（BGE）两路候选，供 RRF 并行融合。
+
+    任一本地向量模型不可用或索引未携带向量时返回空列表，不抛异常、不触发外网下载。
+    """
+    eff_policy = policy or need.scope
+    query = " ".join(
+        part for part in (
+            " ".join(need.must_show),
+            str(scene.get("title") or ""),
+            str(scene.get("description") or ""),
+        )
+        if part.strip()
+    ).strip()
+    out: dict[str, list[dict[str, Any]]] = {"project_visual_vec": [], "project_semantic": []}
+    if not query or not indexes:
+        return out
+
+    # 1) 视觉向量通道（CLIP/SigLIP）
+    try:
+        from clipwright.services import content_semantic as sem
+
+        have_vis: list[tuple[ContentIndex, Any]] = []
+        for idx in indexes:
+            for shot in getattr(idx, "shots", []) or []:
+                if (getattr(shot, "embeddings", None) or {}).get(sem.VISUAL_MODALITY):
+                    have_vis.append((idx, shot))
+        if have_vis:
+            scores = sem.semantic_scores(query, [s for _, s in have_vis]) or {}
+            ranked_vis: list[tuple[float, ContentIndex, Any]] = []
+            for pos, score in scores.items():
+                if float(score) >= min_visual_score and 0 <= int(pos) < len(have_vis):
+                    idx_obj, shot_obj = have_vis[int(pos)]
+                    ranked_vis.append((float(score), idx_obj, shot_obj))
+            ranked_vis.sort(key=lambda r: (-r[0], str(r[1].sha256), int(r[2].index)))
+            for score, idx_obj, shot_obj in ranked_vis[:max_hits]:
+                t0 = seconds_to_ticks(max(0.0, float(shot_obj.t0)))
+                t1 = seconds_to_ticks(max(float(shot_obj.t0), float(shot_obj.t1)))
+                if t1 <= t0:
+                    continue
+                src_dur = seconds_to_ticks(float(idx_obj.duration_sec or 0.0)) if idx_obj.duration_sec else 0
+                win = SourceWindow(
+                    project_id=eff_policy.project_id or str((idx_obj.sources or {}).get("project_id") or ""),
+                    asset_id=str(idx_obj.asset_id or idx_obj.sha256[:12]),
+                    content_digest=str(idx_obj.sha256).lower(),
+                    index_version=int(idx_obj.index_version),
+                    shot_ref=format_shot_ref(idx_obj.sha256, shot_obj.index),
+                    local_path=str(getattr(idx_obj, "asset_path", "") or ""),
+                    in_ticks=t0,
+                    out_ticks=t1,
+                    head_handle_ticks=t0,
+                    tail_handle_ticks=max(0, src_dur - t1) if src_dur else 0,
+                    source_duration_ticks=src_dur,
+                    fps=float(idx_obj.fps or 30.0) if (idx_obj.fps or 0) > 0 else 30.0,
+                )
+                ev = _extract_shot_evidence(shot_obj, win) + [
+                    CandidateEvidence(
+                        kind="visual",
+                        t0_ticks=t0,
+                        t1_ticks=t1,
+                        confidence=min(1.0, max(0.0, score)),
+                        source="visual_vector",
+                        summary=f"clip_sim={score:.3f}",
+                    ).model_dump(mode="json")
+                ]
+                out["project_visual_vec"].append(
+                    _build_window_candidate_dict(
+                        need=need,
+                        window=win,
+                        title=idx_obj.filename or win.shot_ref,
+                        tags=list(shot_obj.visual.tags or []),
+                        description=shot_obj.visual.description or "",
+                        source_name="project_visual_vec",
+                        channel="project_visual_vec",
+                        raw_score=score,
+                        evidence=ev,
+                        verification="unverified",
+                        explicit_locked=False,
+                    )
+                )
+    except Exception:  # noqa: BLE001 — 本地视觉向量不可用时静默降级
+        pass
+
+    # 2) 文本语义向量通道（content_query.search_shots）
+    try:
+        from clipwright.services import content_query as cq
+
+        hits = cq.search_shots(
+            list(indexes),
+            query,
+            top_k=max_hits,
+            use_embeddings=True,
+            use_visual=False,
+        )
+        for hit in hits or []:
+            sha_prefix = str(hit.get("sha256") or "")
+            shot_idx = int(hit.get("shot_index", -1))
+            idx_obj = next((x for x in indexes if str(x.sha256).startswith(sha_prefix)), None)
+            if idx_obj is None:
+                continue
+            shot_obj = next((s for s in idx_obj.shots if int(s.index) == shot_idx), None)
+            if shot_obj is None:
+                continue
+            t0 = seconds_to_ticks(max(0.0, float(shot_obj.t0)))
+            t1 = seconds_to_ticks(max(float(shot_obj.t0), float(shot_obj.t1)))
+            if t1 <= t0:
+                continue
+            src_dur = seconds_to_ticks(float(idx_obj.duration_sec or 0.0)) if idx_obj.duration_sec else 0
+            win = SourceWindow(
+                project_id=eff_policy.project_id or str((idx_obj.sources or {}).get("project_id") or ""),
+                asset_id=str(idx_obj.asset_id or idx_obj.sha256[:12]),
+                content_digest=str(idx_obj.sha256).lower(),
+                index_version=int(idx_obj.index_version),
+                shot_ref=format_shot_ref(idx_obj.sha256, shot_obj.index),
+                local_path=str(getattr(idx_obj, "asset_path", "") or ""),
+                in_ticks=t0,
+                out_ticks=t1,
+                head_handle_ticks=t0,
+                tail_handle_ticks=max(0, src_dur - t1) if src_dur else 0,
+                source_duration_ticks=src_dur,
+                fps=float(idx_obj.fps or 30.0) if (idx_obj.fps or 0) > 0 else 30.0,
+            )
+            ev = _extract_shot_evidence(shot_obj, win)
+            out["project_semantic"].append(
+                _build_window_candidate_dict(
+                    need=need,
+                    window=win,
+                    title=idx_obj.filename or win.shot_ref,
+                    tags=list(shot_obj.visual.tags or []),
+                    description=shot_obj.visual.description or shot_obj.speech.text or "",
+                    source_name="project_semantic",
+                    channel="project_semantic",
+                    raw_score=float(hit.get("score") or 0.0),
+                    evidence=ev,
+                    verification="unverified",
+                    explicit_locked=False,
+                )
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+    return out
+
+
+# ── LLM 全片需求拆解（M2-01）与多帧时序复验（M2-03） ──────────────
+
+
+async def extract_material_needs_with_llm(
+    scenes: Sequence[dict[str, Any]],
+    *,
+    project_indexes: Sequence[ContentIndex] = (),
+    scope_policy: MaterialScopePolicy | None = None,
+    creative_brief: dict[str, Any] | None = None,
+    llm: Any = None,
+) -> tuple[list[MaterialNeed], dict[str, Any]]:
+    """通读全片脚本与全库素材总览，用 LLM 细化每场语义角色、必现动作与排除项。
+
+    仅本地模式或 LLM 不可用时无缝回退确定性基线，返回 ``(needs, meta)``。
+    """
+    baseline = extract_material_needs(
+        scenes,
+        scope_policy=scope_policy,
+        creative_brief=creative_brief,
+    )
+    eff_policy = scope_policy or build_scope_policy(creative_brief=creative_brief)
+    if eff_policy.local_only or llm is None or not baseline:
+        return baseline, {"used_llm": False, "reason": "local_only_or_no_llm"}
+
+    try:
+        from clipwright.prompts import MATERIAL_NEED_EXTRACTION_SYSTEM
+        from clipwright.services.content_query import assets_overview
+
+        overview = assets_overview(list(project_indexes))[:20] if project_indexes else []
+        compact_scenes = [
+            {
+                "scene_id": n.scene_ids[0] if n.scene_ids else f"scene_{idx}",
+                "title": str((scenes[idx] or {}).get("title") or "")[:80],
+                "description": str((scenes[idx] or {}).get("description") or "")[:180],
+                "voiceover": str((scenes[idx] or {}).get("voiceover_script") or "")[:180],
+                "baseline_role": n.role,
+            }
+            for idx, n in enumerate(baseline)
+        ]
+        user_prompt = json.dumps(
+            {
+                "brief": creative_brief or {},
+                "assets_overview": overview,
+                "scenes": compact_scenes,
+            },
+            ensure_ascii=False,
+        )
+        raw = await llm.ask(
+            prompt=user_prompt,
+            system_prompt=MATERIAL_NEED_EXTRACTION_SYSTEM,
+        )
+        text = str(raw or "").strip()
+        start = text.find("[")
+        end = text.rfind("]")
+        if start < 0 or end <= start:
+            # 允许返回 {"needs": [...]} 对象包裹
+            o_start = text.find("{")
+            o_end = text.rfind("}")
+            if o_start >= 0 and o_end > o_start:
+                parsed_obj = json.loads(text[o_start: o_end + 1])
+                parsed = parsed_obj.get("needs") if isinstance(parsed_obj, dict) else None
+            else:
+                parsed = None
+        else:
+            parsed = json.loads(text[start: end + 1])
+
+        if not isinstance(parsed, list):
+            return baseline, {"used_llm": False, "reason": "invalid_json_shape"}
+
+        by_sid = {n.scene_ids[0]: n for n in baseline if n.scene_ids}
+        applied = 0
+        for row in parsed:
+            if not isinstance(row, dict):
+                continue
+            sid = str(row.get("scene_id") or "").strip()
+            if sid not in by_sid:
+                continue  # 拒绝模型编造的 scene_id
+            need = by_sid[sid]
+            role = str(row.get("role") or "").strip().lower()
+            updates: dict[str, Any] = {}
+            if role in ("proof", "demo", "reaction", "ambient", "illustration"):
+                updates["role"] = role
+            if isinstance(row.get("must_show"), list):
+                ms = [str(x).strip() for x in row["must_show"] if str(x).strip()][:8]
+                if ms:
+                    updates["must_show"] = list(dict.fromkeys(ms + need.must_show))[:8]
+            if isinstance(row.get("exclusions"), list):
+                ex = [str(x).strip() for x in row["exclusions"] if str(x).strip()][:8]
+                if ex:
+                    updates["exclusions"] = list(dict.fromkeys(need.exclusions + ex))[:8]
+            if updates:
+                by_sid[sid] = need.model_copy(update=updates)
+                applied += 1
+
+        merged = [by_sid.get(n.scene_ids[0], n) if n.scene_ids else n for n in baseline]
+        return merged, {"used_llm": True, "refined_scenes": applied}
+    except Exception as exc:  # noqa: BLE001 — 模型失败透明回退规则基线
+        return baseline, {"used_llm": False, "reason": f"{type(exc).__name__}: {str(exc)[:100]}"}
+
+
+def sample_window_keyframes(
+    candidate: dict[str, Any],
+    output_dir: str | Path,
+    *,
+    frame_count: int = 3,
+) -> list[str]:
+    """在候选窗口前、中、后均匀抽取关键帧（仅对真实本地视频，最多 3 帧）。"""
+    import subprocess
+
+    local_path = str(candidate.get("local_path") or "").strip()
+    if not local_path or not Path(local_path).is_file():
+        return []
+    if str(candidate.get("type") or "").lower() == "image":
+        return [local_path]
+
+    in_s = max(0.0, float(candidate.get("source_in_sec") or 0.0))
+    out_s = float(candidate.get("source_out_sec") or 0.0)
+    if out_s <= in_s:
+        out_s = in_s + max(0.5, float(candidate.get("duration_sec") or 2.0))
+    dur = max(0.2, out_s - in_s)
+    n = max(1, min(5, int(frame_count)))
+    # 前 15% / 中 50% / 后 85%
+    fracs = [0.5] if n == 1 else [0.15 + 0.70 * i / (n - 1) for i in range(n)]
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    stem = str(candidate.get("window_id") or candidate.get("asset_id") or "win")[:16]
+    paths: list[str] = []
+    for idx, frac in enumerate(fracs):
+        ts = in_s + dur * frac
+        dst = out_root / f"{stem}_f{idx}.jpg"
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{ts:.3f}", "-i", local_path,
+                    "-frames:v", "1", "-q:v", "5", str(dst),
+                ],
+                check=True,
+                timeout=15,
+            )
+            if dst.is_file():
+                paths.append(str(dst))
+        except Exception:  # noqa: BLE001
+            continue
+    return paths
+
+
+async def verify_candidate_temporal_frames(
+    candidate: dict[str, Any],
+    need: MaterialNeed,
+    *,
+    llm: Any = None,
+    local_only: bool = False,
+    frame_paths: Sequence[str] = (),
+) -> tuple[VerificationStatus, float | None, str]:
+    """用多帧时序提示词核验候选窗口动作状态（M2-03）。
+
+    仅本地模式或无可用视觉模型时返回 ``("unverified", None, reason)``，绝不伪造 0.5。
+    """
+    if local_only:
+        return "unverified", None, "skipped_local_only"
+    if llm is None:
+        return "unverified", None, "verifier_unavailable"
+
+    try:
+        from clipwright.prompts import MATERIAL_TEMPORAL_VERIFY_SYSTEM
+
+        prompt = json.dumps(
+            {
+                "role": need.role,
+                "must_show": need.must_show,
+                "exclusions": need.exclusions,
+                "window_sec": [
+                    candidate.get("source_in_sec", 0.0),
+                    candidate.get("source_out_sec", candidate.get("duration_sec", 0.0)),
+                ],
+                "frame_count": len(frame_paths),
+                "existing_evidence": (candidate.get("evidence") or [])[:4],
+            },
+            ensure_ascii=False,
+        )
+        if frame_paths and hasattr(llm, "ask_vision"):
+            raw = await llm.ask_vision(
+                prompt=prompt,
+                images=list(frame_paths),
+                system_prompt=MATERIAL_TEMPORAL_VERIFY_SYSTEM,
+            )
+        else:
+            raw = await llm.ask(
+                prompt=prompt,
+                system_prompt=MATERIAL_TEMPORAL_VERIFY_SYSTEM,
+            )
+        text = str(raw or "").strip()
+        s = text.find("{")
+        e = text.rfind("}")
+        if s < 0 or e <= s:
+            return "unverified", None, "unparseable_verifier_output"
+        obj = json.loads(text[s: e + 1])
+        status = str(obj.get("status") or obj.get("verification") or "unverified").strip().lower()
+        if status not in ("verified", "unverified", "rejected", "unavailable"):
+            status = "unverified"
+        raw_conf = obj.get("confidence")
+        conf: float | None = None
+        if isinstance(raw_conf, (int, float)):
+            conf = round(min(1.0, max(0.0, float(raw_conf))), 4)
+        summary = str(obj.get("summary") or obj.get("reason") or "")[:160]
+        # MAT-03 硬不变量：实证角色必须看真实画面（有帧图），纯文本不得晋升 verified
+        if need.role == "proof" and status == "verified" and not frame_paths:
+            status = "unverified"
+            summary = f"{summary} (no_frames_checked)".strip()
+        return status, conf, summary  # type: ignore[return-value]
+    except Exception as exc:  # noqa: BLE001
+        return "unverified", None, f"verifier_error:{type(exc).__name__}"
