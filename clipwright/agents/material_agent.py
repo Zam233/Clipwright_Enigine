@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 from clipwright.agents.base import BaseAgent
