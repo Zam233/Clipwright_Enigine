@@ -877,7 +877,16 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             from clipwright.services.material_retrieval import (
                 build_scope_policy,
                 extract_material_needs,
+                extract_material_needs_with_llm,
             )
+
+            retrieval_mode = str(
+                (context.extra_params or {}).get("material_retrieval_mode")
+                or getattr(settings, "material_retrieval_mode", "off")
+                or "off"
+            ).strip().lower()
+            if retrieval_mode not in ("off", "shadow", "on"):
+                retrieval_mode = "off"
 
             scope_policy = build_scope_policy(
                 getattr(input_data, "scope_policy", None),
@@ -949,11 +958,21 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 else bool(plugin_config.get("enable_visual_llm", _llm_configured()))
             )
             vision_frame_count = int(plugin_config.get("visual_llm_frame_count", 3))
-            scene_needs = extract_material_needs(
-                scenes,
-                scope_policy=scope_policy,
-                creative_brief=input_data.creative_brief,
-            )
+            llm_needs_meta: dict[str, Any] = {"used_llm": False, "mode": retrieval_mode}
+            if retrieval_mode in ("on", "shadow") and _llm_configured() and not scope_policy.local_only:
+                scene_needs, llm_needs_meta = await extract_material_needs_with_llm(
+                    scenes,
+                    project_indexes=project_indexes,
+                    scope_policy=scope_policy,
+                    creative_brief=input_data.creative_brief,
+                    llm=getattr(self, "_llm", None),
+                )
+            else:
+                scene_needs = extract_material_needs(
+                    scenes,
+                    scope_policy=scope_policy,
+                    creative_brief=input_data.creative_brief,
+                )
 
             candidate_clips = []
 
@@ -1010,6 +1029,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                         project_indexes=project_indexes,
                         scene_need=scene_needs[i] if i < len(scene_needs) else None,
                         index_version=_IDX_VER,
+                        retrieval_mode=retrieval_mode,
                     )
 
             results = await asyncio.gather(
@@ -1168,6 +1188,31 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                     "MaterialAgent: %d/%d 个场景无匹配素材 → 文字/纯色占位（已登记降级）",
                     len(placeholders), len(candidate_clips),
                 )
+                if retrieval_mode == "shadow":
+                    notes.append(
+                        f"素材检索影子记录：mode=shadow llm_needs={llm_needs_meta.get('used_llm', False)}"
+                    )
+                    _ws_root = str((context.extra_params or {}).get("workspace_root") or "").strip()
+                    if _ws_root:
+                        try:
+                            _shadow_path = Path(_ws_root) / "reports" / "shadow-material.json"
+                            _shadow_path.parent.mkdir(parents=True, exist_ok=True)
+                            _shadow_path.write_text(
+                                json.dumps(
+                                    {
+                                        "mode": "shadow",
+                                        "llm_needs_meta": llm_needs_meta,
+                                        "scene_count": len(scenes),
+                                        "gap_count": len(material_gaps),
+                                        "needs": [n.model_dump(mode="json") for n in scene_needs],
+                                    },
+                                    ensure_ascii=False,
+                                    indent=2,
+                                ),
+                                encoding="utf-8",
+                            )
+                        except Exception:  # noqa: BLE001 — 影子落盘失败不影响主流程
+                            pass
                 self._save_checkpoint(input_data, context, candidate_clips)
                 return MaterialOutput(
                     decision=AgentDecision.PASS,
@@ -1189,6 +1234,31 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                     "scope": "stage:material",
                     "impact": "候选只有远程 URL、没有本地文件，edit 无法裁剪真实素材",
                 })
+            if retrieval_mode == "shadow":
+                notes.append(
+                    f"素材检索影子记录：mode=shadow llm_needs={llm_needs_meta.get('used_llm', False)}"
+                )
+                _ws_root = str((context.extra_params or {}).get("workspace_root") or "").strip()
+                if _ws_root:
+                    try:
+                        _shadow_path = Path(_ws_root) / "reports" / "shadow-material.json"
+                        _shadow_path.parent.mkdir(parents=True, exist_ok=True)
+                        _shadow_path.write_text(
+                            json.dumps(
+                                {
+                                    "mode": "shadow",
+                                    "llm_needs_meta": llm_needs_meta,
+                                    "scene_count": len(scenes),
+                                    "gap_count": len(material_gaps),
+                                    "needs": [n.model_dump(mode="json") for n in scene_needs],
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                    except Exception:  # noqa: BLE001 — 影子落盘失败不影响主流程
+                        pass
             self._save_checkpoint(input_data, context, candidate_clips)
             return MaterialOutput(
                 decision=AgentDecision.PASS,
@@ -1370,14 +1440,19 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
         project_indexes: list[Any] | None = None,
         scene_need: Any = None,
         index_version: int = 0,
+        retrieval_mode: str = "off",
     ) -> dict[str, Any]:
-        """处理单个场景：项目索引优先 + 外部搜索（按权限）→ 校验 → 统一排名。"""
+        """处理单个场景：项目索引优先 + 向量/外部搜索（按权限）→ 时序复验 → 统一排名。"""
         from clipwright.services.material_retrieval import (
+            DEFAULT_RETRIEVAL_BUDGET,
             extract_material_needs,
             fuse_and_deduplicate_candidates,
             recall_from_image_assets,
             recall_from_project_indexes,
+            recall_vector_channels,
+            sample_window_keyframes,
             verify_and_rank_candidates,
+            verify_candidate_temporal_frames,
         )
 
         scene_title = scene.get("title", "")
@@ -1726,16 +1801,64 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             else:
                 reselect_meta["triggered"] = False
 
-        # 合并项目镜头/工作区图片与外部源候选（项目优先、同文件不同窗口保留、统一重赋 1-based rank）
-        if proj_cands or img_cands:
+        # 合并项目镜头/向量/工作区图片与外部源候选（项目优先、同文件不同窗口保留、统一重赋 1-based rank）
+        if proj_cands or img_cands or (project_indexes and retrieval_mode in ("on", "shadow")):
             explicit_hits = [c for c in proj_cands if c.get("channel") == "explicit"]
             shot_hits = [c for c in proj_cands if c.get("channel") != "explicit"]
+            vec_channels = (
+                recall_vector_channels(need, scene, project_indexes, policy=scope_policy)
+                if project_indexes
+                else {"project_visual_vec": [], "project_semantic": []}
+            )
             fused_local = fuse_and_deduplicate_candidates({
                 "explicit": explicit_hits,
                 "project_shots": shot_hits,
+                "project_visual_vec": vec_channels.get("project_visual_vec") or [],
+                "project_semantic": vec_channels.get("project_semantic") or [],
                 "project_images": img_cands,
                 "external_sources": suggested,
             })
+            # mode=="on" 且允许视觉复验时，对最靠前的未核实本地视频窗口执行有界多帧时序复验
+            if (
+                retrieval_mode == "on"
+                and use_vision_llm
+                and not local_only
+                and getattr(self, "_llm", None) is not None
+            ):
+                _ws_root = str((getattr(input_data.context, "extra_params", None) or {}).get("workspace_root") or "")
+                _frame_dir = Path(_ws_root) / "cache" / "temporal_frames" if _ws_root else None
+                _checked_n = 0
+                _cap_n = int(DEFAULT_RETRIEVAL_BUDGET["max_vision_windows"])
+                for cand in fused_local:
+                    if _checked_n >= _cap_n:
+                        break
+                    if cand.get("verification") == "verified" or cand.get("type") == "image":
+                        continue
+                    lp = str(cand.get("local_path") or "").strip()
+                    if not lp or not Path(lp).is_file():
+                        continue
+                    _checked_n += 1
+                    frames = (
+                        sample_window_keyframes(cand, _frame_dir, frame_count=vision_frame_count)
+                        if _frame_dir is not None
+                        else []
+                    )
+                    v_status, v_conf, v_sum = await verify_candidate_temporal_frames(
+                        cand, need, llm=self._llm, local_only=local_only, frame_paths=frames,
+                    )
+                    cand["verification"] = v_status
+                    if v_sum:
+                        ev_list = list(cand.get("evidence") or [])
+                        ev_list.append({
+                            "kind": "visual" if v_status == "verified" else "inferred",
+                            "t0_ticks": int(cand.get("source_in_ticks") or 0),
+                            "t1_ticks": int(cand.get("source_out_ticks") or 0),
+                            "confidence": v_conf,
+                            "source": "temporal_vlm",
+                            "summary": v_sum,
+                        })
+                        cand["evidence"] = ev_list
+
             ranked_all, _excluded = verify_and_rank_candidates(
                 fused_local,
                 need,
@@ -1743,7 +1866,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 persona_style_keywords=persona_style_keywords,
                 local_only=local_only,
             )
-            if ranked_all:
+            if ranked_all and retrieval_mode != "shadow":
                 suggested = ranked_all[:5]
                 best_score = max(best_score, float(suggested[0].get("final_score") or 0.0))
 
