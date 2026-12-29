@@ -79,7 +79,32 @@ def annotate_mv_placement(
     if not pool:
         return None
     grid = build_grid(bits_per_second) if bits_per_second and bits_per_second > 0 else None
-    return annotate_scenes_with_placement(scenes, pool, grid=grid)
+    report = annotate_scenes_with_placement(scenes, pool, grid=grid)
+    # M1-04：按句落位显式写回 candidate_clips[].suggested_assets[]，
+    # 不依赖跨阶段共享可变的 scenes 内存对象。
+    by_scene_idx = {
+        int(c.get("scene_index")): c
+        for c in (candidate_clips or [])
+        if isinstance(c, dict) and c.get("scene_index") is not None
+    }
+    for idx, scene in enumerate(scenes or []):
+        placement = scene.get("placement")
+        refs = list(scene.get("material_refs") or [])
+        clip = by_scene_idx.get(idx)
+        if not clip or not placement:
+            continue
+        clip["placement"] = dict(placement)
+        if refs:
+            clip["material_refs"] = list(refs)
+        ref_set = set(refs)
+        for asset in clip.get("suggested_assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            aid = str(asset.get("asset_id") or asset.get("id") or "")
+            if aid and aid in ref_set:
+                asset["placement"] = dict(placement)
+                asset["placement_matched"] = True
+    return report
 
 
 # 文本相关性兜底：纯本地分词，零网络。拉丁词整词 + 单个 CJK 字符。
@@ -423,20 +448,54 @@ async def _validate_video_frame_inner(
     return _heuristic_title_match_score(title, tags, expected_text)
 
 
-def _search_cache_key(query: str, source_ids: list[str] | None) -> str:
-    raw = f"{query}:{json.dumps(source_ids or [], sort_keys=True)}"
-    return hashlib.md5(raw.encode()).hexdigest()
+def _search_cache_key(
+    query: str,
+    source_ids: list[str] | None,
+    *,
+    project_id: str = "",
+    policy_digest: str = "",
+    top_k: int = 5,
+    index_version: int = 0,
+    local_only: bool = False,
+) -> str:
+    raw = json.dumps(
+        {
+            "query": query,
+            "source_ids": sorted(source_ids) if source_ids is not None else None,
+            "project_id": project_id,
+            "policy_digest": policy_digest,
+            "top_k": int(top_k),
+            "index_version": int(index_version),
+            "local_only": bool(local_only),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 async def _search_with_cache(
     query: str,
     top_k: int = 5,
     source_ids: list[str] | None = None,
+    *,
+    project_id: str = "",
+    policy_digest: str = "",
+    index_version: int = 0,
+    local_only: bool = False,
 ) -> list[Any]:
-    """带缓存的素材搜索（B12: TTL + LRU 淘汰）。"""
+    """带策略隔离缓存的素材搜索（B12 + M1-03: TTL + LRU + 项目/策略键）。"""
     global _search_cache
     import time as _time
-    key = _search_cache_key(query, source_ids)
+    key = _search_cache_key(
+        query,
+        source_ids,
+        project_id=project_id,
+        policy_digest=policy_digest,
+        top_k=top_k,
+        index_version=index_version,
+        local_only=local_only,
+    )
     entry = _search_cache.get(key)
     if entry is not None:
         ts, data = entry
@@ -456,6 +515,7 @@ async def _search_with_cache(
                 query=query,
                 top_k_per_source=top_k,
                 source_ids=source_ids,
+                local_only=local_only,
             )
         except Exception as exc:  # noqa: BLE001 — 源失败是降级，不是阶段异常
             from clipwright.services.degradation import note_degradation
@@ -812,7 +872,26 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                     material_notes=["无场景，无法匹配素材"],
                 )
 
-            if not has_sources:
+            from clipwright.schema.content import INDEX_VERSION as _IDX_VER
+            from clipwright.services import content_query as _cq
+            from clipwright.services.material_retrieval import (
+                build_scope_policy,
+                extract_material_needs,
+            )
+
+            scope_policy = build_scope_policy(
+                getattr(input_data, "scope_policy", None),
+                context.extra_params,
+                input_data.creative_brief,
+            )
+            project_indexes = (
+                _cq.load_indexes(scope_policy.project_id or None, policy=scope_policy)
+                if (scope_policy.project_id or scope_policy.allowed_project_ids)
+                else []
+            )
+            has_images = bool(getattr(input_data, "image_assets", None))
+
+            if not has_sources and not project_indexes and not has_images:
                 logger.warning("MaterialAgent: 无注册素材源，将使用文字占位")
                 return MaterialOutput(
                     decision=AgentDecision.PASS,
@@ -831,12 +910,30 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                         "score": 0.0,
                         "note": "无注册素材源，将使用文字占位",
                     } for i, scene in enumerate(scenes)],
+                    material_gaps=[{
+                        "schema_version": 1,
+                        "need_id": f"need_scene_{i}",
+                        "scene_ids": [str(scene.get("scene_id") or f"scene_{i}")],
+                        "missing_action": str(scene.get("title") or ""),
+                        "reason": "source_unavailable",
+                        "stage": "material",
+                        "next_actions": ["upload_project_material", "enable_material_source"],
+                    } for i, scene in enumerate(scenes)],
                     material_notes=["无注册素材源，所有场景使用文字占位"],
                 )
 
-            source_ids = context.extra_params.get("material_source_ids", None)
-            if isinstance(source_ids, list) and len(source_ids) == 0:
-                source_ids = None
+            source_ids = scope_policy.allowed_source_ids
+            if not scope_policy.allow_external_sources:
+                # 仅项目或仅本地模式：如果用户没显式给源列表，仅允许本地源；若已给列表，再滤除远端源
+                local_ids = [
+                    s["id"] for s in MaterialRegistry.list()
+                    if MaterialRegistry.get(s["id"]) is not None
+                    and MaterialRegistry.is_local_source(MaterialRegistry.get(s["id"]))  # type: ignore[arg-type]
+                ]
+                if source_ids is None:
+                    source_ids = local_ids
+                else:
+                    source_ids = [sid for sid in source_ids if sid in set(local_ids)]
 
             # orientation 此前只有读取点。来源：显式 extra → brief.asset_ratio（9:16 竖屏）
             pref_orientation = orientation_from_brief(
@@ -844,10 +941,19 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             )
 
             # ── 视觉 LLM 分析开关 ──
-            # 显式插件配置优先；未显式配置时，LLM 已配置（含 Ollama base_url）则默认开启
+            # 显式插件配置优先；未显式配置时，LLM 已配置（含 Ollama base_url）则默认开启；
+            # 仅本地处理模式下严禁外发云端视觉/查询
             plugin_config = input_data.material_plugin_config or {}
-            use_vision_llm = bool(plugin_config.get("enable_visual_llm", _llm_configured()))
+            use_vision_llm = (
+                False if scope_policy.local_only
+                else bool(plugin_config.get("enable_visual_llm", _llm_configured()))
+            )
             vision_frame_count = int(plugin_config.get("visual_llm_frame_count", 3))
+            scene_needs = extract_material_needs(
+                scenes,
+                scope_policy=scope_policy,
+                creative_brief=input_data.creative_brief,
+            )
 
             candidate_clips = []
 
@@ -870,14 +976,18 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             # 每场景的 LLM 搜索词 + 搜索 + 校验相互独立 → 场景级有界并行（默认 4）
             scene_concurrency = max(1, int(getattr(settings, "material_concurrency", 4)))
 
-            # 尝试一次 LLM 调用为全部待处理场景生成搜索词（省 N-1 次往返）；失败回退逐场景
-            batch_queries = await _llm_search_queries_batch(
-                _pending_scenes,
-                pipeline_id=context.pipeline_id,
-                persona_style=" ".join(persona_style_keywords),
-                brief_hint=brief_material_hint,
-                category_hint=_category_search_hint(context.category_plugin_id),
-            ) if _pending_scenes else []
+            # 尝试一次 LLM 调用为全部待处理场景生成搜索词（省 N-1 次往返）；仅本地模式不外发查询
+            batch_queries = (
+                await _llm_search_queries_batch(
+                    _pending_scenes,
+                    pipeline_id=context.pipeline_id,
+                    persona_style=" ".join(persona_style_keywords),
+                    brief_hint=brief_material_hint,
+                    category_hint=_category_search_hint(context.category_plugin_id),
+                )
+                if (_pending_scenes and not scope_policy.local_only and has_sources)
+                else []
+            )
 
             sem = asyncio.Semaphore(scene_concurrency)
 
@@ -896,6 +1006,10 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                         input_data=input_data,
                         pipeline_id=context.pipeline_id,
                         batch_query=_batch_query,
+                        scope_policy=scope_policy,
+                        project_indexes=project_indexes,
+                        scene_need=scene_needs[i] if i < len(scene_needs) else None,
+                        index_version=_IDX_VER,
                     )
 
             results = await asyncio.gather(
@@ -918,21 +1032,33 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 f"（异常 {sum(1 for r in results if isinstance(r, Exception))} 场）",
                 {"stage": "material", "scenes": len(scenes), "ok": _ok_scenes},
             )
-            # 单场景异常降级为空候选占位，不让整 Agent 失败
+            # 单场景异常降级为空候选占位，不让整 Agent 失败（修复续跑下标映射）
             candidate_clips = []
-            for i, r in enumerate(results):
+            material_gaps: list[dict[str, Any]] = []
+            for pos, r in enumerate(results):
+                orig_i = _pending_indices[pos] if pos < len(_pending_indices) else pos
                 if isinstance(r, Exception):
-                    logger.warning("MaterialAgent: 场景[%d] 处理异常（降级占位）: %s", i, r)
+                    logger.warning("MaterialAgent: 场景[%d] 处理异常（降级占位）: %s", orig_i, r)
                     add_event(context.pipeline_id, "material", "warning",
-                              f"场景[{i}] 素材搜索异常，降级文字占位: {str(r)[:120]}")
+                              f"场景[{orig_i}] 素材搜索异常，降级文字占位: {str(r)[:120]}")
                     candidate_clips.append({
-                        "scene_index": i,
-                        "scene_title": scenes[i].get("title", "") if i < len(scenes) else "",
+                        "scene_index": orig_i,
+                        "scene_title": scenes[orig_i].get("title", "") if orig_i < len(scenes) else "",
                         "suggested_assets": [],
                         "score": 0.0,
                         "note": f"场景处理异常降级: {str(r)[:80]}",
                     })
+                    material_gaps.append({
+                        "schema_version": 1,
+                        "need_id": f"need_scene_{orig_i}",
+                        "scene_ids": [str(scenes[orig_i].get("scene_id") or f"scene_{orig_i}")] if orig_i < len(scenes) else [],
+                        "reason": "source_unavailable",
+                        "stage": "material",
+                        "detail": str(r)[:160],
+                    })
                 elif r is not None:
+                    scene_gaps = r.pop("material_gaps", []) or []
+                    material_gaps.extend(g for g in scene_gaps if isinstance(g, dict))
                     candidate_clips.append(r)
 
             # 复用上次已完成场景的候选；只把本轮待处理场景的结果补进来。
@@ -1047,6 +1173,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                     decision=AgentDecision.PASS,
                     degradations=placeholder_degradations,
                     candidate_clips=candidate_clips,
+                    material_gaps=material_gaps,
                     material_notes=notes,
                 )
 
@@ -1067,6 +1194,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 decision=AgentDecision.PASS,
                 degradations=download_degradations,
                 candidate_clips=candidate_clips,
+                material_gaps=material_gaps,
                 material_notes=notes,
             )
 
@@ -1238,11 +1366,32 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
         input_data: MaterialInput,
         pipeline_id: str,
         batch_query: list[str] | None = None,
+        scope_policy: Any = None,
+        project_indexes: list[Any] | None = None,
+        scene_need: Any = None,
+        index_version: int = 0,
     ) -> dict[str, Any]:
-        """处理单个场景：LLM 搜索词（或批量结果）→ 搜索 → 帧校验 → 打分排序。"""
+        """处理单个场景：项目索引优先 + 外部搜索（按权限）→ 校验 → 统一排名。"""
+        from clipwright.services.material_retrieval import (
+            extract_material_needs,
+            fuse_and_deduplicate_candidates,
+            recall_from_image_assets,
+            recall_from_project_indexes,
+            verify_and_rank_candidates,
+        )
+
         scene_title = scene.get("title", "")
         scene_keywords = scene.get("keywords", [])
         description = scene.get("description", "")
+        local_only = bool(getattr(scope_policy, "local_only", False))
+        project_id = str(getattr(scope_policy, "project_id", "") or "")
+        policy_digest = scope_policy.digest() if scope_policy is not None and hasattr(scope_policy, "digest") else ""
+
+        need = scene_need or extract_material_needs(
+            [scene],
+            scope_policy=scope_policy,
+            creative_brief=input_data.creative_brief,
+        )[0]
 
         # 场景级旁白（仅本场景，不引入整脚本旁白）+ 素材意图（内容/偏好）
         narration_text = scene.get("voiceover_script") or description
@@ -1252,21 +1401,55 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             (visual_desc.get("material_preference") or "").strip(),
         ]))
 
-        search_queries = batch_query or await _llm_search_queries(
-            scene_title, scene_keywords, description,
-            pipeline_id=pipeline_id,
-            persona_style=" ".join(persona_style_keywords),
-            brief_hint=brief_material_hint,
+        # 1) 项目优先召回：显式镜头引用 + 项目内容索引 + 工作区图片（无外部源也生效）
+        proj_cands: list[dict[str, Any]] = []
+        scene_gaps: list[dict[str, Any]] = []
+        if project_indexes:
+            p_hits, p_gaps = recall_from_project_indexes(
+                need, scene, project_indexes, policy=scope_policy,
+            )
+            proj_cands.extend(p_hits)
+            scene_gaps.extend(g.model_dump(mode="json") for g in p_gaps)
+        img_cands = recall_from_image_assets(
+            need, scene, getattr(input_data, "image_assets", None) or [],
         )
+
+        can_query_registry = source_ids is None or len(source_ids) > 0
+        if local_only or not can_query_registry:
+            search_queries = batch_query or ([str(k) for k in scene_keywords if k] or ([scene_title] if scene_title else []))
+        else:
+            search_queries = batch_query or await _llm_search_queries(
+                scene_title, scene_keywords, description,
+                pipeline_id=pipeline_id,
+                persona_style=" ".join(persona_style_keywords),
+                brief_hint=brief_material_hint,
+            )
 
         all_results = []
         seen_ids = set()
 
+        async def _call_search(query: str) -> list[Any]:
+            extra_kw: dict[str, Any] = {}
+            if project_id:
+                extra_kw["project_id"] = project_id
+            if policy_digest:
+                extra_kw["policy_digest"] = policy_digest
+            if index_version:
+                extra_kw["index_version"] = index_version
+            if local_only:
+                extra_kw["local_only"] = True
+            return await _search_with_cache(
+                query,
+                top_k=5,
+                source_ids=source_ids if isinstance(source_ids, list) else None,
+                **extra_kw,
+            )
+
         async def _run_queries(queries: list[str]) -> None:
+            if not can_query_registry:
+                return
             for query in queries:
-                results = await _search_with_cache(
-                    query, top_k=5, source_ids=source_ids if isinstance(source_ids, list) else None,
-                )
+                results = await _call_search(query)
                 for r in results:
                     rid = r.asset.id if hasattr(r, 'asset') else r.get("asset_id", "")
                     if rid and rid not in seen_ids:
@@ -1277,10 +1460,14 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
 
         await _run_queries(search_queries)
 
-        # 中文查询兜底（E2E 2026-10-28）：Pexels/Unsplash/Pixabay 是英文索引，
-        # 中文关键词命中率为 0 —— 43 个场景全空，剪辑只能退化成"背景+文字"。
-        # 一条都没搜到时，把查询翻成英文再搜一轮（有界：每个场景最多一次）。
-        if not all_results and any(_has_cjk(q) for q in search_queries):
+        # 中文查询兜底（E2E 2026-10-28）：仅允许外部查询且非仅本地模式时才翻英文重搜
+        if (
+            can_query_registry
+            and not local_only
+            and not all_results
+            and not proj_cands
+            and any(_has_cjk(q) for q in search_queries)
+        ):
             translated = await _to_english_queries(search_queries, pipeline_id=pipeline_id)
             if translated:
                 logger.info(
@@ -1405,22 +1592,42 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 )
             return ms
 
-        # 首轮与 C4c 重选共用：排序 → 取前 5 → 最优分（复用 Todo 8 的排序键逻辑）
+        # 首轮与 C4c 重选共用：计算统一综合分（final_score + score_parts + 1-based rank），
+        # 下游 EditAgent 直接继承名次，不再用原始 score 重排导致交接错位（M1-04）。
         def _rank_candidates(cands: list) -> tuple[list, float]:
-            # Persona 风格匹配分（每个候选项使用自身的 tags）
-            cands.sort(key=lambda x: (
-                _match_sort_score(x[0], x[1]) * 0.5 +          # 帧验证匹配度（占位 → 文本相关性）
-                _orientation_score(x[0]) * 0.25 +               # 方向优先级
-                self._persona_style_score(
-                    x[0],
-                    x[0].asset.tags if hasattr(x[0], 'asset') and hasattr(x[0].asset, 'tags') else [],
-                    persona_style_keywords,
-                    input_data.persona_config,
-                ) * 0.25                                         # Persona 风格匹配度
-            ), reverse=True)
+            scored_rows: list[tuple[float, str, Any, float, dict[str, float]]] = []
+            for r, ms in cands:
+                m_part = _match_sort_score(r, ms)
+                o_part = _orientation_score(r)
+                tags = (
+                    r.asset.tags
+                    if hasattr(r, "asset") and hasattr(r.asset, "tags")
+                    else (r.get("tags", []) if isinstance(r, dict) else [])
+                )
+                p_part = self._persona_style_score(
+                    r, tags, persona_style_keywords, input_data.persona_config,
+                )
+                composite = round(m_part * 0.5 + o_part * 0.25 + p_part * 0.25, 4)
+                tie_id = (
+                    str(getattr(r.asset, "id", "") or "")
+                    if hasattr(r, "asset")
+                    else str(r.get("window_id") or r.get("asset_id") or "")
+                )
+                scored_rows.append((
+                    composite,
+                    tie_id,
+                    r,
+                    ms,
+                    {
+                        "match": round(m_part, 4),
+                        "orientation": round(o_part, 4),
+                        "persona": round(p_part, 4),
+                    },
+                ))
+            scored_rows.sort(key=lambda row: (-row[0], row[1]))
 
             sug = []
-            for r, ms in cands[:5]:
+            for rank_idx, (composite, _tid, r, ms, parts) in enumerate(scored_rows[:5], start=1):
                 if hasattr(r, 'asset'):
                     sug.append({
                         "asset_id": r.asset.id,
@@ -1429,28 +1636,38 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                         "url": r.asset.url,
                         "local_path": r.asset.local_path,
                         "score": round(ms, 3),
+                        "final_score": composite,
+                        "rank": rank_idx,
+                        "score_parts": parts,
                         "source": r.source_name if hasattr(r, 'source_name') else "",
                         "duration_sec": r.asset.duration_sec,
                         "tags": r.asset.tags,
-                        # 轮 82（版权链）：授权信息透传到候选/时间线，商业交付可追溯
                         "license": getattr(r.asset, "license", ""),
                         "license_url": getattr(r.asset, "license_url", ""),
                         "author": getattr(r.asset, "author", ""),
                         "source_url": getattr(r.asset, "source_url", ""),
+                        "verification": "verified" if (use_vision_llm and ms != 0.5) else "unverified",
+                        "availability": "ready",
                     })
                 else:
                     sug.append({
                         "asset_id": r.get("asset_id", ""),
                         "title": r.get("title", ""),
+                        "type": r.get("type", "video"),
                         "url": r.get("url", ""),
                         "local_path": r.get("local_path", ""),
                         "score": round(ms, 3),
+                        "final_score": composite,
+                        "rank": rank_idx,
+                        "score_parts": parts,
                         "duration_sec": r.get("duration_sec", 0),
                         "tags": r.get("tags", []),
                         "license": r.get("license", ""),
                         "license_url": r.get("license_url", ""),
                         "author": r.get("author", ""),
                         "source_url": r.get("source_url", ""),
+                        "verification": r.get("verification", "unverified"),
+                        "availability": r.get("availability", "ready"),
                     })
             best = max((ms for _, ms in cands), default=0.0)
             return sug, best
@@ -1462,10 +1679,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
         scene_notes: list[str] = []
         plugin_config = input_data.material_plugin_config or {}
         threshold = float(plugin_config.get("reselect_threshold", _RESELECT_THRESHOLD))
-        # 注意：**不要**因为"首轮全是 0 分"就跳过重选——重选用的是另一条由旁白
-        # 推导的查询（C4c），不同查询的命中率并不相关（实测首轮 0 分的场景，
-        # 重选仍能拿到可用素材）。
-        if best_score < threshold and validated:
+        if best_score < threshold and validated and can_query_registry:
             reselect_query = _derive_reselect_query(narration_text, material_intent, scene_keywords)
             reselect_meta["triggered"] = True
             reselect_meta["query"] = reselect_query
@@ -1476,10 +1690,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             if reselect_query:
                 try:
                     reselect_candidates = []
-                    new_results = await _search_with_cache(
-                        reselect_query, top_k=5,
-                        source_ids=source_ids if isinstance(source_ids, list) else None,
-                    )
+                    new_results = await _call_search(reselect_query)
                     for r in new_results:
                         rid = r.asset.id if hasattr(r, 'asset') else r.get("asset_id", "")
                         if rid and rid not in seen_ids:
@@ -1513,17 +1724,52 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                     logger.warning("MaterialAgent: 场景[%d] 重选失败: %s", i, e)
                     scene_notes.append(f"重选失败（{reselect_query}），保持原素材 {best_score:.2f}")
             else:
-                # 无旁白/意图/关键词可派生查询 → 无词可搜，跳过重选
                 reselect_meta["triggered"] = False
+
+        # 合并项目镜头/工作区图片与外部源候选（项目优先、同文件不同窗口保留、统一重赋 1-based rank）
+        if proj_cands or img_cands:
+            explicit_hits = [c for c in proj_cands if c.get("channel") == "explicit"]
+            shot_hits = [c for c in proj_cands if c.get("channel") != "explicit"]
+            fused_local = fuse_and_deduplicate_candidates({
+                "explicit": explicit_hits,
+                "project_shots": shot_hits,
+                "project_images": img_cands,
+                "external_sources": suggested,
+            })
+            ranked_all, _excluded = verify_and_rank_candidates(
+                fused_local,
+                need,
+                pref_orientation=pref_orientation,
+                persona_style_keywords=persona_style_keywords,
+                local_only=local_only,
+            )
+            if ranked_all:
+                suggested = ranked_all[:5]
+                best_score = max(best_score, float(suggested[0].get("final_score") or 0.0))
+
+        if not suggested and not scene_gaps:
+            scene_gaps.append({
+                "schema_version": 1,
+                "need_id": need.need_id,
+                "scene_ids": list(need.scene_ids),
+                "missing_action": " ".join(need.must_show[:3]) or scene_title,
+                "min_duration_ticks": need.min_duration_ticks,
+                "reason": "no_match",
+                "stage": "material",
+                "next_actions": ["upload_project_material", "broaden_query"],
+            })
 
         return {
             "scene_index": i,
+            "scene_id": str(scene.get("scene_id") or scene.get("id") or f"scene_{i}"),
             "scene_title": scene_title,
+            "need_id": need.need_id,
             "suggested_assets": suggested,
             "score": best_score,
             "query": " | ".join(search_queries),
             "reselect": reselect_meta,
             "material_notes": scene_notes,
+            "material_gaps": scene_gaps,
         }
 
     async def evaluate_with_visual_judge(
