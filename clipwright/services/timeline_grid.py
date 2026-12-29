@@ -233,18 +233,18 @@ def compute_sample_plan(
 
     if interval_sec is not None and float(interval_sec) > 0:
         step = max(0.1, float(interval_sec))
-        # 显式步长下生成覆盖整个区间的完整时间点序列（总页数可能大于 max_pages）
+        # 左闭右开区间 [s0, s1)：每个步长代表 [t, t+step)，不把排他终点 s1 多算成孤立尾页
         max_total_cap = per_page * 64
         times: list[float] = []
         idx = 0
         while idx < max_total_cap:
             t = s0 + idx * step
-            if idx > 0 and t > s1 + 1e-6:
+            if idx > 0 and t >= s1 - 1e-6:
                 break
             clamped = round(min(t, safe_eof), 4)
             if not times or abs(clamped - times[-1]) >= 1e-3:
                 times.append(clamped)
-            if t >= s1 - 1e-6 or span <= 1e-6:
+            if span <= 1e-6:
                 break
             idx += 1
     else:
@@ -259,13 +259,11 @@ def compute_sample_plan(
             idx = 0
             while idx < cap:
                 t = s0 + idx * step
-                if idx > 0 and t > s1 + 1e-6:
+                if idx > 0 and t >= s1 - 1e-6:
                     break
                 clamped = round(min(t, safe_eof), 4)
                 if not times or abs(clamped - times[-1]) >= 1e-3:
                     times.append(clamped)
-                if t >= s1 - 1e-6:
-                    break
                 idx += 1
             if not times:
                 times = [round(min(s0, safe_eof), 4)]
