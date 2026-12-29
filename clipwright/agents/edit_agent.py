@@ -74,32 +74,38 @@ def _weighted_transition_pick(
 def _prefer_material_refs(
     scene: dict[str, Any], assets: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """把场景 ``material_refs`` 指定的素材提到最前（S 轨落位 → 剪辑取用的闭环）。
+    """把场景 ``material_refs`` 指定的窗口/素材提到最前（支持 window_id / shot_ref / asset_id）。
 
     - 没有 ``material_refs`` → 原样返回（零行为变化）；
     - refs 里缺的 id 忽略（素材可能未通过校验）；
     - 其余素材保持原相对顺序，确定性（不用 set 迭代顺序）。
     """
-    refs = [str(r) for r in (scene.get("material_refs") or []) if r]
+    refs = [str(r).strip() for r in (scene.get("material_refs") or []) if str(r).strip()]
     if not refs or not assets:
         return assets
-    wanted = set(refs)
-    preferred: list[dict[str, Any]] = []
-    rest: list[dict[str, Any]] = []
-    for asset in assets:
-        asset_id = str(asset.get("asset_id") or asset.get("id") or "")
-        if asset_id in wanted:
-            preferred.append(asset)
-        else:
-            rest.append(asset)
-    if not preferred:
-        return assets
-    # 按 refs 顺序稳定排序（同 id 多候选时保持各自原顺序）
+
+    def _keys(a: dict[str, Any]) -> set[str]:
+        out: set[str] = set()
+        for f in ("window_id", "shot_ref", "asset_id", "id"):
+            v = str(a.get(f) or "").strip()
+            if v:
+                out.add(v)
+        return out
+
     ordered: list[dict[str, Any]] = []
+    used: set[int] = set()
     for ref in refs:
-        ordered.extend(
-            a for a in preferred if str(a.get("asset_id") or a.get("id") or "") == ref
-        )
+        base_ref = ref.split("@", 1)[0] if "@" in ref else ref
+        for idx, asset in enumerate(assets):
+            if idx in used:
+                continue
+            keys = _keys(asset)
+            if ref in keys or base_ref in keys:
+                ordered.append(asset)
+                used.add(idx)
+    if not ordered:
+        return assets
+    rest = [a for idx, a in enumerate(assets) if idx not in used]
     return ordered + rest
 
 
@@ -934,33 +940,20 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 except Exception as exc:  # noqa: BLE001 - 留痕失败不得影响出片
                     logger.warning("%s 事件写入失败（已跳过）: %s", kind, exc)
 
-            # ── 4.5a 下限 ──
+            # ── 4.5a 下限（M1-07：合并保留全部原场景 ID、原话、候选与字幕）──
             if _floor_policy == "merge" and _floor_ms > 0:
                 _outcome = merge_to_floor(
                     [_scale(_design_sec(s)) for s in scenes],
                     _floor_ms / 1000.0,
                 )
                 if _outcome.changed:
-                    _merged_scenes: list[dict[str, Any]] = []
-                    for _group in _outcome.groups:
-                        if len(_group) == 1:
-                            _scene = dict(scenes[_group[0]])
-                        else:
-                            # 合并：保留首场景的语义（标题/描述/文案），时长相加
-                            _scene = dict(scenes[_group[0]])
-                            _scene["merged_from"] = list(_group)
-                            _scene["title"] = scenes[_group[0]].get(
-                                "title", f"场景{_group[0] + 1}"
-                            )
-                        _scene["_orig_index"] = _group[0]
-                        _scene["duration_sec"] = round(
-                            _unscale(_outcome.durations[len(_merged_scenes)]), 6
-                        )
-                        _merged_scenes.append(_scene)
-                    # 只重绑本地列表，**不改调用方传进来的 script_skeleton["scenes"]**：
-                    # 就地 `scenes[:] = ...` 会让复用同一份输入的第二次执行拿到已被切碎
-                    # 的场景，进而无限细分（实测跑出 221 个片段）。
-                    scenes = _merged_scenes
+                    from clipwright.services.edit_planner import merge_scenes_preserving_lineage
+
+                    scenes = merge_scenes_preserving_lineage(
+                        scenes,
+                        _outcome.groups,
+                        [_unscale(d) for d in _outcome.durations],
+                    )
                     notes.append(
                         f"镜头下限策略[merge]：{len(_outcome.conflicts)} 处合并，"
                         f"场景 {len(_outcome.groups)} 段、总时长不变"
@@ -1008,42 +1001,20 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                         f"镜头下限[{c['code']}] {c['message']}" for c in _outcome.conflicts
                     )
 
-            # ── 4.5b 上限（V35：MV 的"一句词一镜"靠这里落地）──
+            # ── 4.5b 上限（M1-07：拆分保留父级 origin_scene_indices / IDs / 原话，不覆写原下标）──
             if _cap_policy == "split" and _cap_ms > 0:
                 _cap_outcome = split_to_ceiling(
                     [_scale(_design_sec(s)) for s in scenes],
                     _cap_ms / 1000.0,
                 )
                 if _cap_outcome.changed:
-                    _split_scenes: list[dict[str, Any]] = []
-                    _dur_cursor = 0
-                    for _index, _count in enumerate(_cap_outcome.groups):
-                        _base_scene = scenes[_index]
-                        _orig_window = sum(
-                            _cap_outcome.durations[_dur_cursor + _k]
-                            for _k in range(_count)
-                        )
-                        for _part in range(_count):
-                            _scene = dict(_base_scene)
-                            if _count > 1:
-                                _scene["split_from"] = _index
-                                _scene["split_part"] = _part
-                                # 切分出的后续镜用同场景素材但换起点，避免完全重复
-                                _scene["title"] = (
-                                    f"{_base_scene.get('title', f'场景{_index + 1}')}"
-                                    f"·{_part + 1}"
-                                )
-                                if _part == 0:
-                                    _scene["_scene_window_sec"] = round(_orig_window, 3)
-                                else:
-                                    _scene["_suppress_anim_markers"] = True
-                            _scene["_orig_index"] = _index
-                            _scene["duration_sec"] = round(
-                                _unscale(_cap_outcome.durations[_dur_cursor + _part]), 6
-                            )
-                            _split_scenes.append(_scene)
-                        _dur_cursor += _count
-                    scenes = _split_scenes
+                    from clipwright.services.edit_planner import split_scenes_preserving_lineage
+
+                    scenes = split_scenes_preserving_lineage(
+                        scenes,
+                        _cap_outcome.groups,
+                        [_unscale(d) for d in _cap_outcome.durations],
+                    )
                     notes.append(
                         f"镜头上限策略[split]：{len(_cap_outcome.conflicts)} 段超上限，"
                         f"场景 {len(_cap_outcome.groups)} → {len(scenes)} 镜、总时长不变"
@@ -1067,9 +1038,70 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             scene_concurrency = max(1, int(getattr(settings, "material_concurrency", 6)))
             scene_sem = asyncio.Semaphore(scene_concurrency)
             _pure_skeleton = _pure_intent or (_audio_first and not _has_visual_material)
+            # M1-06 / M3-02：全片视角稀缺分配 + 生成一份不可变 CutDecision 供预取与执行共用
+            from clipwright.services.edit_planner import (
+                allocate_film_candidates,
+                build_scene_cut_decisions,
+                build_sound_intents,
+                order_scene_candidates,
+                snap_cut_time_preserving_speech,
+            )
+
+            film_allocations: dict[int, dict[str, Any]] = {}
+            edit_gaps_models: list[Any] = []
+            decisions_by_scene: dict[int, list[Any]] = {}
+            if not _pure_skeleton:
+                _cands_by_scene: dict[int, list[dict[str, Any]]] = {}
+                for _si, _sc in enumerate(scenes):
+                    _orig_list = [
+                        int(x) for x in (_sc.get("origin_scene_indices") or [int(_sc.get("_orig_index", _si))])
+                    ]
+                    _pool: list[dict[str, Any]] = []
+                    _extra_refs: list[str] = []
+                    for _c in candidate_clips:
+                        if _c.get("scene_index") in _orig_list:
+                            _pool.extend(_c.get("suggested_assets") or [])
+                            _extra_refs.extend(str(r) for r in (_c.get("material_refs") or []) if r)
+                    _cands_by_scene[_si] = order_scene_candidates(_sc, _pool, extra_refs=_extra_refs)
+
+                film_allocations, edit_gaps_models = allocate_film_candidates(
+                    scenes, _cands_by_scene,
+                )
+                _tl_ticks_cursor = 0
+                _global_source_cursor: dict[str, int] = {}
+                for _si, _sc in enumerate(scenes):
+                    _sdur = float(_sc.get("duration_sec", base_shot_sec) * duration_scale)
+                    _alloc = film_allocations.get(_si) or {}
+                    _ordered = list(_cands_by_scene.get(_si) or [])
+                    _picked = _alloc.get("asset")
+                    if _picked is not None:
+                        _pid_key = str(_picked.get("window_id") or _picked.get("shot_ref") or _picked.get("asset_id") or "")
+                        _ordered = [_picked] + [
+                            a for a in _ordered
+                            if str(a.get("window_id") or a.get("shot_ref") or a.get("asset_id") or "") != _pid_key
+                        ]
+                    _decs = build_scene_cut_decisions(
+                        _si,
+                        _sc,
+                        _ordered,
+                        scene_duration_sec=_sdur,
+                        timeline_start_ticks=_tl_ticks_cursor,
+                        is_pip=_scene_is_pip(_sc.get("description", ""), int(_sc.get("_orig_index", _si)), llm_pip_scenes),
+                        override_reason=str(_alloc.get("override_reason") or ""),
+                        alternatives=_alloc.get("alternatives") or [],
+                        source_use_cursor=_global_source_cursor,
+                    )
+                    decisions_by_scene[_si] = _decs
+                    if _decs:
+                        _tl_ticks_cursor = _decs[-1].timeline_out_ticks
+                    else:
+                        from clipwright.utils.timebase import seconds_to_ticks as _s2t
+                        _tl_ticks_cursor += _s2t(max(0.0, _sdur))
+
             planned_trims = {} if _pure_skeleton else await self._prefetch_first_trims(
                 scenes, candidate_clips,
                 duration_scale=duration_scale, base_shot_sec=base_shot_sec,
+                decisions_by_scene=decisions_by_scene,
             )
 
             async def _process_one(i: int, scene: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1093,6 +1125,8 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                             width=canvas_w, height=canvas_h,
                             pip_scene_indices=llm_pip_scenes,
                             precomputed=planned_trims,
+                            scene_decisions=decisions_by_scene.get(i),
+                            scene_allocation=film_allocations.get(i),
                         )
                     except Exception as e:
                         # 单场景异常降级为文字占位，不再让整 Agent 失败
@@ -1152,8 +1186,10 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             scene_asset_map: dict[str, dict] = {}
             missing_scenes: list[tuple[float, float, int]] = []  # (start, dur, scene_idx) 缺字幕的场景
 
-            # beat-sync 场景起点吸附函数（BPM → 拍间隔）
+            # beat-sync 场景起点吸附参数（M3-03：支持非零首拍与置信度门控）
             beat_interval = 60.0 / max(beat_bpm, 30.0) if cut_on_beat else None
+            beat_zero_sec = float(context.extra_params.get("beat_zero_sec") or 0.0)
+            beat_confidence = float(context.extra_params.get("beat_confidence", 1.0))
 
             # 配音锚定（E2E 2026-10-28）：上传配音 / voiceover 模式下，场景时长来自
             # 口播分段，画面必须与语音逐段对齐。此时**任何交叉转场都会让画面整体
@@ -1174,9 +1210,16 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 # 随即滚动更新 prev_kw 供下一场景比较）
                 topic_shift = bool(prev_kw and curr_kw and not (prev_kw & curr_kw))
                 prev_kw = curr_kw
-                # 场景起点吸附到最近拍点（非首场景）
-                if beat_interval is not None and i > 0:
-                    current_time = round(current_time / beat_interval) * beat_interval
+                # 场景起点吸附到最近拍点（非首场景，遵守非零首拍与对白/锁定保护）
+                if beat_interval is not None and i > 0 and not _narration_anchored:
+                    current_time, _snap_reason = snap_cut_time_preserving_speech(
+                        current_time,
+                        bpm=beat_bpm,
+                        beat_zero_sec=beat_zero_sec,
+                        beat_confidence=beat_confidence,
+                        locked=bool(scene_obj.get("hard_locked")),
+                        prev_cut_sec=0.0,
+                    )
                 scene_start_time = current_time
                 scene_total_dur = sum(u["seg_dur"] for u in units)
                 for ui, unit in enumerate(units):
@@ -1257,7 +1300,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                         current_time += seg_dur
                         continue
 
-                    # 添加视频 clip（注入场景描述供 Animation Agent 检测 【文字动画】/【逻辑动画】 标记）
+                    # 添加视频 clip（注入场景描述与不可变 CutDecision 溯源，杜绝预裁重复偏移）
                     vid_clip = self._make_clip(
                         kind=ClipKind.VIDEO,
                         track_id=vid_track.id,
@@ -1266,6 +1309,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                         asset=unit["asset"],
                         clip_label=f"v_{i}_{len(vid_track.clips)}",
                         processed_path=unit["processed_path"],
+                        decision=unit.get("decision"),
                     )
                     # 场景边界（非首场景的首个 clip）转场注入。C4: 经公共映射表
                     # 转换为合法 xfade 值（LLM 语义名如 crossfade/slide_left 直接
@@ -1646,10 +1690,34 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 )
                 notes.append("自检未通过：" + "；".join(_gate_problems[:3]))
 
+            all_cut_decisions = [
+                d for decs in decisions_by_scene.values() for d in decs
+            ]
+            # 同步更新每条 decision 的最终执行态（实际裁剪路径/媒体模式）
+            _executed_by_id: dict[str, Any] = {}
+            for _u_list in scene_results:
+                for _u in _u_list:
+                    _d = _u.get("decision")
+                    if _d is not None:
+                        _executed_by_id[_d.decision_id] = _d
+            final_decisions = [
+                _executed_by_id.get(d.decision_id, d) for d in all_cut_decisions
+            ]
+            _audio_strategy = str(
+                context.extra_params.get("audio_strategy")
+                or ("use_uploaded_dub" if context.extra_params.get("uploaded_audio_path") else "use_original_speech")
+            )
+            sound_intents = build_sound_intents(
+                final_decisions,
+                audio_strategy=_audio_strategy,
+            )
             return EditOutput(
                 decision=AgentDecision.PASS,
                 timeline=timeline,
                 edit_notes=notes,
+                cut_decisions=[d.model_dump(mode="json") for d in final_decisions],
+                sound_intents=[s.model_dump(mode="json") for s in sound_intents],
+                edit_gaps=[g.model_dump(mode="json") for g in edit_gaps_models],
             )
 
         except Exception as e:
@@ -1810,67 +1878,93 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
     async def _prefetch_first_trims(
         self, scenes: list[dict[str, Any]], candidate_clips: list[dict[str, Any]],
         *, duration_scale: float, base_shot_sec: float,
-    ) -> dict[tuple[int, int], dict[str, Any]]:
-        """两阶段 EDL 的第一阶段：规划全部视频段并分块批量裁剪。
+        decisions_by_scene: dict[int, list[Any]] | None = None,
+    ) -> dict[Any, dict[str, Any]]:
+        """两阶段 EDL 的第一阶段：从统一 ``CutDecision`` 规划批量裁剪。
 
-        返回 `{(scene_index, unit_index): trimmed_path}`；第二阶段
-        `_process_scene_units` 命中该映射时不再逐 clip 调 `video_trim`。
-        图片/文字占位/失败项不进入映射，仍由第二阶段处理。
+        返回映射同时以 ``decision_id`` 和 ``(scene_index, unit_index)`` 为键，
+        供第二阶段精确命中，绝不重排或丢失非零源入点。
         """
+        from clipwright.services.edit_planner import _candidate_rank_key
+        from clipwright.utils.timebase import ticks_to_seconds
+
         items: list[dict[str, Any]] = []
         keys: list[tuple[str, float, float]] = []
-        locations: list[tuple[int, int]] = []
-        for i, scene in enumerate(scenes):
-            lookup_index = int(scene.get("_orig_index", i))
-            scene_duration = float(scene.get("duration_sec", base_shot_sec) * duration_scale)
-            if scene_duration <= 1.0:
-                continue
-            scene_candidates = [
-                c for c in candidate_clips if c.get("scene_index") == lookup_index
-            ]
-            assets: list[dict[str, Any]] = []
-            for c in scene_candidates:
-                assets.extend(sorted(c.get("suggested_assets", []),
-                                     key=lambda a: a.get("score", 0), reverse=True))
-            assets = [a for a in _prefer_material_refs(scene, assets)
-                      if (a.get("local_path") or a.get("url"))]
-            if not assets:
-                continue
-            max_units = max(4, int(math.ceil(scene_duration / 0.5)) + 2)
-            remaining = scene_duration
-            units = 0
-            clip_index = 0
-            source_use_count: dict[str, float] = {}
-            while (remaining > 1.0 and units < max_units):
-                asset = assets[clip_index % len(assets)]
-                clip_index += 1
-                source = str(asset.get("local_path") or asset.get("url") or "")
-                if not source:
-                    units += 1
-                    continue
-                if _is_image_source(asset, source):
-                    ad = float(asset.get("duration_sec") or remaining)
-                    seg = min(remaining, ad) if ad > 0 else remaining
-                    remaining = max(0.0, remaining - max(seg, 0.5))
-                    units += 1
-                    continue
-                ad = float(asset.get("duration_sec") or remaining)
-                seg = min(remaining, ad) if ad > 0 else remaining
-                if seg <= 0.5:
-                    units += 1
-                    continue
-                cycle = source_use_count.get(source, 0.0)
-                start = round((cycle * seg) % ad, 2) if ad > 0 else 0.0
-                source_use_count[source] = cycle + 1
-                if not _trim_cache_get(source, start, seg):
-                    items.append({"input_path": source, "start_sec": start,
-                                  "duration_sec": round(seg, 3)})
-                    keys.append((source, start, round(seg, 3)))
-                    locations.append((i, units))
-                remaining -= seg
-                units += 1
+        locations: list[tuple[int, int, str]] = []
 
-        planned: dict[tuple[int, int], dict[str, Any]] = {}
+        if decisions_by_scene:
+            for i, decs in decisions_by_scene.items():
+                for u_idx, dec in enumerate(decs or []):
+                    if dec.is_image or not dec.source_path:
+                        continue
+                    start = round(ticks_to_seconds(dec.source_in_ticks), 6)
+                    seg = round(ticks_to_seconds(max(0, dec.source_out_ticks - dec.source_in_ticks)), 3)
+                    if seg <= 0.1:
+                        continue
+                    if not _trim_cache_get(dec.source_path, start, seg):
+                        items.append({
+                            "decision_id": dec.decision_id,
+                            "input_path": dec.source_path,
+                            "start_sec": start,
+                            "duration_sec": seg,
+                        })
+                        keys.append((dec.source_path, start, seg))
+                        locations.append((i, u_idx, dec.decision_id))
+        else:
+            for i, scene in enumerate(scenes):
+                lookup_indices = [
+                    int(x) for x in (scene.get("origin_scene_indices") or [int(scene.get("_orig_index", i))])
+                ]
+                scene_duration = float(scene.get("duration_sec", base_shot_sec) * duration_scale)
+                if scene_duration <= 1.0:
+                    continue
+                scene_candidates = [
+                    c for c in candidate_clips if c.get("scene_index") in lookup_indices
+                ]
+                assets: list[dict[str, Any]] = []
+                for c in scene_candidates:
+                    assets.extend(sorted(c.get("suggested_assets", []), key=_candidate_rank_key))
+                assets = [a for a in _prefer_material_refs(scene, assets)
+                          if (a.get("local_path") or a.get("url"))]
+                if not assets:
+                    continue
+                max_units = max(4, int(math.ceil(scene_duration / 0.5)) + 2)
+                remaining = scene_duration
+                units = 0
+                clip_index = 0
+                source_use_count: dict[str, float] = {}
+                while (remaining > 1.0 and units < max_units):
+                    asset = assets[clip_index % len(assets)]
+                    clip_index += 1
+                    source = str(asset.get("local_path") or asset.get("url") or "")
+                    if not source:
+                        units += 1
+                        continue
+                    if _is_image_source(asset, source):
+                        ad = float(asset.get("duration_sec") or remaining)
+                        seg = min(remaining, ad) if ad > 0 else remaining
+                        remaining = max(0.0, remaining - max(seg, 0.5))
+                        units += 1
+                        continue
+                    win_in = float(asset.get("source_in_sec") or 0.0)
+                    win_out = float(asset.get("source_out_sec") or 0.0)
+                    ad = (win_out - win_in) if win_out > win_in else float(asset.get("duration_sec") or remaining)
+                    seg = min(remaining, ad) if ad > 0 else remaining
+                    if seg <= 0.5:
+                        units += 1
+                        continue
+                    cycle = source_use_count.get(source, 0.0)
+                    start = round(win_in + ((cycle * seg) % ad if ad > 0 else 0.0), 3)
+                    source_use_count[source] = cycle + 1
+                    if not _trim_cache_get(source, start, seg):
+                        items.append({"input_path": source, "start_sec": start,
+                                      "duration_sec": round(seg, 3)})
+                        keys.append((source, start, round(seg, 3)))
+                        locations.append((i, units, ""))
+                    remaining -= seg
+                    units += 1
+
+        planned: dict[Any, dict[str, Any]] = {}
         for offset in range(0, len(items), 50):
             chunk = items[offset:offset + 50]
             chunk_keys = keys[offset:offset + 50]
@@ -1885,14 +1979,32 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             if str(getattr(result, "status", "")) not in ("success", "ok"):
                 continue
             out = getattr(result, "output", None) or {}
-            for row, key, loc in zip(out.get("items") or [], chunk_keys, chunk_loc):
-                if row.get("status") != "ok":
+            # 优先按 decision_id 精确匹配；旧工具未回传 decision_id 时按序号对应
+            rows_by_dec: dict[str, dict[str, Any]] = {}
+            out_rows = out.get("items") or []
+            for row in out_rows:
+                if isinstance(row, dict) and row.get("decision_id"):
+                    rows_by_dec[str(row["decision_id"])] = row
+            for idx_in_chunk, (key, loc) in enumerate(zip(chunk_keys, chunk_loc)):
+                dec_id = loc[2]
+                row = rows_by_dec.get(dec_id) if dec_id and dec_id in rows_by_dec else (
+                    out_rows[idx_in_chunk] if idx_in_chunk < len(out_rows) else None
+                )
+                if not isinstance(row, dict) or row.get("status") != "ok":
                     continue
                 path = str(row.get("output_path") or "")
                 if path:
                     _trim_cache_set(key[0], key[1], key[2], path)
-                    planned[loc] = {"path": path, "source": key[0],
-                                    "start": key[1], "duration": key[2]}
+                    rec = {
+                        "path": path,
+                        "source": key[0],
+                        "start": key[1],
+                        "duration": key[2],
+                        "decision_id": dec_id,
+                    }
+                    planned[(loc[0], loc[1])] = rec
+                    if dec_id:
+                        planned[dec_id] = rec
         return planned
 
     async def _process_scene_units(
@@ -1905,56 +2017,77 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
         pip_scene_indices: set[int] | None = None,
         width: int = 1920,
         height: int = 1080,
-        precomputed: dict[tuple[int, int], str] | None = None,
+        precomputed: dict[Any, Any] | None = None,
+        scene_decisions: list[Any] | None = None,
+        scene_allocation: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """并行场景处理：仅用本地状态计算本场景的放置段，不触碰共享轨道 / current_time。
+        """并行场景处理：消费统一 ``CutDecision`` 与排好序的候选，不改共享轨道。"""
+        from clipwright.services.edit_planner import _candidate_rank_key
+        from clipwright.utils.timebase import seconds_to_ticks, ticks_to_seconds
 
-        返回单元列表，每单元为 {seg_dur, processed_path, asset, is_pip, placeholder_note}；
-        轨道装配（共享轨道 + 全局 current_time）由 execute 按场景顺序串行完成，顺序与串行版一致。
-        pip_scene_indices：LLM 剪辑档案指定的 PiP 场景集合（叠加在描述标记之上）。
-        """
-        clip_index = 0  # 每个场景重置素材索引
+        clip_index = 0
         scene_title = scene.get("title", f"场景{i+1}")
-        # 场景经 merge/split 归一后序号会变，但候选素材 / PiP 配置仍按**原场景号**索引
-        lookup_index = int(scene.get("_orig_index", i))
+        lookup_indices = [
+            int(x) for x in (scene.get("origin_scene_indices") or [int(scene.get("_orig_index", i))])
+        ]
+        lookup_index = lookup_indices[0]
 
-        # 获取此场景的全部候选素材（按分数排序）
+        # 获取此场景的全部候选素材（按 Material 统一排名，不以原始 score 推翻综合名次）
         scene_candidates = [
             c for c in candidate_clips
-            if c.get("scene_index") == lookup_index
+            if c.get("scene_index") in lookup_indices
         ]
         sorted_assets = []
+        extra_refs: list[str] = []
         for c in scene_candidates:
             suggested = c.get("suggested_assets", [])
-            sorted_assets.extend(sorted(suggested, key=lambda a: a.get("score", 0), reverse=True))
-        # S 轨落位结果优先：场景上带 material_refs（素材 Agent 按句落位写回）时，
-        # 把这些素材提到最前，其余按分数排后——落位与剪辑取用就此闭环。
+            sorted_assets.extend(sorted(suggested, key=_candidate_rank_key))
+            extra_refs.extend(str(r) for r in (c.get("material_refs") or []) if r)
+        # S 轨落位结果优先（保留 _prefer_material_refs 接线契约）
+        if extra_refs:
+            scene = {**scene, "material_refs": list(dict.fromkeys(list(scene.get("material_refs") or []) + extra_refs))}
         sorted_assets = _prefer_material_refs(scene, sorted_assets)
+        if scene_allocation and scene_allocation.get("asset") is not None:
+            picked = scene_allocation["asset"]
+            pkey = str(picked.get("window_id") or picked.get("shot_ref") or picked.get("asset_id") or "")
+            sorted_assets = [picked] + [
+                a for a in sorted_assets
+                if str(a.get("window_id") or a.get("shot_ref") or a.get("asset_id") or "") != pkey
+            ]
 
-        # 循环取素材填充场景，直到用完场景时长或素材耗尽
-        scene_time = 0.0  # 本地时间游标（替代共享 current_time，仅推进、不用于轨道放置）
+        scene_time = 0.0
         remaining = scene_duration
         failed_assets = set()
         scene_desc = scene.get("description", "")
-        # PiP 判定统一走 _scene_is_pip（与轨道创建共用）
         is_pip = _scene_is_pip(scene_desc, lookup_index, pip_scene_indices)
         units: list[dict[str, Any]] = []
         unit_index = 0
 
-        # 单元数上限——极短素材（duration_sec≈0）会使 while 循环产出上百个
-        # 微片段；按最小有效段 0.5s 推导上限，超出即停止并记录
         max_units = max(4, int(math.ceil(max(scene_duration, 0.0) / 0.5)) + 2)
-        # 同一素材复用时起点递进（原恒裁 0:00，场景内重复同一素材开头）
         source_use_count: dict[str, int] = {}
 
         while remaining > 1.0 and len(units) < max_units:
             seg_dur = remaining
             processed_path = ""
+            active_decision = (
+                scene_decisions[unit_index]
+                if (scene_decisions and unit_index < len(scene_decisions))
+                else None
+            )
 
-            # 取下一个有效素材（跳过已确认失败的）
             asset = None
             source_path = ""
-            if sorted_assets:
+            if active_decision is not None and active_decision.source_path and active_decision.source_path not in failed_assets:
+                source_path = active_decision.source_path
+                asset = next(
+                    (
+                        a for a in sorted_assets
+                        if (a.get("window_id") and a.get("window_id") == active_decision.actual_window_id)
+                        or (a.get("local_path") or a.get("url") or "") == source_path
+                    ),
+                    {"asset_id": active_decision.asset_id, "local_path": source_path},
+                )
+            elif sorted_assets:
                 for _ in range(len(sorted_assets) * 2):
                     candidate = sorted_assets[clip_index % len(sorted_assets)]
                     clip_index += 1
@@ -1967,26 +2100,45 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                         failed_assets.add(sp or candidate.get("asset_id", ""))
 
             placeholder_note = None
+            resolved_decision = active_decision
             if asset and source_path:
-                ad = asset.get("duration_sec", seg_dur)
-                if ad and ad < seg_dur:
-                    seg_dur = ad
-                # 复用起点递进——同一素材第 N 次使用从 (N*seg_dur) % ad 开始
-                start_offset = 0.0
-                if ad and ad > 0:
-                    cycle = source_use_count.get(source_path, 0)
-                    start_offset = round((cycle * seg_dur) % ad, 2)
-                    source_use_count[source_path] = cycle + 1
-                # 命中裁剪缓存则复用，避免对同一网络素材重复下载/裁剪
-                planned = (precomputed or {}).get((i, unit_index))
+                if active_decision is not None and active_decision.source_path == source_path:
+                    start_offset = round(ticks_to_seconds(active_decision.source_in_ticks), 6)
+                    seg_dur = round(
+                        min(
+                            remaining,
+                            max(0.1, ticks_to_seconds(active_decision.timeline_out_ticks - active_decision.timeline_in_ticks)),
+                        ),
+                        6,
+                    )
+                else:
+                    win_in = float(asset.get("source_in_sec") or 0.0)
+                    win_out = float(asset.get("source_out_sec") or 0.0)
+                    ad = (win_out - win_in) if win_out > win_in else float(asset.get("duration_sec") or seg_dur)
+                    if ad and ad < seg_dur:
+                        seg_dur = ad
+                    start_offset = win_in
+                    if ad and ad > 0:
+                        cycle = source_use_count.get(source_path, 0)
+                        if cycle > 0:
+                            start_offset = round(win_in + ((cycle * seg_dur) % ad), 3)
+                        source_use_count[source_path] = cycle + 1
+
+                dec_id = active_decision.decision_id if active_decision is not None else ""
+                planned = (
+                    (precomputed or {}).get(dec_id)
+                    if dec_id and dec_id in (precomputed or {})
+                    else (precomputed or {}).get((i, unit_index))
+                )
                 planned_path = ""
-                if (planned and planned.get("source") == source_path
-                        and abs(float(planned.get("start", -1)) - start_offset) < 0.06
-                        and abs(float(planned.get("duration", -1)) - seg_dur) < 0.06):
+                if (
+                    isinstance(planned, dict)
+                    and planned.get("source") == source_path
+                    and abs(float(planned.get("start", -1)) - start_offset) < 0.06
+                    and abs(float(planned.get("duration", -1)) - seg_dur) < 0.06
+                ):
                     planned_path = str(planned.get("path") or "")
                 cached = planned_path or _trim_cache_get(source_path, start_offset, seg_dur)
-                # 图片素材走 image_clip（静帧/Ken Burns）——拿图片去 video_trim 只会
-                # 得到空容器（2026-10-31 实测 41 次失败就是这条路）。
                 _is_image = _is_image_source(asset, source_path)
                 if cached:
                     processed_path = cached
@@ -2024,7 +2176,6 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                               f"video_trim({source_path.split('/')[-1][:30]}, start={start_offset:.1f}s, dur={seg_dur:.1f}s)")
                     try:
                         trim_result = await asyncio.wait_for(
-                            # 能力动态解析：插件贡献的裁剪实现（capability="video_trim"）优先
                             self.call_tool(
                                 "video_trim",
                                 input_path=source_path,
@@ -2042,13 +2193,29 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                         processed_path = trim_result.output_path
                         _trim_cache_set(source_path, start_offset, seg_dur, processed_path)
                     else:
-                        # 素材不可用 → 加入失败集，重试下一个
                         logger.warning("EditAgent: 素材不可用 %s, 尝试下一个",
                                        source_path.split('/')[-1][:30])
                         failed_assets.add(source_path)
                         continue
+
+                # 精确区分直读原片与预裁产物：预裁文件从自身 0 点播，原片位置写溯源字段
+                is_pretrimmed = bool(processed_path and processed_path != source_path)
+                in_t = seconds_to_ticks(start_offset)
+                out_t = in_t + seconds_to_ticks(seg_dur)
+                if resolved_decision is not None:
+                    resolved_decision = resolved_decision.model_copy(
+                        update={
+                            "source_path": source_path,
+                            "asset_id": str(asset.get("asset_id") or resolved_decision.asset_id or ""),
+                            "actual_window_id": str(asset.get("window_id") or resolved_decision.actual_window_id or ""),
+                            "source_in_ticks": in_t,
+                            "source_out_ticks": out_t,
+                            "media_mode": "pretrimmed" if is_pretrimmed else "direct_source",
+                            "pretrim_origin_ticks": in_t if is_pretrimmed else 0,
+                            "trimmed_path": processed_path if is_pretrimmed else "",
+                        }
+                    )
             else:
-                # 无可用素材 → 文字占位视频填满剩余时长
                 add_event(context.pipeline_id, "edit", "tool",
                           f"generate_text_video({scene_title}, dur={seg_dur:.1f}s)")
                 try:
@@ -2075,6 +2242,7 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 "asset": asset,
                 "is_pip": is_pip,
                 "placeholder_note": placeholder_note,
+                "decision": resolved_decision,
             })
 
             scene_time += seg_dur
@@ -2342,8 +2510,30 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
         asset: dict[str, Any] | None,
         clip_label: str,
         processed_path: str = "",
+        decision: Any = None,
     ) -> Clip:
-        """构造一个 Clip，填充素材信息和已处理的媒体路径。"""
+        """构造一个 Clip，精确写入原片溯源与播放偏移（预裁为 0，直读原片为入点）。"""
+        from clipwright.utils.timebase import ticks_to_seconds
+
+        source_offset_sec = 0.0
+        source_asset_id = None
+        source_start_sec = None
+        source_end_sec = None
+
+        if decision is not None:
+            source_asset_id = str(decision.asset_id or "") or None
+            source_start_sec = round(ticks_to_seconds(decision.source_in_ticks), 6)
+            source_end_sec = round(ticks_to_seconds(decision.source_out_ticks), 6)
+            source_offset_sec = float(decision.playback_offset_sec())
+        elif asset:
+            source_asset_id = str(asset.get("asset_id") or "") or None
+            if asset.get("source_in_sec") is not None:
+                source_start_sec = float(asset["source_in_sec"])
+            if asset.get("source_out_sec") is not None:
+                source_end_sec = float(asset["source_out_sec"])
+            if source_start_sec is not None and not processed_path:
+                source_offset_sec = max(0.0, source_start_sec)
+
         clip = Clip(
             id=_uid("c"),
             kind=kind,
@@ -2351,10 +2541,28 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             track_id=track_id,
             start_sec=start_sec,
             duration_sec=duration_sec,
+            source_offset_sec=source_offset_sec,
+            source_asset_id=source_asset_id,
+            source_start_sec=source_start_sec,
+            source_end_sec=source_end_sec,
             enabled=True,
         )
         # 媒体路径存到 asset_id（给 Render 用），显示用自定义标签
         clip.metadata["label"] = clip_label
+        if decision is not None:
+            clip.metadata["decision_id"] = decision.decision_id
+            clip.metadata["planned_ref"] = decision.planned_ref
+            clip.metadata["actual_window_id"] = decision.actual_window_id
+            clip.metadata["media_mode"] = decision.media_mode
+            clip.metadata["rank"] = int(decision.rank)
+            if decision.override_reason:
+                clip.metadata["override_reason"] = decision.override_reason
+            if decision.scene_ids:
+                clip.metadata["origin_scene_ids"] = list(decision.scene_ids)
+            if decision.phrase_ids:
+                clip.metadata["phrase_ids"] = list(decision.phrase_ids)
+            if decision.alternatives:
+                clip.metadata["alternatives"] = list(decision.alternatives[:2])
         if asset:
             clip.metadata["source_title"] = asset.get("title", "")
             # 素材 URL/本地路径持久化到 metadata，供前端预览经 /api/asset/by-path 拉取真实媒体
@@ -2364,6 +2572,12 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
                 clip.metadata["url"] = src_url
             if src_local:
                 clip.metadata["local_path"] = src_local
+            if asset.get("shot_ref"):
+                clip.metadata["actual_shot_ref"] = str(asset["shot_ref"])
+            if asset.get("verification"):
+                clip.metadata["verification"] = str(asset["verification"])
+            if asset.get("evidence"):
+                clip.metadata["evidence"] = list(asset["evidence"])[:6]
             # 轮 82（版权链）：授权信息随 clip 落盘——成片署名/合规审计的数据源
             for k in ("license", "license_url", "author", "source_url"):
                 v = asset.get(k) or ""
