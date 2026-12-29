@@ -2470,6 +2470,72 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             return max(suggested, key=lambda a: a.get("score", 0))
         return None
 
+    async def _pick_usable_in_sec_via_grid(
+        self,
+        video_path: str,
+        target_duration_sec: float,
+        *,
+        workspace_root: str = "",
+        asset_id: str = "",
+        min_long_sec: float = 15.0,
+    ) -> tuple[float, dict[str, Any]]:
+        """通过语义能力 `video_timeline_grid` 为较长未索引视频挑选避开黑场的起剪点。
+
+        - 纯本地只读能力：不触发云端外发，工具不可用或视频短于 `min_long_sec` 时安全回退 `0.0`；
+        - 寻找满足目标时长的首个连续非黑帧窗口起点，避免从黑屏/转场生硬切入。
+        """
+        vp = Path(str(video_path or ""))
+        if not vp.is_file():
+            return 0.0, {}
+        if self.resolve_tool("video_timeline_grid") is None:
+            return 0.0, {}
+        try:
+            res = await asyncio.wait_for(
+                self.call_tool(
+                    "video_timeline_grid",
+                    video_path=str(vp),
+                    asset_id=asset_id,
+                    cols=4,
+                    rows=3,
+                    target_frames=12,
+                    max_pages=1,
+                    cell_width=240,
+                    workspace_root=workspace_root,
+                ),
+                timeout=30.0,
+            )
+        except Exception as exc:  # noqa: BLE001 — 网格辅助失败不阻断剪辑
+            logger.debug("EditAgent: video_timeline_grid 选段失败（回退 0.0s）: %s", exc)
+            return 0.0, {}
+
+        if getattr(res, "status", "") not in ("success", "ok") or not isinstance(res.output, dict):
+            return 0.0, {}
+
+        out = res.output
+        dur = float(out.get("duration_sec") or 0.0)
+        cells = [c for c in (out.get("cells") or []) if isinstance(c, dict)]
+        if dur < min_long_sec or not cells:
+            return 0.0, {"manifest_path": out.get("manifest_path", ""), "skipped_short": dur < min_long_sec}
+
+        need = max(0.5, float(target_duration_sec or 3.0))
+        max_start = max(0.0, dur - need)
+        chosen = 0.0
+        for cell in cells:
+            ts = float(cell.get("timestamp_sec") or 0.0)
+            if ts > max_start:
+                break
+            if not cell.get("is_black_frame") and not cell.get("decode_error"):
+                chosen = round(ts, 3)
+                break
+
+        return chosen, {
+            "manifest_path": out.get("manifest_path", ""),
+            "page_count": len(out.get("pages") or []),
+            "interval_sec": out.get("interval_sec", 0.0),
+            "cached": bool(out.get("cached", False)),
+            "chosen_in_sec": chosen,
+        }
+
     async def _attach_pv_preview(self, timeline: Timeline, context: Any) -> str:
         """用 PV 引擎给第一个「引擎化」字幕抽一张静帧，挂到 clip.metadata。
 
