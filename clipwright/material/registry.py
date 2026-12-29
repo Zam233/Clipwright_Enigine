@@ -49,53 +49,111 @@ class MaterialRegistry:
         ]
 
     @classmethod
+    def is_local_source(cls, source: MaterialSource) -> bool:
+        """判断素材源是否属于纯本地源（仅本地处理模式下唯一允许调用的源）。"""
+        if getattr(source, "is_local", False):
+            return True
+        sid = str(getattr(source, "source_id", "") or "").lower()
+        return sid.startswith(("local", "workspace_"))
+
+    @classmethod
+    async def search_detailed(
+        cls,
+        query: str,
+        top_k_per_source: int = 10,
+        source_ids: Optional[list[str]] = None,
+        media_type: str = "",
+        *,
+        local_only: bool = False,
+        per_source_timeout: float = 60.0,
+    ) -> tuple[list[MaterialSearchResult], list[dict[str, str]]]:
+        """并发跨源搜索，返回 ``(results, failures)``。
+
+        - ``source_ids is None`` → 未收窄，查全部已注册源；
+        - ``source_ids == []`` → 显式空允许集，立即返回空（不回落到全源）；
+        - ``local_only=True`` → 仅调用本地源，跳过一切远端源。
+        """
+        if source_ids is not None:
+            if len(source_ids) == 0:
+                return [], []
+            wanted = set(source_ids)
+            sources = [s for sid, s in cls._sources.items() if sid in wanted]
+        else:
+            sources = list(cls._sources.values())
+
+        if local_only:
+            sources = [s for s in sources if cls.is_local_source(s)]
+        if not sources:
+            return [], []
+
+        async def _query_one(src: MaterialSource) -> tuple[list[MaterialSearchResult], dict[str, str] | None]:
+            try:
+                results = await asyncio.wait_for(
+                    src.search(
+                        query,
+                        top_k=top_k_per_source,
+                        media_type=(media_type or "all"),
+                    ),
+                    timeout=per_source_timeout,
+                )
+                rows = [
+                    MaterialSearchResult(
+                        asset=asset,
+                        score=score,
+                        source_name=src.source_name,
+                    )
+                    for asset, score in (results or [])
+                ]
+                return rows, None
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "素材源 %s 搜索超时 (>%ss, skipped)",
+                    src.source_id, per_source_timeout,
+                )
+                return [], {"source_id": src.source_id, "reason": "timeout"}
+            except Exception as e:  # noqa: BLE001
+                logger.warning("素材源 %s 搜索失败 (skipped): %s", src.source_id, e)
+                return [], {"source_id": src.source_id, "reason": f"{type(e).__name__}: {str(e)[:120]}"}
+
+        gathered = await asyncio.gather(*(_query_one(src) for src in sources))
+        all_results: list[MaterialSearchResult] = []
+        failures: list[dict[str, str]] = []
+        for rows, fail in gathered:
+            all_results.extend(rows)
+            if fail is not None:
+                failures.append(fail)
+
+        # 按分数降序 + 稳定次级键排序，避免受来源返回顺序影响
+        all_results.sort(
+            key=lambda r: (
+                -float(r.score or 0.0),
+                str(r.source_name or ""),
+                str(getattr(r.asset, "id", "") or ""),
+            )
+        )
+        return all_results, failures
+
+    @classmethod
     async def search(
         cls,
         query: str,
         top_k_per_source: int = 10,
         source_ids: Optional[list[str]] = None,
         media_type: str = "",
+        *,
+        local_only: bool = False,
+        per_source_timeout: float = 60.0,
     ) -> list[MaterialSearchResult]:
-        """跨所有（或指定）素材源进行搜索。
-
-        每个源独立搜索，结果合并后按分数降序排列。
-        """
-        if source_ids:
-            sources = [s for sid, s in cls._sources.items() if sid in source_ids]
-        else:
-            sources = list(cls._sources.values())
-
-        all_results: list[MaterialSearchResult] = []
-        per_source_timeout = 60.0  # P2-30: 单源超时——慢源不再拖死整体检索
-        for src in sources:
-            try:
-                # 透传 media_type——源的类型过滤参数此前是死参数。
-                # 未声明该参的源经 **kwargs 吸收（MaterialSource 基类有 **kwargs）
-                # P2-30/P2-55: 单源 wait_for 超时 + 异常降级为空结果（不拖垮整场景）
-                # E2E 2026-10-28：**默认值必须是 "all"**。之前这里透传的是空串
-                # ""，而所有素材源都写 if media_type in ("video", "all") ——
-                # 空串两个分支都不进 → 每个源静默返回 []，43 个场景全空候选，
-                # 剪辑只能退化成"纯背景+文字"。这是本轮最贵的一个字符。
-                results = await asyncio.wait_for(
-                    src.search(query, top_k=top_k_per_source,
-                               media_type=(media_type or "all")),
-                    timeout=per_source_timeout,
-                )
-                for asset, score in results:
-                    all_results.append(MaterialSearchResult(
-                        asset=asset,
-                        score=score,
-                        source_name=src.source_name,
-                    ))
-            except asyncio.TimeoutError:
-                logger.warning("素材源 %s 搜索超时 (>%ss, skipped)",
-                               src.source_id, per_source_timeout)
-            except Exception as e:
-                logger.warning("素材源 %s 搜索失败 (skipped): %s", src.source_id, e)
-
-        # 按分数降序排列
-        all_results.sort(key=lambda r: r.score, reverse=True)
-        return all_results
+        """跨所有（或指定）素材源进行搜索。"""
+        results, _ = await cls.search_detailed(
+            query=query,
+            top_k_per_source=top_k_per_source,
+            source_ids=source_ids,
+            media_type=media_type,
+            local_only=local_only,
+            per_source_timeout=per_source_timeout,
+        )
+        return results
 
     @classmethod
     async def get_asset(cls, source_id: str, asset_id: str) -> MaterialAsset | None:
