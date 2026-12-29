@@ -74,25 +74,44 @@ def load_indexes(
     *,
     sha256: str = "",
     include_library: bool = True,
+    policy: Any = None,
 ) -> list[ContentIndex]:
-    """加载本地索引（可用 `sha256` 限定单素材；默认项目库 + 公共素材库）。
+    """加载本地索引（可用 `sha256` 限定单素材；受 `MaterialScopePolicy` 严格隔离）。
 
     读索引是纯文件操作，不做任何模型调用——所以"总结/过滤"这类问答是**零成本**的。
     """
     from clipwright.services import content_index as ci
 
+    eff_include_lib = bool(include_library)
+    target_projects: list[str] = []
+    if policy is not None:
+        eff_include_lib = eff_include_lib and bool(getattr(policy, "include_library", True))
+        eff_pids = list(policy.effective_project_ids()) if hasattr(policy, "effective_project_ids") else []
+        if project_id:
+            if eff_pids:
+                target_projects = [project_id] if project_id in eff_pids else []
+            else:
+                target_projects = [project_id]
+        else:
+            target_projects = eff_pids
+    elif project_id:
+        target_projects = [project_id]
+
     out: list[ContentIndex] = []
     seen: set[str] = set()
     targets: list[tuple[str | None, list[Path]]] = []
     if sha256:
-        targets.append((project_id, [ci.index_path(sha256, project_id)]))
-        if include_library and project_id:
+        for pid in target_projects:
+            targets.append((pid, [ci.index_path(sha256, pid)]))
+        if eff_include_lib:
             targets.append((None, [ci.index_path(sha256, None)]))
     else:
-        if project_id:
-            targets.append((project_id, ci.local_index_files(project_id)))
-        if include_library:
+        for pid in target_projects:
+            targets.append((pid, ci.local_index_files(pid)))
+        if eff_include_lib:
             targets.append((None, ci.local_index_files(None)))
+    allowed_set = set(target_projects)
+    project_only = bool(getattr(policy, "project_only", False)) if policy is not None else False
     for pid, files in targets:
         for path in files:
             if not path.exists():
@@ -100,6 +119,10 @@ def load_indexes(
             idx = ci.load_index(path.stem, pid)
             if idx is None or idx.sha256 in seen:
                 continue
+            if project_only and allowed_set:
+                idx_pid = str((idx.sources or {}).get("project_id") or pid or "")
+                if idx_pid and idx_pid not in allowed_set:
+                    continue
             seen.add(idx.sha256)
             out.append(idx)
     return out
