@@ -271,6 +271,10 @@ class MaterialInput(BaseModel):
         default=None,
         description="断点续跑：同一输入摘要下的已完成场景与部分候选（stage_subagent 注入）",
     )
+    scope_policy: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="素材来源与本地处理策略（MaterialScopePolicy JSON）",
+    )
 
 
 class MaterialOutput(AgentOutputBase):
@@ -279,6 +283,10 @@ class MaterialOutput(AgentOutputBase):
     candidate_clips: list[dict[str, Any]] = Field(
         default_factory=list,
         description="候选素材列表 [{asset_id, scene_index, score, ...}]",
+    )
+    material_gaps: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="结构化素材缺口列表（MaterialGap JSON）",
     )
     material_notes: list[str] = Field(default_factory=list, exclude=True)
 
@@ -309,6 +317,18 @@ class EditInput(BaseModel):
         default_factory=list,
         description="子 Agent 可用图片资产 [{path, tags, description}]（含主 Agent 新生成的图片）",
     )
+    material_gaps: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="素材阶段上报的结构化缺口（MaterialGap JSON）",
+    )
+    scope_policy: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="素材来源与本地处理策略（MaterialScopePolicy JSON）",
+    )
+    locks: dict[str, Any] = Field(
+        default_factory=dict,
+        description="既有片段/轨道锁定约束（asset/source_window/timeline_slot）",
+    )
 
 
 class EditOutput(AgentOutputBase):
@@ -316,6 +336,18 @@ class EditOutput(AgentOutputBase):
     agent_name: str = "edit_agent"
     timeline: Optional[Timeline] = Field(default=None)
     edit_notes: list[str] = Field(default_factory=list)
+    cut_decisions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="不可变单刀剪辑决定（CutDecision JSON）",
+    )
+    sound_intents: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="声画边界与原声意图（SoundIntent JSON）",
+    )
+    edit_gaps: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="剪辑阶段发现的结构化缺口（MaterialGap JSON）",
+    )
 
 
 class AnimationInput(BaseModel):
