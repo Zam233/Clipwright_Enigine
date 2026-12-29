@@ -2689,6 +2689,16 @@ class AnimationAgent(BaseAgent[AnimationInput, AnimationOutput]):
                 except Exception:  # noqa: BLE001
                     pass
 
+            # M3-05：记录当前局部重排锚点版本，供 timeline_finalize 复验跨轨一致性
+            _anchor_ver = int((getattr(timeline, "metadata", None) or {}).get("local_retime_version") or 0)
+            for _tr in (getattr(timeline, "tracks", None) or []):
+                if str(getattr(_tr, "kind", "")) in ("animation", "text", "ClipKind.ANIMATION", "ClipKind.TEXT"):
+                    for _cl in (getattr(_tr, "clips", None) or []):
+                        _cm = dict(getattr(_cl, "metadata", None) or {})
+                        _cm["anchor_version"] = _anchor_ver
+                        _cm.pop("stale_anchor", None)
+                        _cl.metadata = _cm
+
             return AnimationOutput(
                 decision=AgentDecision.PASS,
                 timeline=timeline,
