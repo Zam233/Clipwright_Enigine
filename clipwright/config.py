@@ -491,6 +491,18 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices(
             "ANIMATION_FACT_JUDGE", "CLIPWRIGHT_ANIMATION_FACT_JUDGE"),
     )
+    # 素材检索与全片剪辑分阶段放量开关（off | shadow | on）；
+    # 权限隔离、锁保护、幂等和预算硬约束不随开关关闭。
+    material_retrieval_mode: str = Field(
+        default="off",
+        validation_alias=AliasChoices(
+            "MATERIAL_RETRIEVAL_MODE", "CLIPWRIGHT_MATERIAL_RETRIEVAL_MODE"),
+    )
+    edit_planning_mode: str = Field(
+        default="off",
+        validation_alias=AliasChoices(
+            "EDIT_PLANNING_MODE", "CLIPWRIGHT_EDIT_PLANNING_MODE"),
+    )
     # 域名治理（PRD web-search-fetch M3）：白名单非空 = 只放行其中域名；
     # 黑名单永远优先。逗号/分号/空白分隔，子域按后缀匹配。
     web_assets_allowed_domains: str = Field(
