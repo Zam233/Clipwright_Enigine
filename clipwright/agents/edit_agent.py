@@ -2489,11 +2489,19 @@ class EditAgent(BaseAgent[EditInput, EditOutput]):
             return 0.0, {}
         if self.resolve_tool("video_timeline_grid") is None:
             return 0.0, {}
+        # 遵循不变量 #18：若视频位于工作区内，传相对工作区路径以通过 ToolRegistry 路径校验
+        tool_video_path = str(vp)
+        if workspace_root:
+            try:
+                ws_root = Path(workspace_root).expanduser().resolve()
+                tool_video_path = vp.resolve().relative_to(ws_root).as_posix()
+            except ValueError:
+                tool_video_path = str(vp)
         try:
             res = await asyncio.wait_for(
                 self.call_tool(
                     "video_timeline_grid",
-                    video_path=str(vp),
+                    video_path=tool_video_path,
                     asset_id=asset_id,
                     cols=4,
                     rows=3,
