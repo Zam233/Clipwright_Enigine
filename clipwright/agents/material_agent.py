@@ -1008,6 +1008,90 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 else []
             )
 
+            # ── M4-02：任务级 Web 共享候选池（WEB-02..WEB-06）──
+            # 仅在允许外部源且注册表存在真实外部源时启用；保留单场逻辑作开关回滚与纯本地兼容。
+            web_pool_allocations: dict[int, list[dict[str, Any]]] = {}
+            web_pool_snapshot: dict[str, Any] = {}
+            _ws_root_str = str((context.extra_params or {}).get("workspace_root") or "").strip()
+            _allowed_src_set = set(source_ids) if source_ids is not None else None
+            _has_external_sources = any(
+                (MaterialRegistry.get(s["id"]) is not None)
+                and (not MaterialRegistry.is_local_source(MaterialRegistry.get(s["id"])))  # type: ignore[arg-type]
+                and (_allowed_src_set is None or s["id"] in _allowed_src_set)
+                for s in MaterialRegistry.list()
+            )
+            if (
+                bool(getattr(settings, "web_pool_enabled", True))
+                and scope_policy.allow_external_sources
+                and _has_external_sources
+                and _pending_indices
+            ):
+                from clipwright.services.web_material_pool import (
+                    WebCandidatePool,
+                    build_web_search_plan,
+                )
+
+                _full_queries: list[list[str] | None] = [None] * len(scenes)
+                for _pos, _orig_i in enumerate(_pending_indices):
+                    if batch_queries and _pos < len(batch_queries):
+                        _full_queries[_orig_i] = batch_queries[_pos]
+
+                _web_plan = build_web_search_plan(
+                    scenes,
+                    scene_needs=scene_needs,
+                    per_scene_queries=_full_queries,
+                    policy=scope_policy,
+                    skip_scene_indices=set(_reuse.keys()),
+                )
+                if _web_plan.get("clusters"):
+                    _web_pool = WebCandidatePool(
+                        policy=scope_policy,
+                        target_orientation=pref_orientation,
+                        persona_style=" ".join(persona_style_keywords),
+                        budget=_web_plan["budget"],
+                        source_ids=source_ids,
+                    )
+                    await _web_pool.populate_from_plan(_web_plan, media_type="all", top_k=8)
+                    if use_vision_llm and scope_policy.allow_cloud_processing:
+                        _all_exclusions = [
+                            ex for n in scene_needs for ex in (n.exclusions or [])
+                        ]
+                        await _web_pool.triage_with_preview_grid(
+                            scene_intent=brief_material_hint or " ".join(persona_style_keywords),
+                            exclusions=_all_exclusions,
+                            workspace_root=_ws_root_str or None,
+                        )
+                    _elig = list(_web_plan.get("eligible_scene_indices") or [])
+                    web_pool_allocations = _web_pool.allocate_globally(
+                        scenes,
+                        eligible_scene_indices=_elig,
+                        scene_needs=scene_needs,
+                        per_scene_queries=_full_queries,
+                    )
+                    _refined = await _web_pool.refine_gaps(scenes, web_pool_allocations)
+                    if _refined > 0:
+                        web_pool_allocations = _web_pool.allocate_globally(
+                            scenes,
+                            eligible_scene_indices=_elig,
+                            scene_needs=scene_needs,
+                            per_scene_queries=_full_queries,
+                        )
+                    web_pool_snapshot = _web_pool.write_snapshot(
+                        web_pool_allocations,
+                        workspace_root=_ws_root_str or None,
+                    )
+                    add_event(
+                        context.pipeline_id,
+                        "material",
+                        "info",
+                        (
+                            f"web_pool_built: candidates={web_pool_snapshot.get('total_candidates', 0)}, "
+                            f"queries_used={web_pool_snapshot.get('budget', {}).get('used_total', 0)}, "
+                            f"budget_remaining={web_pool_snapshot.get('budget', {}).get('remaining_total', 0)}, "
+                            f"circuit_open={web_pool_snapshot.get('circuit_open_sources', [])}"
+                        ),
+                    )
+
             sem = asyncio.Semaphore(scene_concurrency)
 
             async def _process_scene(
@@ -1030,6 +1114,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                         scene_need=scene_needs[i] if i < len(scene_needs) else None,
                         index_version=_IDX_VER,
                         retrieval_mode=retrieval_mode,
+                        web_pool_assets=(web_pool_allocations.get(i) if web_pool_snapshot else None),
                     )
 
             results = await asyncio.gather(
@@ -1089,6 +1174,13 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             notes: list[str] = []
             if use_vision_llm:
                 notes.append(f"视觉LLM分析已启用 (每候选 {vision_frame_count} 帧)")
+            if web_pool_snapshot:
+                _wb = web_pool_snapshot.get("budget") or {}
+                notes.append(
+                    f"Web 共享候选池：{web_pool_snapshot.get('total_candidates', 0)} 条去重候选，"
+                    f"外部请求 {_wb.get('used_total', 0)}/{_wb.get('max_requests_per_task', 40)}，"
+                    f"版权链 {len(web_pool_snapshot.get('license_manifest') or [])} 条"
+                )
             if _reuse:
                 notes.append(f"断点续跑：复用 {len(_reuse)} 场已完成候选，仅重试 {len(_pending_indices)} 场")
 
@@ -1339,82 +1431,122 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
         # 单文件上限：素材站的"原始尺寸"直链常见 20–40MB，20MB 的默认上限会把它们全挡掉
         max_bytes = int(os.environ.get("CLIPWRIGHT_MATERIAL_FETCH_MAX_BYTES", str(60 * 1024 * 1024)))
 
-        targets: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        from clipwright.services.web_material_pool import verify_downloaded_media
+
+        targets: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
         skipped_images = 0
         _VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v")
-        _IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
         for clip in candidate_clips:
-            for asset in (clip.get("suggested_assets") or [])[:1]:
-                if not isinstance(asset, dict):
-                    continue
+            suggested = [a for a in (clip.get("suggested_assets") or []) if isinstance(a, dict)]
+            if not suggested:
+                continue
+            # 若首选已有有效本地路径，跳过下载
+            if str(suggested[0].get("local_path") or "").strip():
+                continue
+            # 收集该场景可下载的视频候选链（首选 + 最多 2 个备选，用于坏文件自动回退）
+            video_chain: list[dict[str, Any]] = []
+            for asset in suggested[:3]:
                 if str(asset.get("local_path") or "").strip():
                     continue
                 url = str(asset.get("url") or "")
                 if not url.startswith(("http://", "https://")):
                     continue
-                # 只下**视频**：编辑阶段只会 trim 视频（图片目前没有"静帧成片"的工具能力），
-                # 把图片也下下来只会占盘 + 让 edit 白试一次。图片候选保留 URL 供人工/后续使用。
                 kind = str(asset.get("type") or "")
                 is_video = kind == "video" or url.split("?")[0].lower().endswith(_VIDEO_EXT)
                 if not is_video:
-                    skipped_images += 1
+                    if asset is suggested[0]:
+                        skipped_images += 1
                     continue
-                targets.append((clip, asset))
+                video_chain.append(asset)
+            if video_chain:
+                targets.append((clip, video_chain))
         if not targets:
             return {"attempted": 0, "ok": 0, "reason": "", "skipped_images": skipped_images}
         targets = targets[:max_items]
 
-        stats: dict[str, Any] = {"attempted": 0, "ok": 0, "reason": "", "skipped_images": skipped_images}
+        stats: dict[str, Any] = {
+            "attempted": 0, "ok": 0, "fallback_used": 0,
+            "reason": "", "skipped_images": skipped_images,
+        }
         stop = {"value": False}
         consecutive_fail = {"n": 0}
         lock = asyncio.Lock()
         sem = asyncio.Semaphore(max(1, concurrency))
 
-        async def _one(clip: dict[str, Any], asset: dict[str, Any]) -> None:
+        async def _download_and_verify(asset: dict[str, Any]) -> tuple[bool, Any, dict[str, Any], str]:
+            res = None
+            err = ""
+            for attempt in range(2):
+                try:
+                    res = await web_assets.fetch_and_store(
+                        str(asset.get("url") or ""),
+                        root=root,
+                        title=str(asset.get("title") or ""),
+                        skip_robots=True,
+                        max_bytes=max_bytes,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 单条失败如实计
+                    res = None
+                    err = f"{type(exc).__name__}: {exc}"[:200]
+                else:
+                    err = "" if getattr(res, "ok", False) else str(getattr(res, "error", "") or "")
+                if res is not None and getattr(res, "ok", False):
+                    break
+                if attempt == 0:
+                    await asyncio.sleep(0.8)
+            if res is None or not getattr(res, "ok", False):
+                return False, res, {}, err or "download failed"
+
+            lp = str(getattr(res, "local_path", "") or "")
+            # 下载后实文件核验（WEB-05）：测试里若 mock fetch_and_store 未写实体文件则沿用原路径；
+            # 若真实落盘了文件，必须经 ffprobe 验证非空且可解码，损坏时自动触发备选回退。
+            if lp and Path(lp).exists():
+                ok_v, probe_info, v_err = await asyncio.to_thread(verify_downloaded_media, lp)
+                if not ok_v:
+                    return False, res, probe_info, f"实文件核验失败: {v_err}"
+                return True, res, probe_info, ""
+            return True, res, {}, ""
+
+        async def _one(clip: dict[str, Any], chain: list[dict[str, Any]]) -> None:
             async with sem:
                 async with lock:
                     if stop["value"]:
                         return
                     stats["attempted"] += 1
-                res = None
-                err = ""
-                # 单条最多试 2 次：CDN 抖动很常见（实测同一批 4 成功、3 个 ConnectError），
-                # 一次连不上就判该素材不可用太浪费；但也绝不多试，离线时不能等超时。
-                for attempt in range(2):
-                    try:
-                        res = await web_assets.fetch_and_store(
-                            str(asset.get("url") or ""),
-                            root=root,
-                            title=str(asset.get("title") or ""),
-                            # 这是素材源 API 直接给的媒体文件地址，不是爬站页面：
-                            # 跳过 robots.txt 往返（SSRF/域名治理仍在 fetch_and_store 里）
-                            skip_robots=True,
-                            max_bytes=max_bytes,
-                        )
-                    except Exception as exc:  # noqa: BLE001 — 单条失败如实计
-                        res = None
-                        err = f"{type(exc).__name__}: {exc}"[:200]
-                    else:
-                        err = "" if getattr(res, "ok", False) else str(getattr(res, "error", "") or "")
-                    if res is not None and getattr(res, "ok", False):
-                        break
-                    if attempt == 0:
-                        await asyncio.sleep(0.8)
-                async with lock:
-                    if res is not None and getattr(res, "ok", False):
-                        asset["local_path"] = str(getattr(res, "local_path", "") or "")
-                        asset["local_bytes"] = int(getattr(res, "bytes", 0) or 0)
-                        asset["local_sha256"] = str(getattr(res, "sha256", "") or "")
-                        stats["ok"] += 1
-                        consecutive_fail["n"] = 0
+
+                last_err = ""
+                for cand_pos, asset in enumerate(chain):
+                    ok_dl, res, probe_info, err = await _download_and_verify(asset)
+                    if ok_dl:
+                        async with lock:
+                            asset["local_path"] = str(getattr(res, "local_path", "") or "")
+                            asset["local_bytes"] = int(getattr(res, "bytes", 0) or 0)
+                            asset["local_sha256"] = str(getattr(res, "sha256", "") or "")
+                            if probe_info:
+                                asset["verified_probe"] = probe_info
+                                if probe_info.get("duration_sec"):
+                                    asset["duration_sec"] = probe_info["duration_sec"]
+                            # 若是通过备选候选成功，将其提升到 suggested_assets 首位供 edit 直接使用
+                            if cand_pos > 0:
+                                sug = clip.get("suggested_assets")
+                                if isinstance(sug, list) and asset in sug:
+                                    sug.remove(asset)
+                                    sug.insert(0, asset)
+                                stats["fallback_used"] += 1
+                            stats["ok"] += 1
+                            consecutive_fail["n"] = 0
                         return
+                    asset["download_error"] = err
+                    last_err = err
+
+                async with lock:
                     consecutive_fail["n"] += 1
-                    if not stats["reason"] and err:
-                        stats["reason"] = err
+                    if not stats["reason"] and last_err:
+                        stats["reason"] = last_err
                     if consecutive_fail["n"] >= breaker_after:
                         stop["value"] = True
 
-        await asyncio.gather(*(_one(c, a) for c, a in targets), return_exceptions=True)
+        await asyncio.gather(*(_one(c, ch) for c, ch in targets), return_exceptions=True)
         if stop["value"]:
             stats["reason"] = (stats["reason"] or "连续下载失败") + "（连续失败即停）"
         logger.info(
@@ -1441,6 +1573,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
         scene_need: Any = None,
         index_version: int = 0,
         retrieval_mode: str = "off",
+        web_pool_assets: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """处理单个场景：项目索引优先 + 向量/外部搜索（按权限）→ 时序复验 → 统一排名。"""
         from clipwright.services.material_retrieval import (
@@ -1489,7 +1622,32 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             need, scene, getattr(input_data, "image_assets", None) or [],
         )
 
-        can_query_registry = source_ids is None or len(source_ids) > 0
+        is_proof_need = str(getattr(need, "role", "") or "") == "proof"
+        if is_proof_need:
+            # WEB-04 硬边界：实证需求严禁由开放图库（web_stock）充数
+            web_pool_assets = None
+
+        # 如果任务级 Web 共享候选池已为本场景提供外部候选，跳过冗余逐场外部检索；
+        # proof 场景仅允许查询本地素材源，不向外部图库发请求。
+        effective_scene_source_ids = source_ids
+        if is_proof_need and MaterialRegistry.list():
+            local_only_ids = [
+                s["id"] for s in MaterialRegistry.list()
+                if MaterialRegistry.get(s["id"]) is not None
+                and MaterialRegistry.is_local_source(MaterialRegistry.get(s["id"]))  # type: ignore[arg-type]
+            ]
+            if effective_scene_source_ids is None:
+                effective_scene_source_ids = local_only_ids
+            else:
+                effective_scene_source_ids = [
+                    sid for sid in effective_scene_source_ids if sid in set(local_only_ids)
+                ]
+
+        use_pool_directly = web_pool_assets is not None
+        can_query_registry = (
+            (not use_pool_directly)
+            and (effective_scene_source_ids is None or len(effective_scene_source_ids) > 0)
+        )
         if local_only or not can_query_registry:
             search_queries = batch_query or ([str(k) for k in scene_keywords if k] or ([scene_title] if scene_title else []))
         else:
@@ -1516,7 +1674,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             return await _search_with_cache(
                 query,
                 top_k=5,
-                source_ids=source_ids if isinstance(source_ids, list) else None,
+                source_ids=effective_scene_source_ids if isinstance(effective_scene_source_ids, list) else None,
                 **extra_kw,
             )
 
@@ -1801,6 +1959,32 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
             else:
                 reselect_meta["triggered"] = False
 
+        # M4-02：若本场景由任务级 Web 共享候选池提供外部候选，将其合入 suggested
+        if web_pool_assets:
+            suggested = list(web_pool_assets)
+            best_score = max(best_score, float(suggested[0].get("score") or 0.0))
+
+        # WEB-04 兜底护栏：任何路径下，role="proof" 场景都不得保留 web_stock 候选
+        if is_proof_need and suggested:
+            filtered_proof = []
+            for cand in suggested:
+                origin = str(
+                    cand.get("source_origin")
+                    or (cand.get("metadata") or {}).get("source_origin")
+                    or ""
+                ).lower()
+                src_id = str(cand.get("source") or "").strip()
+                src_obj = MaterialRegistry.get(src_id) if src_id else None
+                is_external_stock = (
+                    origin == "web_stock"
+                    or (src_obj is not None and not MaterialRegistry.is_local_source(src_obj))
+                )
+                if not is_external_stock:
+                    filtered_proof.append(cand)
+            suggested = filtered_proof
+            if not suggested:
+                best_score = 0.0
+
         # 合并项目镜头/向量/工作区图片与外部源候选（项目优先、同文件不同窗口保留、统一重赋 1-based rank）
         if proj_cands or img_cands or (project_indexes and retrieval_mode in ("on", "shadow")):
             explicit_hits = [c for c in proj_cands if c.get("channel") == "explicit"]
@@ -1871,7 +2055,7 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 best_score = max(best_score, float(suggested[0].get("final_score") or 0.0))
 
         if not suggested and not scene_gaps:
-            scene_gaps.append({
+            gap_item: dict[str, Any] = {
                 "schema_version": 1,
                 "need_id": need.need_id,
                 "scene_ids": list(need.scene_ids),
@@ -1880,7 +2064,11 @@ class MaterialAgent(BaseAgent[MaterialInput, MaterialOutput]):
                 "reason": "no_match",
                 "stage": "material",
                 "next_actions": ["upload_project_material", "broaden_query"],
-            })
+            }
+            if is_proof_need:
+                gap_item["detail"] = "实证需求(proof)禁止使用外部图库充数，请补充本地实拍素材或改用图表动画"
+                gap_item["next_actions"] = ["upload_project_material", "use_data_animation"]
+            scene_gaps.append(gap_item)
 
         return {
             "scene_index": i,
