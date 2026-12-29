@@ -1950,7 +1950,12 @@ class RequirementsService:
             found = self._find_clip(timeline, cid)
             if not found:
                 continue
-            _track, clip = found
+            track, clip = found
+            # M1-06/M1-07：轨道锁或资产锁生效时禁止静默替换素材，保留原稿并说明冲突
+            clip_locks = (clip.metadata or {}).get("locks") if isinstance(clip.metadata, dict) else {}
+            if getattr(track, "locked", False) or (isinstance(clip_locks, dict) and clip_locks.get("lock_asset")):
+                notes.append(f"片段 {cid} 已锁定（轨道锁或素材锁），保留原素材未替换")
+                continue
             clip_text = clip.text if isinstance(getattr(clip, "text", None), str) else None
             scene_title = clip_text or clip.metadata.get("source_title") or "选中片段"
             scene = {
@@ -1980,10 +1985,12 @@ class RequirementsService:
                 continue
             candidates = list(getattr(out, "candidate_clips", None) or [])
             asset = None
+            alternatives: list[dict[str, Any]] = []
             if candidates:
                 suggested = candidates[0].get("suggested_assets") or []
                 if suggested:
                     asset = suggested[0]
+                    alternatives = [dict(a) for a in suggested[1:3] if isinstance(a, dict)]
             # 空值守卫：无候选/无注册素材源时保持原片段，不得 IndexError
             new_asset_id = ""
             if asset:
@@ -1992,6 +1999,13 @@ class RequirementsService:
                 notes.append("未找到替代素材，已保留原片段")
                 continue
             clip.asset_id = new_asset_id
+            clip.source_asset_id = str(asset.get("asset_id") or new_asset_id)
+            if not (isinstance(clip_locks, dict) and clip_locks.get("lock_source_window")):
+                if asset.get("source_in_sec") is not None:
+                    clip.source_start_sec = float(asset["source_in_sec"])
+                    clip.source_offset_sec = max(0.0, float(asset["source_in_sec"]))
+                if asset.get("source_out_sec") is not None:
+                    clip.source_end_sec = float(asset["source_out_sec"])
             merged = dict(clip.metadata or {})
             if asset.get("url"):
                 merged["url"] = asset["url"]
@@ -1999,6 +2013,17 @@ class RequirementsService:
                 merged["local_path"] = asset["local_path"]
             if asset.get("title"):
                 merged["source_title"] = asset["title"]
+            if asset.get("window_id"):
+                merged["actual_window_id"] = str(asset["window_id"])
+            if asset.get("shot_ref"):
+                merged["actual_shot_ref"] = str(asset["shot_ref"])
+            if asset.get("verification"):
+                merged["verification"] = str(asset["verification"])
+            if asset.get("evidence"):
+                merged["evidence"] = list(asset["evidence"])[:6]
+            if alternatives:
+                merged["alternatives"] = alternatives
+            merged["media_mode"] = "direct_source"
             merged.setdefault("label", f"v_{cid}")
             clip.metadata = merged
             notes.append(f"片段 {cid} 已更换素材")
