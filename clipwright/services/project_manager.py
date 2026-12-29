@@ -23,6 +23,18 @@ def _safe_id(project_id: str) -> str:
     return project_id
 
 
+class ProjectRevisionConflict(RuntimeError):
+    """项目乐观并发修订冲突（M4-01）：客户端或自动同步基于过期 revision 写入。"""
+
+    def __init__(self, project_id: str, expected_revision: int, actual_revision: int) -> None:
+        self.project_id = project_id
+        self.expected_revision = int(expected_revision)
+        self.actual_revision = int(actual_revision)
+        super().__init__(
+            f"Project {project_id} revision conflict: expected {self.expected_revision}, actual {self.actual_revision}"
+        )
+
+
 class ProjectManager:
     """Manages project JSON files on disk."""
 
@@ -78,6 +90,7 @@ class ProjectManager:
         return {
             "id": data.get("id"),
             "name": data.get("name"),
+            "revision": int(data.get("revision") or 0),
             "folder": data.get("folder", ""),
             "tags": data.get("tags", []),
             "created_at": data.get("created_at"),
@@ -116,6 +129,7 @@ class ProjectManager:
         data = {
             "id": project_id,
             "name": name or f"Project {project_id[-8:]}",
+            "revision": 1,
             "timeline": timeline,
             "persona_id": persona_id,
             "plugin_id": plugin_id,
@@ -130,13 +144,30 @@ class ProjectManager:
         logger.info("项目已创建: %s", project_id)
         return data
 
-    def save(self, project_id: str, project_data: dict[str, Any]) -> dict[str, Any]:
-        """Update existing project (create NOT allowed here). Returns full dict."""
+    def revision_of(self, project_id: str) -> int:
+        """读取项目当前单调修订号（老工程缺省返回 0）。"""
+        _safe_id(project_id)
+        data = self._read_json(project_id)
+        if data is None:
+            raise FileNotFoundError(f"Project {project_id} not found")
+        return int(data.get("revision") or 0)
+
+    def save(
+        self,
+        project_id: str,
+        project_data: dict[str, Any],
+        *,
+        expect_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Update existing project with optional optimistic revision guard (M4-01)."""
         _safe_id(project_id)
         with self._save_lock:  # 轮 81：读-改-写加锁，防并发丢更新
             existing = self._read_json(project_id)
             if existing is None:
                 raise FileNotFoundError(f"Project {project_id} not found")
+            current_rev = int(existing.get("revision") or 0)
+            if expect_revision is not None and current_rev != int(expect_revision):
+                raise ProjectRevisionConflict(project_id, int(expect_revision), current_rev)
             # P0-01：timeline 形状防御——save 是整体覆盖语义，残缺 timeline
             # （无 tracks 或 tracks 非 list）会顶掉磁盘上的完整时间线，直接忽略
             incoming_timeline = project_data.get("timeline")
@@ -150,12 +181,14 @@ class ProjectManager:
                 project_data = {
                     k: v for k, v in project_data.items() if k != "timeline"
                 }
-            # Merge: caller data overrides, but id is immutable
-            existing.update(project_data)
+            # Merge: caller data overrides, but id & revision are manager-owned
+            cleaned = {k: v for k, v in project_data.items() if k not in ("id", "revision")}
+            existing.update(cleaned)
             existing["id"] = project_id  # enforce immutable
+            existing["revision"] = current_rev + 1
             existing["updated_at"] = self._now()
             self._write_json(project_id, existing)
-        logger.info("项目已保存: %s", project_id)
+        logger.info("项目已保存: %s (r%d)", project_id, existing["revision"])
         return existing
 
     def load(self, project_id: str) -> dict[str, Any] | None:
