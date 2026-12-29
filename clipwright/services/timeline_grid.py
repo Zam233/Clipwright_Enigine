@@ -36,8 +36,17 @@ from clipwright.schema.timeline_grid import (
     TimelineGridManifest,
 )
 from clipwright.services.web_assets import host_allowed, is_public_url
-from clipwright.tool.video import resolve_ffmpeg, resolve_ffprobe
 from clipwright.utils.timebase import seconds_to_ticks
+
+
+def _resolve_bin(kind: str) -> str:
+    """延迟解析 ffmpeg/ffprobe，避免 services ↔ tool 包初始化循环导入。"""
+    try:
+        from clipwright.tool.video import resolve_ffmpeg, resolve_ffprobe
+
+        return resolve_ffmpeg() if kind == "ffmpeg" else resolve_ffprobe()
+    except Exception:  # noqa: BLE001
+        return kind
 
 _STYLE_VERSION = "v1"
 _NICE_STEPS: tuple[float, ...] = (
@@ -112,7 +121,7 @@ def probe_video_meta(video_path: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"视频文件不存在: {vp}")
 
     cmd = [
-        resolve_ffprobe(),
+        _resolve_bin("ffprobe"),
         "-v", "quiet",
         "-print_format", "json",
         "-show_format",
@@ -328,7 +337,7 @@ async def _extract_frame_png(
         f"scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease,"
         f"pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2:color=0x141418"
     )
-    ffmpeg = resolve_ffmpeg()
+    ffmpeg = _resolve_bin("ffmpeg")
 
     async def _run(fast_seek: bool) -> tuple[bytes | None, str]:
         if fast_seek:
