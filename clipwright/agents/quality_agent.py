@@ -510,6 +510,53 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             ))
 
 
+        # M4-05：若存在已导出成片，调用真实解码复核并回填独立交付质量状态（不修改任务终态）
+        _exported_path = str(
+            getattr(input_data, "exported_video_path", "")
+            or (context.extra_params or {}).get("exported_video_path")
+            or ((getattr(timeline, "metadata", None) or {}).get("last_export_path"))
+            or ""
+        ).strip()
+        _all_gaps = list(getattr(input_data, "material_gaps", None) or []) + list(
+            getattr(input_data, "edit_gaps", None) or []
+        )
+        _audio_strat = str((context.extra_params or {}).get("audio_strategy") or "use_original_speech")
+        _delivery_status = "needs_material" if _all_gaps else "unverified"
+        if _exported_path:
+            try:
+                from clipwright.services.render_qa import verify_exported_timeline
+
+                _qa_res = verify_exported_timeline(
+                    _exported_path,
+                    timeline.model_dump(mode="json"),
+                    audio_strategy=_audio_strat,
+                    unresolved_gaps=_all_gaps,
+                )
+                _delivery_status = str(_qa_res.get("delivery_status") or _delivery_status)
+                for _item in _qa_res.get("issues") or []:
+                    if not isinstance(_item, dict):
+                        continue
+                    _kind = str(_item.get("kind") or "export_qa")
+                    _cat = "audio" if "audio" in _kind else "structure"
+                    issues.append(QualityIssue(
+                        severity=str(_item.get("severity") or "warning"),
+                        category=_cat,
+                        message=(
+                            f"导出解码复核[{_kind}] @{_item.get('time_sec', 0)}s："
+                            f"预期 {_item.get('expected')}，实测 {_item.get('actual')}"
+                        ),
+                        location=f"{_item.get('time_sec', 0)}s",
+                        clip_id=str(_item.get("clip_id") or ""),
+                        evidence=[
+                            f"expected={_item.get('expected')}",
+                            f"actual={_item.get('actual')}",
+                            f"suggestion={_item.get('suggestion')}",
+                        ],
+                    ))
+            except Exception as _qa_exc:  # noqa: BLE001
+                logger.warning("QualityAgent: 导出成片解码复核跳过: %s", _qa_exc)
+                _delivery_status = "unverified"
+
         # ── 判定 ──
         # 2026-11-15 用户裁定：主观语义/简报口径/类型一致性属于“请人工核对”的
         # 提示，不应把整条成片卡死在 render 之前。硬门禁只保留技术性类别
@@ -560,6 +607,7 @@ class QualityAgent(BaseAgent[QualityInput, QualityOutput]):
             redo_agent=redo_agent,
             score=score,
             redo_request=_redo,
+            delivery_status="failed" if errors else _delivery_status,
         )
 
     @staticmethod
