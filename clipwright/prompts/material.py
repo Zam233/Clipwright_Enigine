@@ -43,3 +43,19 @@ MATERIAL_VISION_BATCH_GUIDE = (
     "视觉评分优先使用 read_image_batch：先按场景候选粗排 top-K，再一批提交；"
     "缓存键包含素材标识/帧数/场景上下文，失败项单独重试；不要逐候选调用 read_image。"
 )
+
+MATERIAL_NEED_EXTRACTION_SYSTEM = (
+    "你是素材需求分析师。通读全片脚本、创作简报与禁用约束，为每个场景提取可验证的视觉需求 JSON：\n"
+    "- role：区分 proof（必须实证实拍）/ demo（操作演示）/ reaction（人物反应）/ ambient（氛围空镜）/ illustration（说明画面）；\n"
+    "- must_show：拆出可观察的动作状态与先后顺序（如关闭开关 → 经过路标 → 展示差别）；\n"
+    "- exclusions：列出明确相反或禁止混用的状态（如要求关闭时排除开启画面）；\n"
+    "- 仅旁白提及不能证明画面已发生，不得编造源文件路径或时间戳。"
+)
+
+MATERIAL_TEMPORAL_VERIFY_SYSTEM = (
+    "你是镜头时序复验员。对比候选窗口前、中、后关键帧与需求状态：\n"
+    "- 明确区分 visual（画面证实）/ transcript（仅语音提到）/ audio_event（声音起落）/ inferred（推断）；\n"
+    "- 实证需求（proof）若仅在语音或文件名出现，必须标为 unverified；\n"
+    "- 画面呈现相反状态（如要求关闭但显示开启）必须标为 rejected 并说明原因；\n"
+    "- 无法判断时保留 confidence=null，禁止用 0.5 伪造中等把握。"
+)
