@@ -162,6 +162,162 @@ def analyze_windows(
     return [analyze_window(video, float(w[0]), float(w[1])) for w in windows]
 
 
+def _audio_rms_window(video: str, start_sec: float, duration_sec: float) -> float | None:
+    """用 FFmpeg 解码指定时间窗的单声道音频并计算 RMS（无音轨返回 None）。"""
+    import math
+    import struct
+
+    cmd = [
+        "ffmpeg", "-v", "error", "-nostdin",
+        "-ss", f"{max(0.0, start_sec):.3f}", "-t", f"{max(0.05, duration_sec):.3f}",
+        "-i", video,
+        "-vn", "-ac", "1", "-ar", "8000",
+        "-f", "f32le", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0 or not res.stdout:
+        return None
+    count = len(res.stdout) // 4
+    if count <= 0:
+        return None
+    samples = struct.unpack(f"<{count}f", res.stdout[: count * 4])
+    sq = sum(s * s for s in samples) / float(count)
+    return round(math.sqrt(max(0.0, sq)), 6)
+
+
+def verify_exported_timeline(
+    video: str,
+    timeline: dict,
+    *,
+    audio_strategy: str = "use_original_speech",
+    unresolved_gaps: Sequence[dict] = (),
+) -> dict:
+    """实际解码导出成片并核对切点邻域的黑帧、冻帧、缺声与未验证项（M4-05 / REV-04）。
+
+    - 严格区分主动留黑（``intentional_black``）、主动静帧（``intentional_still``）、
+      主动静音（``bgm_or_silent_only`` / ``intentional_silence``）与真实故障；
+    - 返回独立的交付质量状态 ``verified | degraded | needs_material | unverified | failed``，
+      不修改任务终态。
+    """
+    from pathlib import Path
+
+    if not video or not Path(video).is_file() or not ffmpeg_available():
+        return {
+            "delivery_status": "unverified",
+            "checked_clips": 0,
+            "unverified_clips": 0,
+            "issues": [],
+            "reason": "video_or_ffmpeg_unavailable",
+        }
+
+    issues: list[dict] = []
+    checked = 0
+    unverified = 0
+    tracks = timeline.get("tracks") if isinstance(timeline, dict) else []
+    video_clips: list[dict] = []
+    for t in tracks or []:
+        if isinstance(t, dict) and str(t.get("kind") or "") == "video":
+            video_clips.extend(c for c in (t.get("clips") or []) if isinstance(c, dict))
+
+    for clip in video_clips:
+        start_s = float(clip.get("start_sec") or 0.0)
+        dur_s = float(clip.get("duration_sec") or 0.0)
+        if dur_s <= 0.1:
+            unverified += 1
+            continue
+        meta = clip.get("metadata") if isinstance(clip.get("metadata"), dict) else {}
+        sample_dur = min(dur_s, 1.2)
+        try:
+            raw, width, height = _gray_frames(video, start_s, sample_dur)
+            frame_bytes = width * height
+            frames = [raw[i * frame_bytes: (i + 1) * frame_bytes] for i in range(len(raw) // frame_bytes)]
+            checked += 1
+        except Exception as exc:  # noqa: BLE001
+            unverified += 1
+            issues.append({
+                "clip_id": str(clip.get("id") or ""),
+                "time_sec": round(start_s, 3),
+                "kind": "decode_unverified",
+                "severity": "warning",
+                "expected": "decodable_frames",
+                "actual": str(exc)[:120],
+                "suggestion": "retry_export_or_check_source",
+            })
+            continue
+
+        if not frames:
+            issues.append({
+                "clip_id": str(clip.get("id") or ""),
+                "time_sec": round(start_s, 3),
+                "kind": "missing_frames",
+                "severity": "error",
+                "expected": "non_empty_video_window",
+                "actual": "0_frames",
+                "suggestion": "recheck_source_offset",
+            })
+            continue
+
+        mean_luma = sum(sum(f) / len(f) for f in frames) / len(frames)
+        if mean_luma < 12.0 and not meta.get("intentional_black"):
+            issues.append({
+                "clip_id": str(clip.get("id") or ""),
+                "time_sec": round(start_s, 3),
+                "kind": "unexpected_black_frame",
+                "severity": "error",
+                "expected": "visible_content",
+                "actual": f"mean_luma={mean_luma:.1f}",
+                "suggestion": "check_source_window_or_trim",
+            })
+
+        if len(frames) > 1 and dur_s >= 1.5 and not meta.get("intentional_still") and str(clip.get("kind") or "") != "image":
+            diffs = sum(sum(abs(a - b) for a, b in zip(prev, cur)) for prev, cur in zip(frames, frames[1:]))
+            motion = diffs / ((len(frames) - 1) * frame_bytes)
+            if motion < 0.05 and not meta.get("allow_static_clip"):
+                issues.append({
+                    "clip_id": str(clip.get("id") or ""),
+                    "time_sec": round(start_s, 3),
+                    "kind": "unexpected_freeze_frame",
+                    "severity": "warning",
+                    "expected": "video_motion",
+                    "actual": f"motion={motion:.4f}",
+                    "suggestion": "check_decoder_or_mark_still",
+                })
+
+        if audio_strategy != "bgm_or_silent_only" and not meta.get("intentional_silence"):
+            rms = _audio_rms_window(video, start_s, sample_dur)
+            if rms is not None and rms < 1e-4 and meta.get("expect_audio"):
+                issues.append({
+                    "clip_id": str(clip.get("id") or ""),
+                    "time_sec": round(start_s, 3),
+                    "kind": "unexpected_audio_dropout",
+                    "severity": "error",
+                    "expected": "audible_speech_or_sound",
+                    "actual": f"rms={rms:.6f}",
+                    "suggestion": "check_audio_mix_and_offset",
+                })
+
+    has_error = any(i.get("severity") == "error" for i in issues)
+    has_warn = any(i.get("severity") == "warning" for i in issues)
+    if has_error:
+        delivery_status = "failed"
+    elif unresolved_gaps:
+        delivery_status = "needs_material"
+    elif checked == 0 or unverified > 0:
+        delivery_status = "unverified"
+    elif has_warn:
+        delivery_status = "degraded"
+    else:
+        delivery_status = "verified"
+
+    return {
+        "delivery_status": delivery_status,
+        "checked_clips": checked,
+        "unverified_clips": unverified,
+        "issues": issues,
+        "unresolved_gaps": len(list(unresolved_gaps)),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -186,5 +342,5 @@ if __name__ == "__main__":  # pragma: no cover
 
 __all__ = [
     "ANALYSIS_FPS", "ANALYSIS_WIDTH", "BANDS", "INK_THRESHOLD", "WindowStats",
-    "analyze_window", "analyze_windows", "ffmpeg_available",
+    "analyze_window", "analyze_windows", "ffmpeg_available", "verify_exported_timeline",
 ]

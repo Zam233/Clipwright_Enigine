@@ -126,7 +126,23 @@ def save_index(index: ContentIndex, project_id: str | None = None) -> Path:
         except OSError:
             pass
         raise
-    return path
+    save_path = path
+    return save_path
+
+
+def delete_index(sha256: str, project_id: str | None = None) -> bool:
+    """删除指定项目/公共库下的内容索引文件（替换或删除素材时失效旧镜头）。"""
+    if not sha256:
+        return False
+    path = index_path(sha256, project_id)
+    if not path.exists():
+        return False
+    try:
+        path.unlink()
+        return True
+    except OSError as exc:
+        logger.warning("删除内容索引失败 %s: %s", path.name, exc)
+        return False
 
 
 def index_is_fresh(index: Optional[ContentIndex], sha256: str, fingerprint: str) -> bool:
@@ -644,6 +660,7 @@ async def build_index(
     keep_frames: bool = True,
     progress: ProgressFn | None = None,
     mirror: bool | None = None,
+    local_only: bool = False,
 ) -> ContentIndex:
     """构建（或复用）一段素材的内容索引。
 
@@ -819,7 +836,7 @@ async def build_index(
         except Exception as exc:  # 音频层失败不能拖垮索引
             logger.warning("音频事件检测失败（索引仍可用）: %s", exc)
 
-    if settings.content_index_asr and ranges:
+    if settings.content_index_asr and ranges and not local_only:
         try:
             from clipwright.services import content_audio as camod
 
@@ -841,6 +858,13 @@ async def build_index(
             speech_stats = stats
         except Exception as exc:
             logger.warning("转写对齐失败（索引仍可用）: %s", exc)
+
+    if project_id:
+        sources["project_id"] = str(project_id)
+    if local_only:
+        sources["local_only"] = "true"
+        if settings.content_index_asr:
+            sources.setdefault("speech", "skipped:local_only")
 
     index = ContentIndex(
         sha256=sha, asset_id=asset_id, asset_path=str(path),
@@ -876,7 +900,7 @@ async def build_index(
         # （转写默认关闭所以一直没暴露；顺手修掉）
         await _maybe_await(progress(0.97, "写入索引"))
 
-    should_mirror = settings.content_index_mirror_mongo if mirror is None else mirror
+    should_mirror = (False if local_only else (settings.content_index_mirror_mongo if mirror is None else mirror))
     if should_mirror:
         try:
             mirrored = await mirror_index(index)

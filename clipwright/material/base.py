@@ -3,9 +3,48 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from dataclasses import asdict, dataclass
+from typing import Any, Optional
 
 from clipwright.schema.material import MaterialAsset
+
+
+@dataclass(frozen=True)
+class WebSourceCapabilities:
+    """素材源能力声明（WEB-01）。
+
+    未显式覆写的第三方素材源自动获得安全保守的默认值，保证零破坏兼容。
+    """
+
+    is_local: bool = False
+    source_origin: str = "web_stock"
+    supports_video: bool = True
+    supports_photo: bool = True
+    supports_orientation: bool = False
+    supports_duration_filter: bool = False
+    supports_pagination: bool = False
+    supports_preview_storyboard: bool = False
+    rate_limit_per_hour: Optional[int] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def infer_orientation(width: int | None, height: int | None) -> str:
+    """按像素宽高推断标准方向：landscape / portrait / square。"""
+    try:
+        w = int(width or 0)
+        h = int(height or 0)
+    except (TypeError, ValueError):
+        return ""
+    if w <= 0 or h <= 0:
+        return ""
+    ratio = w / h
+    if ratio >= 1.08:
+        return "landscape"
+    if ratio <= 0.92:
+        return "portrait"
+    return "square"
 
 
 class MaterialSource(ABC):
@@ -16,6 +55,23 @@ class MaterialSource(ABC):
 
     source_id: str = ""
     source_name: str = ""
+    source_capabilities: Optional[WebSourceCapabilities] = None
+
+    @property
+    def capabilities(self) -> WebSourceCapabilities:
+        """返回该素材源的结构化能力声明。"""
+        if isinstance(self.source_capabilities, WebSourceCapabilities):
+            return self.source_capabilities
+        sid = str(getattr(self, "source_id", "") or "").lower()
+        local = bool(getattr(self, "is_local", False)) or sid.startswith(
+            ("local", "workspace_")
+        )
+        return WebSourceCapabilities(
+            is_local=local,
+            source_origin="workspace" if sid.startswith("workspace_") else (
+                "local_library" if local else "web_stock"
+            ),
+        )
 
     @abstractmethod
     async def search(

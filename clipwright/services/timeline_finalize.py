@@ -172,6 +172,35 @@ def assign_scene_spans(
     return tl
 
 
+def check_cross_track_anchor_versions(final_tl: dict) -> list[str]:
+    """核验跨轨锚点版本（M3-05）：后配音局部重排后，标记仍指向旧版本的动画/字幕片段。"""
+    if not isinstance(final_tl, dict):
+        return []
+    meta = final_tl.get("metadata") if isinstance(final_tl.get("metadata"), dict) else {}
+    retime_ver = int(meta.get("local_retime_version") or 0)
+    if retime_ver <= 0:
+        return []
+    stale_ids: list[str] = []
+    for tr in final_tl.get("tracks") or []:
+        if not isinstance(tr, dict):
+            continue
+        kind = str(tr.get("kind") or "")
+        if kind not in ("animation", "text", "caption"):
+            continue
+        for c in tr.get("clips") or []:
+            if not isinstance(c, dict):
+                continue
+            cmeta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+            if cmeta.get("category") == "credit":
+                continue
+            av = cmeta.get("anchor_version")
+            if av is not None and int(av) < retime_ver:
+                cmeta["stale_anchor"] = True
+                c["metadata"] = cmeta
+                stale_ids.append(str(c.get("id") or ""))
+    return stale_ids
+
+
 def finalize(
     final_tl: Optional[dict],
     *,
@@ -223,6 +252,20 @@ def finalize(
     except Exception:  # noqa: BLE001
         logger.exception("回填时间线幕归属失败（已忽略）")
 
+    # 跨轨锚点版本复验（M3-05：拒绝把过期锚点静默当作已对齐交付）
+    try:
+        stale_anchors = check_cross_track_anchor_versions(final_tl)
+        if stale_anchors:
+            logger.warning("%s 检测到 %d 条过期跨轨锚点: %s", pid, len(stale_anchors), stale_anchors[:5])
+            problem(
+                "stale_anchor_version",
+                f"{len(stale_anchors)} 条动画/字幕片段锚点版本落后于最新局部重排",
+                "tracks",
+                "相关动效或字幕时间可能已漂移，需按最新锚点重排",
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception("跨轨锚点版本复验失败（已忽略）")
+
     # 片尾授权名单（默认开；`credit_outro=false` 关闭）
     if params.get("credit_outro", True):
         try:
@@ -236,4 +279,5 @@ def finalize(
 
 
 __all__ = ["CREDIT_DUR_SEC", "CREDIT_MAX_SOURCES", "append_credit_outro",
-           "assign_scene_spans", "collect_credit_lines", "finalize"]
+           "assign_scene_spans", "check_cross_track_anchor_versions",
+           "collect_credit_lines", "finalize"]

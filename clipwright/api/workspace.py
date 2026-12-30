@@ -288,6 +288,48 @@ async def list_workspace_docs(project_id: str, max_chars: int = Query(default=20
             "count": len(items), "docs": items}
 
 
+@router.get("/{project_id}/analysis")
+async def workspace_analysis(
+    project_id: str,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    kind: str = Query(default=""),
+) -> dict[str, Any]:
+    """按资产分页返回工作区素材分析状态（MAT-01 / M4-04）。"""
+    from clipwright.services import recognition as rec_mod
+    from clipwright.services.workspace_index import analysis_entry_dto
+
+    ws = _ws(project_id)
+    if not ws.exists:
+        raise HTTPException(status_code=404, detail="工作区不存在")
+    registry = ws.load_registry()
+    raw_items = list((registry.get("materials") or {}).values())
+    if kind:
+        raw_items = [m for m in raw_items if m.get("kind") == kind]
+    raw_items.sort(key=lambda m: str(m.get("indexed_at") or ""), reverse=True)
+    total = len(raw_items)
+    page = raw_items[offset: offset + limit]
+    items: list[dict[str, Any]] = []
+    for m in page:
+        merged = dict(m)
+        aid = str(merged.get("sha256") or merged.get("asset_id") or "")
+        try:
+            rec = rec_mod.load_recognition(ws, aid) if aid else None
+        except Exception:  # noqa: BLE001
+            rec = None
+        merged["recognition_summary"] = rec_mod.recognition_summary(rec)
+        items.append(analysis_entry_dto(merged))
+    return {
+        "schema_version": 1,
+        "project_id": project_id,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(items)) < total,
+        "items": items,
+    }
+
+
 @router.get("/{project_id}/materials")
 async def list_materials(project_id: str, kind: str = Query(default="")) -> dict[str, Any]:
     ws = _ws(project_id)
@@ -806,10 +848,20 @@ async def delete_material(project_id: str, sha256: str,
     for rel, seen in list((registry.get("paths") or {}).items()):
         if seen.get("sha256") == sha256:
             (registry.get("paths") or {}).pop(rel, None)
+    from clipwright.services import workspace_index as idx_mod
+
+    inv = idx_mod.invalidate_asset_index(ws, sha256, registry=registry, save=False)
     ws.save_registry(registry)
     ws_mod.add_event(project_id, "info", f"已移除素材记录 {sha256[:8]}",
-                     {"purge": purge, "file": removed_file})
-    return {"ok": True, "sha256": sha256, "purged": bool(purge), "removed_file": removed_file}
+                     {"purge": purge, "file": removed_file, "index_deleted": inv.get("index_deleted")})
+    return {
+        "ok": True,
+        "sha256": sha256,
+        "purged": bool(purge),
+        "removed_file": removed_file,
+        "index_deleted": bool(inv.get("index_deleted")),
+        "generation": int(inv.get("generation") or 0),
+    }
 
 
 @router.get("/{project_id}/events")

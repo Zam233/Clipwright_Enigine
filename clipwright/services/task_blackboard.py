@@ -31,8 +31,8 @@ TIMELINE_STAGE_ORDER: dict[str, int] = {"edit": 1, "animation": 2, "audio": 3}
 #: 各阶段"会写哪些键"（供主 Agent 与审计使用，契约见 PRD §3.2）
 STAGE_WRITES: dict[str, tuple[str, ...]] = {
     "structure": ("script_skeleton", "scenes"),
-    "material": ("candidate_clips",),
-    "edit": ("timeline",),
+    "material": ("candidate_clips", "material_gaps"),
+    "edit": ("timeline", "cut_decisions", "sound_intents", "edit_gaps"),
     "animation": ("timeline", "animation_plan"),
     "audio": ("timeline", "final_timeline"),
     "quality": ("issues", "redo_agent"),
@@ -42,6 +42,8 @@ _BOARDS: dict[str, dict[str, Any]] = {}
 _OWNERS: dict[str, dict[str, dict[str, Any]]] = {}
 #: 每个 task 的写入代数：CAS 提交与前端“数据变了”都靠它（单调递增）
 _REV: dict[str, int] = {}
+#: 每个 (task_id, stage) 的最新有效 run_id，阻断旧 run 的迟到写入
+_ACTIVE_RUNS: dict[tuple[str, str], str] = {}
 _LOCK = threading.RLock()
 
 
@@ -89,24 +91,82 @@ def _bump(task_id: str) -> int:
     return _REV[tid]
 
 
-def commit(task_id: str, data: dict[str, Any], *, by: str = "",
-           expect_revision: int | None = None) -> tuple[bool, int, list[str]]:
-    """CAS 批量提交：`expect_revision` 不匹配则**一个键都不写**。
+def register_active_run(task_id: str, stage: str, run_id: str) -> None:
+    """登记 `(task_id, stage)` 的最新 run_id；后续旧 run 迟到提交会被拒绝。"""
+    tid = str(task_id or "").strip()
+    stg = str(stage or "").strip()
+    rid = str(run_id or "").strip()
+    if tid and stg and rid:
+        with _LOCK:
+            _ACTIVE_RUNS[(tid, stg)] = rid
 
-    返回 `(ok, current_revision, written_keys)`；冲突是正常结果，不是异常——
-    调用方据此记降级并重派，而不是把任务判死。
+
+def _validate_entry(key: str, value: Any, *, by: str = "") -> int:
+    """提交前单键预校验（不改任何全局状态），返回序列化字节数。"""
+    k = str(key)
+    if not k:
+        raise BlackboardError("key 不能为空")
+    if k == "timeline" and by not in TIMELINE_STAGE_ORDER:
+        raise BlackboardError(
+            f"{by or '匿名'} 不是时间线生产者"
+            f"（只允许 {'/'.join(TIMELINE_STAGE_ORDER)} 写 timeline）"
+        )
+    size = _size_of(value)
+    if size > MAX_BLACKBOARD_BYTES and not (
+        isinstance(value, dict) and str(value.get("path") or "").strip()
+    ):
+        raise BlackboardError(
+            f"黑板值过大（{size / 1024 / 1024:.1f}MB > {MAX_BLACKBOARD_BYTES / 1024 / 1024:.0f}MB）："
+            f"{k} 请改成文件指针 {{path, sha256}}"
+        )
+    return size
+
+
+def commit(task_id: str, data: dict[str, Any], *, by: str = "",
+           expect_revision: int | None = None,
+           run_id: str = "") -> tuple[bool, int, list[str]]:
+    """原子 CAS 批量提交：全批预校验通过且版本匹配才写入，否则一个键都不生效。
+
+    返回 ``(ok, current_revision, written_keys)``；冲突或旧 run 迟到返回 False，
+    不抛异常；结构/归属/大小非法仍抛 ``BlackboardError`` 且零部分写入。
     """
     tid = str(task_id)
     with _LOCK:
         current = revision(tid)
         if expect_revision is not None and int(expect_revision) != current:
             return False, current, []
-        written: list[str] = []
+        if run_id and by:
+            active = _ACTIVE_RUNS.get((tid, str(by)))
+            if active and active != str(run_id):
+                return False, current, []
+        staged: list[tuple[str, Any, int]] = []
         for key, value in (data or {}).items():
             if value is None:
                 continue
-            put(tid, str(key), value, by=by)
-            written.append(str(key))
+            k = str(key)
+            size = _validate_entry(k, value, by=by)
+            staged.append((k, value, size))
+        if not staged:
+            return True, current, []
+
+        board = _BOARDS.setdefault(tid, {})
+        owners = _OWNERS.setdefault(tid, {})
+        now = time.time()
+        written: list[str] = []
+        for k, value, size in staged:
+            previous = owner_of(tid, k)
+            board[k] = value
+            owners[k] = {
+                "by": str(by or ""),
+                "ts": now,
+                "bytes": size,
+                "previous_by": previous,
+                **({"run_id": str(run_id)} if run_id else {}),
+            }
+            written.append(k)
+            if previous and previous != by:
+                logger.info("黑板覆盖 %s.%s：%s → %s", tid, k, previous, by or "未知")
+        _bump(tid)
         return True, revision(tid), written
 
 
@@ -213,10 +273,13 @@ def reset(task_id: str = "") -> None:
         _BOARDS.pop(str(task_id), None)
         _OWNERS.pop(str(task_id), None)
         _REV.pop(str(task_id), None)
+        for pair in [p for p in _ACTIVE_RUNS if p[0] == str(task_id)]:
+            _ACTIVE_RUNS.pop(pair, None)
     else:
         _BOARDS.clear()
         _OWNERS.clear()
         _REV.clear()
+        _ACTIVE_RUNS.clear()
 
 
 def clear(task_id: str = "") -> None:

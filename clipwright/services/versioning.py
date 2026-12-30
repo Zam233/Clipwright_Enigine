@@ -104,6 +104,34 @@ class VersionManager:
         self._position = position
         return self._load_version(position)
 
+    def get_by_id(self, version_id: str) -> Optional[dict]:
+        """按稳定 version_id 读取版本快照（不受列表位置变化影响，M4-02）。"""
+        vid = str(version_id or "").strip()
+        if not vid:
+            return None
+        for idx, entry in enumerate(self._index):
+            if str(entry.get("version_id") or "") == vid:
+                return self._load_version(idx)
+        # 兜底：若快照文件仍在盘上但索引曾截断，直接读文件
+        snapshot_path = self._dir / f"{vid}.json"
+        if snapshot_path.is_file():
+            try:
+                return json.loads(snapshot_path.read_text(encoding="utf-8"))
+            except Exception as e:
+                logger.warning("按 ID 加载版本失败 %s: %s", vid, e)
+        return None
+
+    def goto_by_id(self, version_id: str) -> Optional[dict]:
+        """按稳定 version_id 恢复指定版本。"""
+        vid = str(version_id or "").strip()
+        if not vid:
+            return None
+        for idx, entry in enumerate(self._index):
+            if str(entry.get("version_id") or "") == vid:
+                self._position = idx
+                return self._load_version(idx)
+        return self.get_by_id(vid)
+
     def _load_version(self, position: int) -> Optional[dict]:
         """加载指定位置的版本数据。"""
         if position < 0 or position >= len(self._index):

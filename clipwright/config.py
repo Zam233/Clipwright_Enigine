@@ -327,6 +327,20 @@ class Settings(BaseSettings):
     content_index_mirror_mongo: bool = True
     # 云端多模态对（被选中的）镜头做画面描述；默认关（开启后产生视觉 API 成本）。
     content_index_visual_llm: bool = False
+
+    # --- 视频时间轴网格工具 & Web 素材库全片适配（M0-04）---
+    # 时间轴网格磁盘缓存上限（MB，按目录最旧 mtime 做 LRU 清理）
+    timeline_grid_cache_max_mb: int = 256
+    # 时间轴网格默认版式（4×4 = 16 格/页）
+    timeline_grid_default_cols: int = 4
+    timeline_grid_default_rows: int = 4
+    # Web 素材库任务级共享候选池开关（关闭可快速回退至逐场检索）
+    web_pool_enabled: bool = True
+    # 单任务 Web 素材源 API 请求预算上限（全源总计 / 单源）
+    web_search_max_requests_per_task: int = 40
+    web_search_max_requests_per_source: int = 20
+    # 下载前利用预览帧/缩略图拼合网格初筛开关
+    web_preview_grid_enabled: bool = True
     # 云端多模态每次索引最多调用多少个镜头（预算闸门；0 = 不限制，仍受月预算约束）。
     content_index_llm_max_shots: int = 12
     # 是否用 CLIP 零样本给镜头打标签（开放词表，能回答"找有咖啡杯的镜头"这类问题）。
@@ -490,6 +504,18 @@ class Settings(BaseSettings):
         default="llm",
         validation_alias=AliasChoices(
             "ANIMATION_FACT_JUDGE", "CLIPWRIGHT_ANIMATION_FACT_JUDGE"),
+    )
+    # 素材检索与全片剪辑分阶段放量开关（off | shadow | on）；
+    # 权限隔离、锁保护、幂等和预算硬约束不随开关关闭。
+    material_retrieval_mode: str = Field(
+        default="off",
+        validation_alias=AliasChoices(
+            "MATERIAL_RETRIEVAL_MODE", "CLIPWRIGHT_MATERIAL_RETRIEVAL_MODE"),
+    )
+    edit_planning_mode: str = Field(
+        default="off",
+        validation_alias=AliasChoices(
+            "EDIT_PLANNING_MODE", "CLIPWRIGHT_EDIT_PLANNING_MODE"),
     )
     # 域名治理（PRD web-search-fetch M3）：白名单非空 = 只放行其中域名；
     # 黑名单永远优先。逗号/分号/空白分隔，子域按后缀匹配。

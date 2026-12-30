@@ -156,11 +156,110 @@ async def _vision_for(ws: Workspace, path: Path, kind: str, *, enabled: bool) ->
     }
 
 
+def _next_generation(registry: dict[str, Any], sha: str) -> int:
+    gens = registry.setdefault("generations", {})
+    val = int(gens.get(sha, 0)) + 1
+    gens[sha] = val
+    return val
+
+
+def invalidate_asset_index(
+    ws: Workspace,
+    sha256: str,
+    *,
+    registry: dict[str, Any] | None = None,
+    save: bool = False,
+) -> dict[str, Any]:
+    """替换或删除素材时立即失效旧镜头索引并推进代际号，阻断迟到写回。"""
+    from clipwright.services import content_index as ci
+
+    reg = registry if registry is not None else ws.load_registry()
+    gen = _next_generation(reg, sha256)
+    reg.setdefault("tombstones", {})[sha256] = {
+        "generation": gen,
+        "removed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    deleted = ci.delete_index(sha256, ws.project_id)
+    if save:
+        ws.save_registry(reg)
+    return {"sha256": sha256, "generation": gen, "index_deleted": deleted}
+
+
+def analysis_entry_dto(entry: dict[str, Any]) -> dict[str, Any]:
+    """把注册表条目转换成统一分析状态 DTO（供 /analysis 接口与前端面板使用）。"""
+    kind = str(entry.get("kind") or "other")
+    completed: list[str] = []
+    missing: list[str] = []
+    if entry.get("meta"):
+        completed.append("probe")
+    else:
+        missing.append("probe")
+
+    shot_info = entry.get("shot_index") if isinstance(entry.get("shot_index"), dict) else {}
+    shot_status = str(shot_info.get("status") or "")
+    shot_count = int(shot_info.get("shot_count") or 0)
+    if kind == "video":
+        if shot_status == "ready" and shot_count > 0:
+            completed.append("shots")
+        else:
+            missing.append("shots")
+
+    vis = entry.get("vision") if isinstance(entry.get("vision"), dict) else {}
+    vis_status = str(vis.get("status") or "")
+    if vis_status == "ok":
+        completed.append("vision")
+    elif kind in ("video", "image"):
+        missing.append("vision")
+
+    rec = entry.get("recognition_summary") if isinstance(entry.get("recognition_summary"), dict) else {}
+    if str(rec.get("status") or "") in ("done", "ready", "ok"):
+        completed.append("speech")
+    elif kind in ("video", "audio"):
+        missing.append("speech")
+
+    status = str(entry.get("analysis_status") or "")
+    if not status:
+        if entry.get("status") == "failed" and not completed:
+            status = "failed"
+        elif kind == "video" and "shots" not in completed:
+            status = "partial" if completed else "pending"
+        elif missing:
+            status = "partial"
+        else:
+            status = "ready"
+
+    retryable = ""
+    if status == "failed":
+        retryable = str(entry.get("error") or shot_info.get("error") or "analysis_failed")
+    elif kind == "video" and "shots" in missing:
+        retryable = str(shot_info.get("error") or "shots_not_indexed")
+    elif vis_status in ("failed", "deferred", "degraded"):
+        retryable = str(vis.get("degraded_reason") or vis.get("reason") or vis_status)
+
+    return {
+        "sha256": str(entry.get("sha256") or ""),
+        "asset_id": str(entry.get("asset_id") or ""),
+        "rel": str(entry.get("rel") or ""),
+        "kind": kind,
+        "status": status,
+        "completed_dimensions": completed,
+        "missing_dimensions": missing,
+        "shot_count": shot_count,
+        "index_version": int(shot_info.get("index_version") or 0),
+        "index_generation": int(entry.get("index_generation") or 0),
+        "retryable_reason": retryable,
+        "indexed_at": str(entry.get("indexed_at") or ""),
+    }
+
+
 async def index_one(ws: Workspace, item: dict[str, Any], registry: dict[str, Any],
-                    *, vision: bool) -> dict[str, Any]:
-    """索引单个素材（元数据 + 标签 + 资产登记 + 视觉）。返回注册表条目。"""
+                    *, vision: bool, local_only: bool = False,
+                    build_shots: bool = True) -> dict[str, Any]:
+    """索引单个素材（元数据 + 资产登记 + 镜头内容索引 + 视觉）。返回注册表条目。"""
     path = Path(item["path"])
     sha = item["sha256"]
+    gen = _next_generation(registry, sha)
+    (registry.get("tombstones") or {}).pop(sha, None)
     entry: dict[str, Any] = {
         "sha256": sha,
         "path": str(path),
@@ -169,9 +268,12 @@ async def index_one(ws: Workspace, item: dict[str, Any], registry: dict[str, Any
         "size": item["size"],
         "mtime": item["mtime"],
         "status": "indexed",
+        "analysis_status": "analyzing",
+        "index_generation": gen,
         "tags": [],
         "meta": {},
-        "vision": {"status": "skipped", "reason": "not_run"},
+        "vision": {"status": "skipped", "reason": "local_only" if local_only else "not_run"},
+        "shot_index": {"status": "skipped", "shot_count": 0},
         "indexed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
@@ -204,8 +306,68 @@ async def index_one(ws: Workspace, item: dict[str, Any], registry: dict[str, Any
     except Exception as e:  # noqa: BLE001
         entry["asset_error"] = str(e)[:200]
 
-    # 3) 视觉解读
-    entry["vision"] = await _vision_for(ws, path, item["kind"], enabled=vision)
+    # 3) 视觉解读（仅本地模式不发起云端多模态调用）
+    if local_only:
+        entry["vision"] = {"status": "skipped", "reason": "local_only", "cost_usd": 0.0}
+    else:
+        entry["vision"] = await _vision_for(ws, path, item["kind"], enabled=vision)
+
+    # 4) M1-02：视频自动触发项目内镜头内容索引（L0 本地探测/切镜/抽帧，同内容自动复用）
+    if item["kind"] == "video" and build_shots and path.is_file():
+        try:
+            from clipwright.services import content_index as ci
+
+            idx = await ci.ensure_index(
+                {
+                    "media_type": "video",
+                    "file_path": str(path),
+                    "sha256": sha,
+                    "asset_id": entry.get("asset_id") or sha[:12],
+                    "filename": path.name,
+                },
+                project_id=ws.project_id,
+                local_only=local_only,
+                mirror=False if local_only else None,
+            )
+            if idx is not None and idx.shots:
+                entry["shot_index"] = {
+                    "status": "ready",
+                    "shot_count": len(idx.shots),
+                    "index_version": int(idx.index_version),
+                    "served_from_cache": bool(idx.served_from_cache),
+                    "project_id": ws.project_id,
+                }
+            else:
+                entry["shot_index"] = {
+                    "status": "failed",
+                    "shot_count": 0,
+                    "error": "no_shots_indexed",
+                }
+        except Exception as exc:  # noqa: BLE001 — 镜头索引失败不丢文件登记
+            entry["shot_index"] = {
+                "status": "failed",
+                "shot_count": 0,
+                "error": str(exc)[:200],
+            }
+            logger.warning("工作区镜头索引失败 %s: %s", path.name, exc)
+
+    # 汇总统一分析状态
+    if entry["status"] == "failed" and entry["shot_index"].get("status") != "ready":
+        entry["analysis_status"] = "failed"
+    elif item["kind"] == "video":
+        if entry["shot_index"].get("status") == "ready":
+            vis_ok = entry["vision"].get("status") == "ok"
+            entry["analysis_status"] = "ready" if vis_ok else "partial"
+        else:
+            entry["analysis_status"] = "partial" if entry.get("meta") else "failed"
+    else:
+        entry["analysis_status"] = "ready" if entry["status"] == "indexed" else "failed"
+
+    # 代际校验：若异步期间该素材已被删除/替换，丢弃迟到写回，避免僵尸镜头复活
+    current_gen = int((registry.get("generations") or {}).get(sha, gen))
+    if current_gen != gen or sha in (registry.get("tombstones") or {}):
+        entry["analysis_status"] = "removed"
+        return entry
 
     registry.setdefault("materials", {})[sha] = entry
     registry.setdefault("paths", {})[item["rel"]] = {
@@ -219,6 +381,7 @@ async def scan_and_index(
     *,
     dry_run: bool = False,
     vision: bool | None = None,
+    local_only: bool = False,
 ) -> dict[str, Any]:
     """扫描 materials/ 并索引新增/变化文件。返回可展示的报告。"""
     from clipwright.services.content_index import sha256_of
@@ -260,12 +423,32 @@ async def scan_and_index(
             report["items"].append({"rel": f["rel"], "status": "failed", "error": str(e)[:120]})
             continue
         if sha in (registry.get("materials") or {}) or sha in {p.get("sha256") for p in known_paths.values()}:
-            # 内容重复（改名/移动/重复投放）：只更新路径映射
+            # 内容重复（改名/移动/重复投放）：只更新路径映射；若该视频尚无镜头索引则补建一次
+            old_sha = str((known_paths.get(f["rel"]) or {}).get("sha256") or "")
             registry.setdefault("paths", {})[f["rel"]] = {
                 "sha256": sha, "size": f["size"], "mtime": f["mtime"],
             }
+            if old_sha and old_sha != sha:
+                still_used = any(
+                    v.get("sha256") == old_sha
+                    for k, v in (registry.get("paths") or {}).items()
+                    if k != f["rel"]
+                )
+                if not still_used:
+                    (registry.get("materials") or {}).pop(old_sha, None)
+                    invalidate_asset_index(ws, old_sha, registry=registry)
             report["deduped"] += 1
             continue
+        old_sha = str((known_paths.get(f["rel"]) or {}).get("sha256") or "")
+        if old_sha and old_sha != sha and not dry_run:
+            still_used = any(
+                v.get("sha256") == old_sha
+                for k, v in (registry.get("paths") or {}).items()
+                if k != f["rel"]
+            )
+            if not still_used:
+                (registry.get("materials") or {}).pop(old_sha, None)
+                invalidate_asset_index(ws, old_sha, registry=registry)
         report["new"] += 1
         planned.append({**f, "sha256": sha})
 
@@ -274,7 +457,7 @@ async def scan_and_index(
         return report
 
     for item in planned:
-        entry = await index_one(ws, item, registry, vision=enabled_vision)
+        entry = await index_one(ws, item, registry, vision=enabled_vision, local_only=local_only)
         if entry.get("vision", {}).get("status") == "deferred":
             report["deferred"] += 1
         if entry["status"] == "indexed":
@@ -327,7 +510,9 @@ def register_upload(ws: Workspace, path: Path, *, vision: bool | None = None) ->
 __all__ = [
     "MAX_FRAMES_PER_FILE",
     "VISION_LLM_CALL_USD",
+    "analysis_entry_dto",
     "index_one",
+    "invalidate_asset_index",
     "scan_and_index",
     "vision_budget",
 ]

@@ -271,6 +271,10 @@ class MaterialInput(BaseModel):
         default=None,
         description="断点续跑：同一输入摘要下的已完成场景与部分候选（stage_subagent 注入）",
     )
+    scope_policy: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="素材来源与本地处理策略（MaterialScopePolicy JSON）",
+    )
 
 
 class MaterialOutput(AgentOutputBase):
@@ -279,6 +283,10 @@ class MaterialOutput(AgentOutputBase):
     candidate_clips: list[dict[str, Any]] = Field(
         default_factory=list,
         description="候选素材列表 [{asset_id, scene_index, score, ...}]",
+    )
+    material_gaps: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="结构化素材缺口列表（MaterialGap JSON）",
     )
     material_notes: list[str] = Field(default_factory=list, exclude=True)
 
@@ -309,6 +317,18 @@ class EditInput(BaseModel):
         default_factory=list,
         description="子 Agent 可用图片资产 [{path, tags, description}]（含主 Agent 新生成的图片）",
     )
+    material_gaps: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="素材阶段上报的结构化缺口（MaterialGap JSON）",
+    )
+    scope_policy: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="素材来源与本地处理策略（MaterialScopePolicy JSON）",
+    )
+    locks: dict[str, Any] = Field(
+        default_factory=dict,
+        description="既有片段/轨道锁定约束（asset/source_window/timeline_slot）",
+    )
 
 
 class EditOutput(AgentOutputBase):
@@ -316,6 +336,18 @@ class EditOutput(AgentOutputBase):
     agent_name: str = "edit_agent"
     timeline: Optional[Timeline] = Field(default=None)
     edit_notes: list[str] = Field(default_factory=list)
+    cut_decisions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="不可变单刀剪辑决定（CutDecision JSON）",
+    )
+    sound_intents: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="声画边界与原声意图（SoundIntent JSON）",
+    )
+    edit_gaps: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="剪辑阶段发现的结构化缺口（MaterialGap JSON）",
+    )
 
 
 class AnimationInput(BaseModel):
@@ -348,6 +380,10 @@ class AnimationInput(BaseModel):
     background_context: dict[str, Any] = Field(
         default_factory=dict,
         description="动画位置的真实背景帧 {frames:[{time,path}], colors, luminance}",
+    )
+    cut_decisions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="剪辑阶段产出的不可变剪辑决定，用于对齐最新画面锚点",
     )
 
 
@@ -390,6 +426,14 @@ class AudioInput(BaseModel):
         default_factory=list,
         description="子 Agent 可用图片资产 [{path, tags, description}]（含主 Agent 新生成的图片）",
     )
+    sound_intents: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="剪辑阶段提交的声画分离与原声意图（J/L-cut、补画面静音）",
+    )
+    cut_decisions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="剪辑阶段产出的剪辑决定（用于定位补画面/锁定区）",
+    )
 
 
 class AudioOutput(AgentOutputBase):
@@ -422,6 +466,14 @@ class QualityInput(BaseModel):
     image_assets: list[dict[str, Any]] = Field(
         default_factory=list,
         description="子 Agent 可用图片资产 [{path, tags, description}]（含主 Agent 新生成的图片）",
+    )
+    cut_decisions: list[dict[str, Any]] = Field(default_factory=list)
+    sound_intents: list[dict[str, Any]] = Field(default_factory=list)
+    material_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    edit_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    exported_video_path: str = Field(
+        default="",
+        description="已导出成片路径（非空时执行真实解码复核）",
     )
 
 
@@ -474,6 +526,10 @@ class QualityOutput(AgentOutputBase):
     #: B19：需要重做时的结构化请求（与 needs 互斥）
     redo_request: Optional[dict[str, Any]] = Field(
         default=None, description="redo 请求（scope/base_artifact_sha/issues）")
+    delivery_status: str = Field(
+        default="",
+        description="独立交付质量状态：verified | degraded | needs_material | unverified | failed",
+    )
 
 
 class PluginAgentInput(BaseModel):

@@ -1182,3 +1182,81 @@ async def patch_task_speech_edit_plan(task_id: str, body: dict[str, Any], reques
     if plan is None:
         raise HTTPException(status_code=status or 422, detail=err or "口播剪辑计划更新失败")
     return {"task_id": task_id, "plan": plan.model_dump(mode="json")}
+
+
+@router.get("/{task_id}/edit-decisions/{decision_id}")
+async def get_task_edit_decision(
+    task_id: str,
+    decision_id: str,
+    request: Request,
+    alt_cursor: int = Query(default=0, ge=0),
+    alt_limit: int = Query(default=2, ge=1, le=10),
+) -> dict[str, Any]:
+    """查询指定剪辑决定的计划/实际窗口、证据摘要、授权、入选理由与分页备选（REV-01）。"""
+    _enforce_task_owner(request, task_id)
+    import json
+    from pathlib import Path
+    from clipwright.services import task_blackboard as bb
+    from clipwright.utils.timebase import ticks_to_seconds
+
+    board = bb.get(task_id) or {}
+    raw_decs = board.get("cut_decisions")
+    if isinstance(raw_decs, dict) and raw_decs.get("path"):
+        try:
+            p = Path(str(raw_decs["path"]))
+            if p.is_file():
+                raw_decs = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            raw_decs = []
+    decisions = raw_decs if isinstance(raw_decs, list) else []
+    dec = next(
+        (d for d in decisions if isinstance(d, dict) and str(d.get("decision_id") or "") == decision_id),
+        None,
+    )
+    if dec is None:
+        raise HTTPException(status_code=404, detail=f"未找到剪辑决定 {decision_id}")
+
+    all_alts = [a for a in (dec.get("alternatives") or []) if isinstance(a, dict)]
+    page_alts = all_alts[alt_cursor: alt_cursor + alt_limit]
+    next_cursor = (alt_cursor + len(page_alts)) if (alt_cursor + len(page_alts)) < len(all_alts) else None
+
+    src_in_t = int(dec.get("source_in_ticks") or 0)
+    src_out_t = int(dec.get("source_out_ticks") or 0)
+    tl_in_t = int(dec.get("timeline_in_ticks") or 0)
+    tl_out_t = int(dec.get("timeline_out_ticks") or 0)
+
+    return {
+        "schema_version": 1,
+        "task_id": task_id,
+        "decision_id": decision_id,
+        "need_id": str(dec.get("need_id") or ""),
+        "scene_ids": list(dec.get("scene_ids") or []),
+        "phrase_ids": list(dec.get("phrase_ids") or []),
+        "planned_ref": str(dec.get("planned_ref") or ""),
+        "actual_window_id": str(dec.get("actual_window_id") or ""),
+        "asset_id": str(dec.get("asset_id") or ""),
+        "media_mode": str(dec.get("media_mode") or "direct_source"),
+        "source_range_sec": [round(ticks_to_seconds(src_in_t), 3), round(ticks_to_seconds(src_out_t), 3)],
+        "timeline_range_sec": [round(ticks_to_seconds(tl_in_t), 3), round(ticks_to_seconds(tl_out_t), 3)],
+        "rank": int(dec.get("rank") or 1),
+        "reason": str(dec.get("reason") or ""),
+        "override_reason": str(dec.get("override_reason") or ""),
+        "locks": dict(dec.get("locks") or {}),
+        "alternatives": [
+            {
+                "asset_id": str(a.get("asset_id") or ""),
+                "window_id": str(a.get("window_id") or ""),
+                "shot_ref": str(a.get("shot_ref") or ""),
+                "title": str(a.get("title") or ""),
+                "rank": int(a.get("rank") or 0),
+                "final_score": a.get("final_score", a.get("score")),
+                "verification": str(a.get("verification") or "unverified"),
+                "source_in_sec": a.get("source_in_sec"),
+                "source_out_sec": a.get("source_out_sec"),
+                "rights": dict(a.get("rights") or {}),
+            }
+            for a in page_alts
+        ],
+        "alternatives_total": len(all_alts),
+        "next_cursor": next_cursor,
+    }

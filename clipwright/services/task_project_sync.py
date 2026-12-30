@@ -186,47 +186,61 @@ def sync_timeline_to_project(task_id: str, task: Any, *, incremental: bool = Fal
         return ""
     try:
         from clipwright.api.project import _manager
+        from clipwright.services.project_manager import ProjectRevisionConflict
 
-        # 中间回写不能覆盖"用户已保存的编辑"：判据是内容指纹——
-        # 项目里这份时间线的 `metadata.agent_sig` 与它自己的 tracks 一致，
-        # 说明"最后动它的是 agent"，可以继续覆盖；不一致说明用户改过，跳过。
-        if incremental:
+        expected_rev: int | None = None
+        if hasattr(_manager, "load"):
             try:
                 existing = _manager.load(pid) or {}
+                if isinstance(existing, dict) and existing:
+                    expected_rev = int(existing.get("revision") or 0)
                 cur = existing.get("timeline") or {}
-                if (cur.get("tracks") or []):
-                    # 判据两条，先看显式语义再看指纹：
-                    #   ① `last_writer` 以 `editor` 开头 = 用户手工改过 → 绝不覆盖；
-                    #   ② 没有该字段（老数据）时用指纹：与 tracks 一致说明还是 agent 上次写的那份。
+                if cur.get("tracks") or []:
                     writer = last_writer_of(cur)
                     if writer.startswith(LAST_WRITER_EDITOR):
-                        logger.info("跳过中间回写：项目 %s 的时间线最后由用户（%s）写入", pid, writer)
+                        logger.info("跳过回写：项目 %s 的时间线最后由用户（%s）写入", pid, writer)
                         return ""
-                    prev_sig = str((cur.get("metadata") or {}).get("agent_sig") or "")
-                    if writer.startswith(LAST_WRITER_AGENT) and prev_sig and prev_sig != _signature(cur):
-                        logger.info("跳过中间回写：项目 %s 的时间线内容已变（指纹不一致）", pid)
-                        return ""
-                    if not writer and prev_sig != _signature(cur):
-                        logger.info("跳过中间回写：项目 %s 的时间线被改过（指纹不一致）", pid)
-                        return ""
+                    if incremental:
+                        prev_sig = str((cur.get("metadata") or {}).get("agent_sig") or "")
+                        if writer.startswith(LAST_WRITER_AGENT) and prev_sig and prev_sig != _signature(cur):
+                            logger.info("跳过中间回写：项目 %s 的时间线内容已变（指纹不一致）", pid)
+                            return ""
+                        if not writer and prev_sig != _signature(cur):
+                            logger.info("跳过中间回写：项目 %s 的时间线被改过（指纹不一致）", pid)
+                            return ""
             except FileNotFoundError:
                 pass
         # 打标：谁最后写的 + 内容指纹（供下一次回写判断"是否被用户改过"）
         timeline = stamp_writer(timeline, f"{LAST_WRITER_AGENT}:{task_id}", sig=True)
-        _manager.save(pid, {"timeline": timeline})
+        try:
+            if expected_rev is not None:
+                _manager.save(pid, {"timeline": timeline}, expect_revision=expected_rev)
+            else:
+                _manager.save(pid, {"timeline": timeline})
+        except TypeError:
+            _manager.save(pid, {"timeline": timeline})
+        except ProjectRevisionConflict as exc:
+            logger.warning("回写时间线冲突已跳过（避免覆盖用户编辑） %s: %s", pid, exc)
+            return ""
         # `save` 会走一次 schema 归一化（补默认值），指纹要以**落盘后的内容**为准，
         # 否则下一次比对必然不一致 → 又变成"只写一次"。
-        try:
-            saved = (_manager.load(pid) or {}).get("timeline") or {}
-            sig = _signature(saved)
-            if sig and str((saved.get("metadata") or {}).get("agent_sig") or "") != sig:
-                saved_meta = dict(saved.get("metadata") or {})
-                saved_meta["agent_sig"] = sig
-                saved_meta["source"] = f"task:{task_id}"
-                saved["metadata"] = saved_meta
-                _manager.save(pid, {"timeline": saved})
-        except Exception as exc:  # noqa: BLE001 — 补指纹失败只影响下一次能否覆盖
-            logger.warning("回写时间线后补指纹失败 %s: %s", pid, exc)
+        if hasattr(_manager, "load"):
+            try:
+                reloaded = _manager.load(pid) or {}
+                saved = reloaded.get("timeline") or {}
+                saved_rev = int(reloaded.get("revision") or 0)
+                sig = _signature(saved)
+                if sig and str((saved.get("metadata") or {}).get("agent_sig") or "") != sig:
+                    saved_meta = dict(saved.get("metadata") or {})
+                    saved_meta["agent_sig"] = sig
+                    saved_meta["source"] = f"task:{task_id}"
+                    saved["metadata"] = saved_meta
+                    try:
+                        _manager.save(pid, {"timeline": saved}, expect_revision=saved_rev)
+                    except TypeError:
+                        _manager.save(pid, {"timeline": saved})
+            except Exception as exc:  # noqa: BLE001 — 补指纹失败只影响下一次能否覆盖
+                logger.warning("回写时间线后补指纹失败 %s: %s", pid, exc)
     except FileNotFoundError:
         logger.warning("回写时间线失败：项目不存在 %s（task=%s）", pid, task_id)
         return ""

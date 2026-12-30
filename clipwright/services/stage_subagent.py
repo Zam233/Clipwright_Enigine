@@ -582,17 +582,38 @@ async def run_stage(task: Any, spec: StageSpec) -> AgentResult:
 
             # CAS 基线必须在所有“执行前写入”（如 reset_timeline）之后取：
             # 否则阶段自己的回退会被当成并发冲突。
+            _active_run_id = str(getattr(spec, "run_id", "") or "")
+            if _active_run_id:
+                bb.register_active_run(task_id, stage, _active_run_id)
             board_revision = bb.revision(task_id)
-            # 断点续跑：material 的输入摘要只取结构产物（不带输出键），
-            # 这样第二次重派（黑板已多出 candidate_clips）仍能命中同一检查点。
+            # 断点续跑：material 输入摘要纳入项目、来源策略、素材清单、索引/模型版本与锁定，
+            # 防止策略收紧或换文件后仍复用过期候选。
             if stage == "material" and isinstance(input_obj, dict) is False:
                 try:
+                    from clipwright.schema.content import INDEX_VERSION as _IDX_VER
                     from clipwright.services import checkpoints as _ckpt
+                    from clipwright.services import content_index as _ci
 
                     _root = str(_workspace_root_of(task) or "")
                     if _root:
+                        _extra = dict(getattr(context, "extra_params", {}) or {})
+                        _scope = getattr(input_obj, "scope_policy", None) or _extra.get("scope_policy")
+                        _manifest_ver = _extra.get("material_manifest_version") or ""
+                        if not _manifest_ver:
+                            try:
+                                _reg_path = Path(_root) / "materials" / "registry.json"
+                                if _reg_path.is_file():
+                                    _manifest_ver = str(_reg_path.stat().st_mtime_ns)
+                            except OSError:
+                                _manifest_ver = ""
                         _digest = _ckpt.digest({
                             "stage": stage,
+                            "project_id": str(_extra.get("project_id") or _extra.get("proceed_project_id") or ""),
+                            "scope_policy": _scope,
+                            "material_manifest_version": _manifest_ver,
+                            "index_version": _IDX_VER,
+                            "model_fingerprint": _ci.current_fingerprint(),
+                            "locks": board.get("locks") or _extra.get("locks") or {},
                             "script_skeleton": board.get("script_skeleton"),
                             "scenes": board.get("scenes"),
                         })

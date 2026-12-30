@@ -78,6 +78,28 @@ class ProjectUpdateRequest(BaseModel):
     folder: str | None = None
     tags: list[str] | None = None
     agent_state: Any = None  # 需求对话/简报/规划书/执行日志，随项目持久化
+    expect_revision: int | None = None
+
+
+class EditProposalCreateRequest(BaseModel):
+    base_revision: int
+    target_clip_ids: list[str]
+    replacement: dict[str, Any]
+    allow_fields: list[str] = ["asset", "source_window"]
+    task_id: str = ""
+    run_id: str = ""
+    board_revision: int = 0
+    policy_digest: str = ""
+
+
+class EditProposalApplyRequest(BaseModel):
+    base_revision: int
+    idempotency_key: str
+
+
+class EditProposalUndoRequest(BaseModel):
+    current_revision: int
+    idempotency_key: str
 
 
 class RenameRequest(BaseModel):
@@ -307,8 +329,21 @@ async def update_project(project_id: str, req: ProjectUpdateRequest, request: Re
             update_data["timeline"] = _stamped
     except Exception as _cmp_err:  # noqa: BLE001 — 打标失败不影响保存
         logger.debug("时间线写入者打标失败 %s: %s", project_id, _cmp_err)
+    expect_rev = update_data.pop("expect_revision", None)
     try:
-        data = _manager.save(project_id, update_data)
+        from clipwright.services.project_manager import ProjectRevisionConflict
+
+        data = _manager.save(project_id, update_data, expect_revision=expect_rev)
+    except ProjectRevisionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "revision_mismatch",
+                "message": str(exc),
+                "expected_revision": exc.expected_revision,
+                "actual_revision": exc.actual_revision,
+            },
+        )
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
     except ValueError as e:
@@ -776,3 +811,97 @@ async def get_project_memory_summary(
         "count": memory.count(),
         "summary": render_summary(memory, limit=limit),
     }
+
+
+# ── M4-02: 局部修改提案、幂等应用、取消与稳定版本撤销 ──────────────
+
+
+@router.post("/{project_id}/edit-proposals")
+async def create_edit_proposal(
+    project_id: str, req: EditProposalCreateRequest, request: Request
+) -> dict[str, Any]:
+    """创建局部剪辑修改提案并计算差异与冲突（不改动原项目时间线）。"""
+    _load_owned(request, project_id)
+    from clipwright.services import edit_proposals as ep
+
+    try:
+        return ep.create_proposal(
+            _manager,
+            project_id,
+            base_revision=req.base_revision,
+            target_clip_ids=req.target_clip_ids,
+            replacement=req.replacement,
+            allow_fields=req.allow_fields,
+            task_id=req.task_id,
+            run_id=req.run_id,
+            board_revision=req.board_revision,
+            policy_digest=req.policy_digest,
+        )
+    except ep.ProposalError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, **exc.extra},
+        )
+
+
+@router.post("/{project_id}/edit-proposals/{proposal_id}/apply")
+async def apply_edit_proposal(
+    project_id: str, proposal_id: str, req: EditProposalApplyRequest, request: Request
+) -> dict[str, Any]:
+    """幂等应用局部修改提案（严格校验修订号、锁与依赖摘要）。"""
+    _load_owned(request, project_id)
+    from clipwright.services import edit_proposals as ep
+
+    try:
+        return ep.apply_proposal(
+            _manager,
+            project_id,
+            proposal_id,
+            base_revision=req.base_revision,
+            idempotency_key=req.idempotency_key,
+        )
+    except ep.ProposalError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, **exc.extra},
+        )
+
+
+@router.post("/{project_id}/edit-proposals/{proposal_id}/cancel")
+async def cancel_edit_proposal(
+    project_id: str, proposal_id: str, request: Request
+) -> dict[str, Any]:
+    """幂等取消待应用提案（不改项目时间线）。"""
+    _load_owned(request, project_id)
+    from clipwright.services import edit_proposals as ep
+
+    try:
+        return ep.cancel_proposal(_manager, project_id, proposal_id)
+    except ep.ProposalError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, **exc.extra},
+        )
+
+
+@router.post("/{project_id}/edit-proposals/{proposal_id}/undo")
+async def undo_edit_proposal(
+    project_id: str, proposal_id: str, req: EditProposalUndoRequest, request: Request
+) -> dict[str, Any]:
+    """按稳定 pre_apply_version_id 撤销提案；存在后续手改则返回 409 保留新稿。"""
+    _load_owned(request, project_id)
+    from clipwright.services import edit_proposals as ep
+
+    try:
+        return ep.undo_proposal(
+            _manager,
+            project_id,
+            proposal_id,
+            current_revision=req.current_revision,
+            idempotency_key=req.idempotency_key,
+        )
+    except ep.ProposalError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, **exc.extra},
+        )

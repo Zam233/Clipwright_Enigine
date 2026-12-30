@@ -11,11 +11,21 @@ from clipwright.tool.base import BaseTool
 def _board_clips(task_id: str) -> list[dict[str, Any]]:
     if not task_id:
         return []
+    import json
+    from pathlib import Path
     from clipwright.services import task_blackboard
 
     board = task_blackboard.get(str(task_id)) or {}
+    raw_clips = board.get("candidate_clips")
+    if isinstance(raw_clips, dict) and raw_clips.get("path"):
+        try:
+            p = Path(str(raw_clips["path"]))
+            if p.is_file():
+                raw_clips = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            raw_clips = []
     rows: list[dict[str, Any]] = []
-    for c in board.get("candidate_clips") or []:
+    for c in (raw_clips if isinstance(raw_clips, list) else []):
         if not isinstance(c, dict):
             continue
         for a in c.get("suggested_assets") or []:

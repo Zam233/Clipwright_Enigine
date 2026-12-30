@@ -321,3 +321,327 @@ class VisionService:
         except Exception as e:
             logger.debug("ffprobe 失败: %s", e)
             return {"width": 0, "height": 0}
+
+    # ── 时间轴网格两阶段解读（M2-02）──
+
+    @staticmethod
+    def _build_vision_messages(
+        prompt_text: str, image_paths: list[str], *, vision_fmt: str
+    ) -> list[dict[str, Any]]:
+        mime_map = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+        }
+        parts: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        for img_path in image_paths:
+            p = Path(img_path)
+            if not p.is_file():
+                continue
+            b64 = base64.b64encode(p.read_bytes()).decode("utf-8")
+            media_type = mime_map.get(p.suffix.lower(), "image/jpeg")
+            if vision_fmt == "anthropic":
+                parts.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": b64},
+                })
+            else:
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{media_type};base64,{b64}"},
+                })
+        return [{"role": "user", "content": parts}]
+
+    @staticmethod
+    def _strip_json_fences(raw: str) -> str:
+        text = str(raw or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            text = "\n".join(line for line in lines if not line.strip().startswith("```"))
+        return text.strip()
+
+    async def _call_multimodal_json(
+        self,
+        *,
+        system_prompt: str,
+        user_text: str,
+        image_paths: list[str],
+    ) -> dict[str, Any]:
+        import asyncio
+        from functools import partial
+        from clipwright.config import settings
+        from clipwright.providers.base import llm_vision_message_format
+        from clipwright.services.llm import LLMService, _resolve_llm_provider
+
+        vision_prov = settings.vision_llm_provider or settings.llm_provider
+        client = LLMService.build_client(
+            provider=vision_prov,
+            api_key=settings.vision_llm_api_key or settings.llm_api_key,
+            model=settings.vision_llm_model or settings.llm_model,
+            base_url=settings.vision_llm_base_url or settings.llm_base_url or "",
+            role="vision",
+        )
+        impl = _resolve_llm_provider(vision_prov)
+        vfmt = llm_vision_message_format(impl) if impl else "openai"
+        full_prompt = f"{system_prompt}\n\n{user_text}" if system_prompt else user_text
+        messages = self._build_vision_messages(full_prompt, image_paths, vision_fmt=vfmt)
+        resp = await asyncio.to_thread(partial(client.generate, messages=messages))
+        if not resp.success:
+            raise RuntimeError(f"视觉模型调用失败: {resp.content}")
+        cleaned = self._strip_json_fences(resp.content)
+        try:
+            data = json.loads(cleaned)
+            return data if isinstance(data, dict) else {}
+        except json.JSONDecodeError:
+            return {"overall_arc": cleaned[:200]}
+
+    @staticmethod
+    def ground_grid_overview(
+        raw_json: dict[str, Any],
+        manifest: Any,
+        *,
+        mode: str = "overview",
+    ) -> Any:
+        """把 VLM 输出的格号严格反查 Manifest 锁定到真实时间点与整数 ticks（防幻觉）。"""
+        from clipwright.schema.timeline_grid import (
+            GridOverviewSummary,
+            GridSegmentFinding,
+            TimelineGridManifest,
+        )
+        from clipwright.utils.timebase import seconds_to_ticks
+
+        mf = (
+            manifest
+            if isinstance(manifest, TimelineGridManifest)
+            else TimelineGridManifest.model_validate(manifest)
+        )
+        cell_map = {c.cell_index: c for c in mf.cells}
+        valid_indices = sorted(cell_map.keys())
+        warnings: list[str] = []
+
+        if not valid_indices:
+            return GridOverviewSummary(
+                mode="zoom" if mode == "zoom" else "overview",
+                source_path=mf.source_path,
+                asset_id=mf.asset_id,
+                overall_arc=str(raw_json.get("overall_arc") or ""),
+                visual_style=str(raw_json.get("visual_style") or ""),
+                grounding_warnings=["Manifest 无可用单元格，无法进行格号反查"],
+            )
+
+        min_idx, max_idx = valid_indices[0], valid_indices[-1]
+        step = max(0.1, float(mf.interval_sec or 1.0))
+        dur = float(mf.duration_sec or 0.0)
+
+        def _clamp_cell(val: Any, field_name: str) -> int | None:
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                warnings.append(f"忽略非法格号 {field_name}={val!r}")
+                return None
+            if num < min_idx or num > max_idx:
+                clamped = max(min_idx, min(max_idx, num))
+                warnings.append(f"格号越界已夹紧 {field_name}: {num} -> {clamped}")
+                return clamped
+            return num
+
+        def _end_sec_for_cell(c_idx: int) -> float:
+            c = cell_map[c_idx]
+            nxt = cell_map.get(c_idx + 1)
+            if nxt is not None and nxt.timestamp_sec > c.timestamp_sec:
+                return round(nxt.timestamp_sec, 4)
+            est = c.timestamp_sec + step
+            if dur > 0:
+                return round(min(dur, est), 4)
+            return round(est, 4)
+
+        segments: list[GridSegmentFinding] = []
+        for item in raw_json.get("segments") or []:
+            if not isinstance(item, dict):
+                continue
+            cs = _clamp_cell(item.get("cell_start"), "segment.cell_start")
+            ce = _clamp_cell(item.get("cell_end", cs), "segment.cell_end")
+            if cs is None or ce is None:
+                continue
+            if ce < cs:
+                warnings.append(f"分段起止格号倒置已交换: {cs}..{ce}")
+                cs, ce = ce, cs
+            st_sec = cell_map[cs].timestamp_sec
+            en_sec = _end_sec_for_cell(ce)
+            segments.append(GridSegmentFinding(
+                label=str(item.get("label") or ""),
+                cell_start=cs,
+                cell_end=ce,
+                start_sec=st_sec,
+                end_sec=en_sec,
+                start_ticks=seconds_to_ticks(st_sec),
+                end_ticks=seconds_to_ticks(en_sec),
+                summary=str(item.get("summary") or ""),
+                subjects=[str(x) for x in (item.get("subjects") or []) if str(x).strip()],
+                visual_mood=str(item.get("visual_mood") or ""),
+                usable_for_roles=[str(x) for x in (item.get("usable_for_roles") or []) if str(x).strip()],
+            ))
+
+        zoom_ranges: list[dict[str, Any]] = []
+        for zr in raw_json.get("recommended_zoom_ranges") or []:
+            if not isinstance(zr, dict):
+                continue
+            cs = _clamp_cell(zr.get("cell_start"), "zoom.cell_start")
+            ce = _clamp_cell(zr.get("cell_end", cs), "zoom.cell_end")
+            if cs is None or ce is None:
+                continue
+            if ce < cs:
+                cs, ce = ce, cs
+            st_sec = cell_map[cs].timestamp_sec
+            en_sec = _end_sec_for_cell(ce)
+            zoom_ranges.append({
+                "cell_start": cs,
+                "cell_end": ce,
+                "start_sec": st_sec,
+                "end_sec": en_sec,
+                "start_ticks": seconds_to_ticks(st_sec),
+                "end_ticks": seconds_to_ticks(en_sec),
+                "reason": str(zr.get("reason") or ""),
+            })
+
+        black_cells = sorted({
+            c.cell_index for c in mf.cells if c.is_black_frame
+        } | {
+            int(x) for x in (raw_json.get("black_or_unusable_cells") or [])
+            if isinstance(x, int) and x in cell_map
+        })
+
+        return GridOverviewSummary(
+            mode="zoom" if mode == "zoom" else "overview",
+            source_path=mf.source_path,
+            asset_id=mf.asset_id,
+            overall_arc=str(raw_json.get("overall_arc") or ""),
+            visual_style=str(raw_json.get("visual_style") or ""),
+            segments=segments,
+            recommended_zoom_ranges=zoom_ranges,
+            black_or_unusable_cells=black_cells,
+            cloud_blocked=False,
+            grounding_warnings=warnings,
+        )
+
+    async def analyze_timeline_grid(
+        self,
+        manifest: Any,
+        *,
+        focus: str = "",
+        policy: Any = None,
+        mode: str = "overview",
+    ) -> Any:
+        """基于时间轴网格图与 Manifest 执行两阶段（overview/zoom）视觉理解。
+
+        隐私红线：``policy.allow_cloud_processing == False``（即 ``local_only=True``）时
+        绝不向云端 VLM 发送网格图像，直接返回纯本地确定性黑场/亮度摘要并置 ``cloud_blocked=True``。
+        """
+        from clipwright import prompts
+        from clipwright.schema.edit_material import MaterialScopePolicy
+        from clipwright.schema.timeline_grid import (
+            GridOverviewSummary,
+            TimelineGridManifest,
+        )
+
+        mf = (
+            manifest
+            if isinstance(manifest, TimelineGridManifest)
+            else TimelineGridManifest.model_validate(manifest)
+        )
+        eff_policy = (
+            policy
+            if isinstance(policy, MaterialScopePolicy)
+            else (MaterialScopePolicy.model_validate(policy) if isinstance(policy, dict) else MaterialScopePolicy())
+        )
+        det_black = [c.cell_index for c in mf.cells if c.is_black_frame]
+
+        if not eff_policy.allow_cloud_processing:
+            return GridOverviewSummary(
+                mode="zoom" if mode == "zoom" else "overview",
+                source_path=mf.source_path,
+                asset_id=mf.asset_id,
+                overall_arc="仅本地模式（local_only=True）：已跳过云端 VLM 读图，仅保留确定性亮度与黑场清单。",
+                black_or_unusable_cells=det_black,
+                cloud_blocked=True,
+                grounding_warnings=["local_only 策略阻断云端视觉请求（零外发）"],
+            )
+
+        page_paths = [p.image_path for p in mf.pages if p.image_path and Path(p.image_path).is_file()]
+        if not page_paths:
+            return GridOverviewSummary(
+                mode="zoom" if mode == "zoom" else "overview",
+                source_path=mf.source_path,
+                asset_id=mf.asset_id,
+                overall_arc="网格图文件不存在，无法执行视觉解读。",
+                black_or_unusable_cells=det_black,
+                grounding_warnings=["未找到可读网格图文件"],
+            )
+
+        sys_prompt = (
+            prompts.VIDEO_TIMELINE_GRID_ZOOM_SYSTEM
+            if mode == "zoom"
+            else prompts.VIDEO_TIMELINE_GRID_OVERVIEW_SYSTEM
+        )
+        cell_table = ", ".join(f"#{c.cell_index:02d}={c.timecode}" for c in mf.cells)
+        user_text = (
+            f"视频: {Path(mf.source_path).name if mf.source_path else mf.asset_id}\n"
+            f"总时长: {mf.duration_sec:.2f}s | 采样区间: [{mf.start_sec:.2f}s, {mf.end_sec:.2f}s) | 步长: {mf.interval_sec:.2f}s\n"
+            f"格号时间对照表: {cell_table}\n"
+            + (f"重点关注: {focus}\n" if focus else "")
+        )
+        raw = await self._call_multimodal_json(
+            system_prompt=sys_prompt,
+            user_text=user_text,
+            image_paths=page_paths,
+        )
+        return self.ground_grid_overview(raw, mf, mode=mode)
+
+    async def triage_preview_grid(
+        self,
+        manifest: Any,
+        *,
+        scene_intent: str = "",
+        exclusions: list[str] | None = None,
+        policy: Any = None,
+    ) -> list[dict[str, Any]]:
+        """对 `frames_mode` 外部图库候选预览网格做单次批量视觉初筛（严格受 local_only 门控）。"""
+        from clipwright import prompts
+        from clipwright.schema.edit_material import MaterialScopePolicy
+        from clipwright.schema.timeline_grid import TimelineGridManifest
+
+        mf = (
+            manifest
+            if isinstance(manifest, TimelineGridManifest)
+            else TimelineGridManifest.model_validate(manifest)
+        )
+        eff_policy = (
+            policy
+            if isinstance(policy, MaterialScopePolicy)
+            else (MaterialScopePolicy.model_validate(policy) if isinstance(policy, dict) else MaterialScopePolicy())
+        )
+        if not eff_policy.allow_cloud_processing:
+            return []
+
+        page_paths = [p.image_path for p in mf.pages if p.image_path and Path(p.image_path).is_file()]
+        if not page_paths:
+            return []
+
+        labels_line = ", ".join(
+            f"{c.label or f'#{c.cell_index:02d}'}({c.source_ref})" for c in mf.cells
+        )
+        excl_line = "、".join(str(x) for x in (exclusions or []) if str(x).strip()) or "无"
+        user_text = (
+            f"候选格对照: {labels_line}\n"
+            f"场景视觉意图: {scene_intent or '通用贴合画面'}\n"
+            f"明确排除项(exclusions): {excl_line}\n"
+        )
+        raw = await self._call_multimodal_json(
+            system_prompt=prompts.WEB_PREVIEW_GRID_TRIAGE_SYSTEM,
+            user_text=user_text,
+            image_paths=page_paths,
+        )
+        scores = raw.get("scores")
+        return [s for s in scores if isinstance(s, dict)] if isinstance(scores, list) else []
