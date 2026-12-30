@@ -435,8 +435,15 @@ def _handle_skill_doc(ns: argparse.Namespace) -> tuple[str, Any]:
             )
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SKILL_DOC_PATH, dest_file)
+        installed_files = [str(dest_file)]
+        ref_src = SKILL_DOC_PATH.parent / "REFERENCE.md"
+        if ref_src.is_file():
+            ref_dst = dest_dir / "REFERENCE.md"
+            shutil.copyfile(ref_src, ref_dst)
+            installed_files.append(str(ref_dst))
         return "skill-doc.install", {
             "installed_to": str(dest_file),
+            "installed_files": installed_files,
             "source": str(SKILL_DOC_PATH),
         }
     raise _ArgParseError(f"未知 skill-doc 子命令: {act}")
