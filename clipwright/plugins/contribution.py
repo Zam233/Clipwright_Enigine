@@ -64,6 +64,10 @@ class ContributionKind(str, Enum):
     #: 协议见 `providers/subject_base.py::SubjectDetectorProvider`；
     #: 具体视觉检测算法归 Provider 插件，核心插件仅经注册表调度。
     SUBJECT_DETECTOR_PROVIDER = "subject_detector_provider"
+    # ── CLI 扩展插件贡献点（2026-12-30）──
+    #: object 需提供 name/dispatch/list_commands 等协议；Engine 仅负责发现与路由，
+    #: 不写死任何 CLI 业务子命令（禁用/卸载插件即同步回收）。
+    CLI_EXTENSION = "cli_extension"
 
 
 class ConflictPolicy(str, Enum):

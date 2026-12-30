@@ -97,6 +97,68 @@ class InjectBody(BaseModel):
     text: str = Field(description="人工注入的指令或修正")
 
 
+class StageRunBody(BaseModel):
+    """M1-01：外部 Agent / CLI 单阶段子 Agent 自由调度请求体。"""
+
+    brief: str = Field(default="", max_length=4000, description="本次阶段任务指令")
+    inputs: dict[str, Any] = Field(
+        default_factory=dict,
+        description="显式阶段输入（留空时自动从任务黑板读取上游产物）",
+    )
+    input_refs: list[str] = Field(
+        default_factory=list,
+        description="可选工作区 artifact 路径引用清单",
+    )
+    args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="阶段附加参数（如 mode / strategy 等）",
+    )
+    expect: dict[str, Any] = Field(default_factory=dict)
+    timeout_sec: float = Field(default=0.0, ge=0.0, description="0 = 使用引擎默认阶段墙钟")
+    dry_run: bool = Field(default=False, description="仅装配输入校验，不执行实际阶段")
+    merge: bool = Field(default=True, description="执行完是否写回任务黑板")
+    refresh: bool = Field(default=False, description="跳过幂等缓存强制重跑")
+
+
+_STAGE_CATALOG: dict[str, dict[str, Any]] = {
+    "requirements": {
+        "description": "需求理解与创作简报/规划改写（不写时间线）",
+        "typical_inputs": ["topic", "creative_brief"],
+        "writes": ["creative_brief", "production_plan"],
+    },
+    "structure": {
+        "description": "分镜结构与脚本文案拆解（产出 script_skeleton）",
+        "typical_inputs": ["topic", "creative_brief", "persona_config"],
+        "writes": ["script_skeleton"],
+    },
+    "material": {
+        "description": "全片素材需求提取、本地/Web 共享池检索、下载核验与窗口匹配",
+        "typical_inputs": ["script_skeleton", "creative_brief", "scope_policy"],
+        "writes": ["candidate_clips", "material_gaps"],
+    },
+    "edit": {
+        "description": "全片剪辑规划与粗剪时间线装配（含节奏、选段与跨镜对白）",
+        "typical_inputs": ["script_skeleton", "candidate_clips", "audio_timeline"],
+        "writes": ["timeline", "cut_decisions"],
+    },
+    "animation": {
+        "description": "MG 动效、图表与文字动画叠加渲染",
+        "typical_inputs": ["script_skeleton", "timeline"],
+        "writes": ["timeline", "animation_clips"],
+    },
+    "audio": {
+        "description": "配音 TTS、BGM 混音、响度与字幕对齐",
+        "typical_inputs": ["script_skeleton", "timeline"],
+        "writes": ["timeline", "audio_timeline", "captions"],
+    },
+    "quality": {
+        "description": "成片/时间线多维质检（音画/黑帧/字幕/语义/视觉）",
+        "typical_inputs": ["timeline", "script_skeleton", "creative_brief"],
+        "writes": ["quality_report"],
+    },
+}
+
+
 def _kernel():
     from clipwright.services.agent_kernel import AgentKernel
 
@@ -204,6 +266,24 @@ async def create_task(payload: CreateTaskBody, request: Request) -> dict:
     if not payload.plan_only:
         _schedule(task.id)
     return {"task": task.to_public(), "planned": True, "started": not payload.plan_only}
+
+
+@router.get("/stages")
+async def list_dispatchable_stages() -> dict:
+    """M1-01：列出全部可自由调度的阶段子 Agent 及其输入/输出契约（须位于 /{task_id} 之前）。"""
+    from clipwright.schema.stage import STAGE_NAMES, TIMELINE_STAGES
+
+    items = []
+    for name in STAGE_NAMES:
+        meta = _STAGE_CATALOG.get(name, {})
+        items.append({
+            "stage": name,
+            "description": meta.get("description", ""),
+            "typical_inputs": list(meta.get("typical_inputs") or []),
+            "writes": list(meta.get("writes") or []),
+            "timeline_writer": name in TIMELINE_STAGES,
+        })
+    return {"stages": items, "count": len(items)}
 
 
 @router.get("/{task_id}")
@@ -1259,4 +1339,112 @@ async def get_task_edit_decision(
         ],
         "alternatives_total": len(all_alts),
         "next_cursor": next_cursor,
+    }
+
+
+@router.get("/{task_id}/blackboard")
+async def get_task_blackboard(
+    task_id: str,
+    request: Request,
+    include_values: bool = Query(default=False, description="是否内联返回小型键值预览"),
+) -> dict:
+    """M1-01：只读查看任务黑板键摘要、版本号与产物路径索引。"""
+    from clipwright.services import task_blackboard as bb
+
+    _enforce_task_owner(request, task_id)
+    task = _kernel().get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
+
+    board = bb.get(task_id) or {}
+    entries: list[dict[str, Any]] = []
+    for key, val in sorted(board.items()):
+        item: dict[str, Any] = {
+            "key": key,
+            "type": type(val).__name__,
+        }
+        if isinstance(val, dict):
+            item["keys"] = sorted(str(k) for k in list(val.keys())[:20])
+            if val.get("path"):
+                item["artifact_path"] = str(val.get("path"))
+            if val.get("artifact"):
+                item["artifact_id"] = str(val.get("artifact"))
+        elif isinstance(val, list):
+            item["length"] = len(val)
+        elif isinstance(val, str):
+            item["length"] = len(val)
+        if include_values:
+            try:
+                raw = json.dumps(val, ensure_ascii=False, default=str)
+                item["preview"] = raw[:1200] + ("…" if len(raw) > 1200 else "")
+            except Exception:  # noqa: BLE001
+                item["preview"] = str(val)[:400]
+        entries.append(item)
+
+    return {
+        "task_id": task_id,
+        "revision": bb.revision(task_id),
+        "count": len(entries),
+        "entries": entries,
+    }
+
+
+@router.post("/{task_id}/stages/{stage}/run")
+async def run_task_stage_direct(
+    task_id: str,
+    stage: str,
+    body: StageRunBody,
+    request: Request,
+) -> dict:
+    """M1-01：外部 Agent / CLI 自由调度单个阶段子 Agent（严格复用 stage_subagent + 黑板 + run 归属）。"""
+    from clipwright.schema.stage import DEFAULT_STAGE_TIMEOUT, STAGE_NAMES, StageSpec
+    from clipwright.services import stage_subagent
+
+    _enforce_task_owner(request, task_id)
+    stage_norm = str(stage or "").strip().lower()
+    if stage_norm not in STAGE_NAMES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"未知阶段: {stage}（允许: {', '.join(STAGE_NAMES)}）",
+        )
+    task = _kernel().get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
+
+    # 不变量 #16：每次真实执行必须有独立 run_id 与递增 attempt
+    prior_runs = [
+        r for r in (stage_subagent.runs_for(task_id) if hasattr(stage_subagent, "runs_for") else [])
+        if str(getattr(r, "stage", "")) == stage_norm
+    ]
+    next_attempt = len(prior_runs) + 1
+    run_id = f"cli_{stage_norm}_{uuid.uuid4().hex[:10]}"
+
+    stage_args = dict(body.args or {})
+    if body.brief:
+        stage_args.setdefault("brief", body.brief)
+    if body.input_refs:
+        stage_args["input_refs"] = list(body.input_refs)
+    if body.expect:
+        stage_args["expect"] = dict(body.expect)
+
+    timeout_val = float(body.timeout_sec) if body.timeout_sec > 0 else DEFAULT_STAGE_TIMEOUT
+    spec = StageSpec(
+        stage=stage_norm,  # type: ignore[arg-type]
+        args=stage_args,
+        inputs=dict(body.inputs or {}),
+        timeout_sec=timeout_val,
+        dry_run=bool(body.dry_run),
+        merge=bool(body.merge),
+        idem_key="" if body.refresh else f"cli:{task_id}:{stage_norm}:{next_attempt}",
+        run_id=run_id,
+        attempt=next_attempt,
+    )
+    result = await stage_subagent.run_stage(task, spec)
+    payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
+    return {
+        "task_id": task_id,
+        "stage": stage_norm,
+        "run_id": run_id,
+        "attempt": next_attempt,
+        "result": payload,
     }

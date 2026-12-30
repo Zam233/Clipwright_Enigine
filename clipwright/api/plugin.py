@@ -456,6 +456,11 @@ async def list_contributions(
                 "order": meta.get("order", 100),
                 **({"icon": meta["icon"]} if meta.get("icon") else {}),
                 **({"visibleWhen": meta["visibleWhen"]} if meta.get("visibleWhen") else {}),
+                **({"routePattern": meta["routePattern"]} if meta.get("routePattern") else {}),
+                **({"presentation": meta["presentation"]} if meta.get("presentation") else {}),
+                **({"trigger": meta["trigger"]} if meta.get("trigger") else {}),
+                **({"panel": meta["panel"]} if meta.get("panel") else {}),
+                **({"onOpenAction": meta["onOpenAction"]} if meta.get("onOpenAction") else {}),
                 **({"layout": meta["layout"]} if meta.get("layout") else {}),
                 **({"payload": meta["payload"]} if meta.get("payload") else {}),
             })
@@ -1056,9 +1061,24 @@ class _PluginProxyBody(BaseModel):
 
 
 def _proxy_target(method_norm: str, action: str, owner: str) -> str | None:
-    """大小写无关地查白名单；method_norm 是 get/post，字典键是 GET/POST。"""
+    """大小写无关地查白名单；并允许任意已注册自有 TOOL 的插件经 POST 调自身非危险工具。
+
+    Engine 层不写死单个插件名：插件只需在 manifest 声明 TOOL 贡献并由门面注册，
+    后续仍由 `_plugin_owns_tool` + `tier != dangerous` + `_contribution_owned_by` 做最终裁定。
+    """
     allowed = _PLUGIN_PROXY_ALLOWED.get(owner) or {}
-    return allowed.get(f"{method_norm.upper()}:{action}")
+    explicit = allowed.get(f"{method_norm.upper()}:{action}")
+    if explicit:
+        return explicit
+    if method_norm.upper() == "POST" and action in ("tool", "tool_read"):
+        from clipwright.plugins.contribution import ContributionKind, ContributionRegistry
+
+        has_own_tool = any(
+            pid == owner for pid, _ in ContributionRegistry.list(ContributionKind.TOOL)
+        )
+        if has_own_tool:
+            return "/api/tool/execute"
+    return None
 
 
 def _plugin_owns_tool(owner: str, tool_name: str) -> bool:
@@ -1142,7 +1162,7 @@ async def plugin_proxy(plugin_id: str, method: str, body: _PluginProxyBody,
         )
 
     # 服务端内部转发（复用既有 handler 逻辑，不出网）
-    if method_norm == "post" and body.action == "tool":
+    if method_norm == "post" and body.action in ("tool", "tool_read"):
         from clipwright.api.tool import _validate_tool_params
         from clipwright.schema.tool import ToolExecResult
         from clipwright.tool import ToolRegistry
@@ -1162,6 +1182,11 @@ async def plugin_proxy(plugin_id: str, method: str, body: _PluginProxyBody,
             raise HTTPException(
                 status_code=403,
                 detail=f"插件 UI 不允许直接调用 dangerous 档工具：{name}",
+            )
+        if body.action == "tool_read" and tier != "read":
+            raise HTTPException(
+                status_code=403,
+                detail=f"只读代理 action=tool_read 仅允许 permission_tier=read 的工具：{name}（当前 {tier or '未声明'}）",
             )
         # costly 档允许（生成类插件的主按钮本就是这个档位），但调用方须在
         # 前端逐次确认；服务端仍按统一 ToolRegistry 入口记录费用与审计。
