@@ -73,7 +73,7 @@ def _bootstrap_cli_extensions() -> None:
                 cli_pids.append(pid)
         if not cli_pids:
             continue
-        loader = PluginLoader(plugins_dir=str(pdir))
+        loader = PluginLoader(plugin_dir=str(pdir))
         for pid in cli_pids:
             if not loader.is_enabled(pid):
                 continue
