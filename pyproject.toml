@@ -35,6 +35,10 @@ dependencies = [
     "pyjwt>=2.8.0",
 ]
 
+[project.scripts]
+clipwright-cli = "clipwright.cli:main"
+cw = "clipwright.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
