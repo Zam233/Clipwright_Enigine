@@ -1,0 +1,13 @@
+id: "cli_bridge"
+name: "Agent CLI 接管桥接（clipwright-cli / cw）"
+version: "1.0.0"
+kind: "capability"
+description: "以插件形式提供面向任意外部 AI Agent 的 Clipwright CLI（自由调度各阶段子 Agent、任务、原子工具、工作区与渲染），并在前端顶部栏注入带 CLI 字样图标的提示词复制小面板"
+author: "Clipwright Team"
+api_version: "2"
+entry_point: "cli_bridge.main"
+permissions: ["noop"]
+contributions:
+  - { kind: cli_extension, id: cli_bridge }
+  - { kind: tool, id: cli_bridge_info }
+  - { kind: ui_slot, id: cli_bridge_launcher }
