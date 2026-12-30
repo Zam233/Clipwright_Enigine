@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-30
 - **分支**：`feat/zam_cli_frontend_expended`（后端 `J:\Clipwright` @ `7228866b`；前端 `J:\Clipweight-Client` @ `88f07d1`）
-- **状态**：Plan 草案（待评审确认后，再进入 PRD / Coding Plan 与代码实施）
+- **状态**：已确认（用户 2026-12-30 裁定全部 4 项决策，进入 PRD / Coding Plan）
 - **约束基线**：遵循 [AGENTS.md](../AGENTS.md) 核心架构不变量（#1 柔性主/阶段子 Agent 派发、#11/#12 语义能力解析与工具自声明权限档位且 `TIER_MAP` 恒空、#13 前端渲染经 `asText`/`sanitizeLayout` 收口、#16 run 身份归属隔离、#17 SSE-only、#19 能力归插件），以及单文件原子提交契约。
 
 ---
@@ -106,7 +106,7 @@ flowchart TB
 2. **全站标准化挂载锚点铺设 + 任意 DOM Portal 注入**：
    - 新增通用组件 `<PluginMount id="..." context={...} className="..." />`：一行代码即可把任意区域变成插件可注入位置；同时支持在页面组件上标注 `data-cw-mount="<id>"`，由全局 `<PluginPortalHost />` 监听并经 React Portal 投递插件渲染结果（真正实现「全站任意声明锚点均可被插件挂载，无需修改宿主业务渲染器」）。
    - 首期在全站关键区域预埋通用 `<PluginMount>` 锚点：
-     - **全局外壳**：`shell.sidebar-header`、`shell.sidebar-footer`（CLI 图标按钮默认挂载点，全站常驻、侧栏折叠/展开态自适应）、`shell.topbar-actions`、`shell.floating.bottom-right`、`shell.floating.top-right`
+     - **全局外壳**：`shell.topbar-actions`（**最上方顶部栏右侧动作区，CLI 图标按钮默认挂载点**，覆盖主壳与沉浸式编辑器顶栏）、`shell.sidebar-header`、`shell.sidebar-footer`、`shell.floating.bottom-right`、`shell.floating.top-right`
      - **各核心页面**：`home.header-actions`、`create.header-actions`、`projects.toolbar`、`editor.header-actions`、`editor.canvas-overlay`、`export.header-actions`、`settings.header-actions`
    - **路由与上下文过滤**：扩展 `SlotContribution` 可选字段 `routePattern`（如 `"/editor/*"` 或 `"*"`，纯前缀/通配匹配，禁止正则 ReDoS），并将当前 `pathname`、`projectId`、`taskId` 注入 `SlotVisibilityContext`，让插件精确控制出现在「全站」还是「特定页面/状态」。
 
@@ -139,7 +139,7 @@ flowchart TB
    - 在 `ContributionKind` 新增 `CLI_EXTENSION = "cli_extension"`（或将 CLI 命令树与插件自身生命周期绑定：启用 `cli_bridge` 插件即提供完整命令；未启用/禁用时 `clipwright-cli` 明确提示插件已禁用并退出）。
    - 在 `pyproject.toml` 注册 `[project.scripts]` 入口：`clipwright-cli = "clipwright.cli:main"`（别名 `cw = "clipwright.cli:main"`），`clipwright/cli.py` 仅做配置解析与向已启用 `CLI_EXTENSION` 插件委托分发（纯引导壳，约 80 行）。
 3. **受限只读能力供前端面板使用**：
-   - `plugins/cli_bridge` 注册一个 `permission_tier="read"` 的只读工具 `cli_bridge_info`（在 `plugin.yaml` 声明，经现有 `/api/plugin/proxy/cli_bridge/post` `action=tool` 即可调用，无需为只读查询单独开放新写代理），返回：CLI 安装状态、当前后端服务 URL、已启用阶段 Agent 列表、`SKILL.md` 路径与按模板生成的安全提示词文本（含 `$CLIPWRIGHT_API_TOKEN` 占位符，绝不含明文密钥）。
+   - `plugins/cli_bridge` 注册一个 `permission_tier="read"` 的只读工具 `cli_bridge_info`（在 `plugin.yaml` 声明，经通用的插件自有只读工具代理 `POST /api/plugin/proxy/{plugin_id}/post` `action=tool` 即可调用，Engine 层不写死 `cli_bridge` 插件名），返回：CLI 安装状态、当前后端服务 URL、当前 `CLIPWRIGHT_API_TOKEN`（按用户裁定允许直出以实现开箱即用复制）、已启用阶段 Agent 列表、`SKILL.md` 路径与按模板生成的提示词文本。
 
 ### 5.2 CLI 命令面设计（覆盖 Clipwright 绝大多数能力）
 
@@ -161,15 +161,15 @@ flowchart TB
 
 ### 5.3 前端注入的 CLI 按钮与小面板体验
 
-- **挂载位置**：`plugins/cli_bridge` 通过 `Contribution(ContributionKind.UI_SLOT, "cli_bridge_launcher", ...)` 注入至 `shell.sidebar-footer`（全站每个页面左侧栏底部常驻，位于健康状态/设置上方；侧栏展开时显示 **`[CLI]` 图标 +「Agent CLI」**，折叠时显示紧凑 **`[CLI]` 图标 + Tooltip**）。
+- **挂载位置**：`plugins/cli_bridge` 通过 `Contribution(ContributionKind.UI_SLOT, "cli_bridge_launcher", ...)` 注入至全站最上方顶部栏 `shell.topbar-actions`（主工作台 `AppShellLayout` 顶栏与沉浸式 `EditorLayout` 顶栏共享同一锚点，全站所有页面顶部一眼可见）。
 - **点击展开小面板（`presentation: "button-popover"`）**：
   - 顶部状态条：后端地址 + 在线状态徽标 + 已就绪阶段 Agent 数；
   - 多标签提示词切换（`tabs`）：
-    1. **快速接管（通用 Agent）**：含 CLI 路径/命令、当前后端地址、环境变量说明与 `SKILL.md` 引导，一键复制即可粘贴给任意外部 Agent；
+    1. **快速接管（通用 Agent）**：含 `clipwright-cli`/`cw` 命令、当前后端地址、当前 `CLIPWRIGHT_API_TOKEN`（按用户裁定直接内联，复制即用）与 `SKILL.md` 路径指引，一键复制即可粘贴给任意外部 Agent；
     2. **Claude Code / Codex / OpenClaw**：给出安装 `SKILL.md` 的一行命令 + 启动接管指令；
     3. **单阶段自由调度示例**：演示如何让外部 Agent 单独调用 `video_timeline_grid` 看片、`agent run material`、`agent run edit`、`render start`；
-  - 每个标签页内置 `copyable` 代码框与一键复制按钮（零明文密钥泄露）。
-- **生命周期验证**：在管理页禁用 `cli_bridge` 插件 → `invalidatePluginSlots()` 广播 → 侧栏 **`[CLI]`** 按钮立即消失，无需刷新页面；重新启用 → 按钮即刻恢复。
+  - 每个标签页内置 `copyable` 代码框与一键复制按钮。
+- **生命周期验证**：在管理页禁用 `cli_bridge` 插件 → `invalidatePluginSlots()` 广播 → 顶部栏 **`[CLI]`** 按钮立即消失，无需刷新页面；重新启用 → 按钮即刻恢复。
 
 ### 5.4 `SKILL.md` 规范设计
 
@@ -196,12 +196,9 @@ flowchart TB
 
 ---
 
-## 7. 待你确认的 4 个设计拍板点（进入 PRD & Coding Plan 前）
+## 7. 已锁定的 4 项设计裁定（2026-12-30 用户确认）
 
-1. **CLI 可执行命令名**：建议主命令 `clipwright-cli`，短别名 `cw`（也可同时支持 `python -m clipwright.cli`），方便各种 Agent 终端调用，你是否偏好其他名字（如 `clipwright`）？
-2. **CLI 按钮默认位置**：建议默认注入在全站持久左侧栏底部 `shell.sidebar-footer`（展开态「`[CLI]` Agent CLI」，折叠态紧凑 `[CLI]` 图标，全站所有页面可见且不挤压画布），同时前端扩展体系本身支持任意其他锚点（顶栏/浮窗/编辑器等）。这个默认位置是否符合预期？
-3. **前端任意位置注入的自由度 vs 安全边界**：
-   - 默认档：**开放式命名空间 `<PluginMount>` + 声明式 `UILayout` / `presentation`（Popover/Drawer/Modal/Floating）+ `data-cw-mount` Portal**（零任意 JS、防 XSS、全自动 `asText` 收口）；
-   - 高级档：保留并增强 **沙箱 iframe（`PluginBundleFrame`）**，供确需自定义交互画面的插件使用（仍走 CSP + 受限后端代理）。
-   - 不开放「未沙箱化的第三方任意 JS 直接注入宿主 window/React 树」以保护主应用稳定性与凭据安全。你是否认可这个安全分级？
-4. **前端提示词里是否包含 Token**：默认**不包含明文 `CLIPWRIGHT_API_TOKEN`**（用 `$CLIPWRIGHT_API_TOKEN` 环境变量占位符 + 配置说明），防止用户误把含密钥的提示词粘贴到公共聊天/日志里；仅自动填充当前后端 URL 与本地命令路径。是否认可？
+1. **CLI 可执行命令名**：主命令 `clipwright-cli` + 短别名 `cw`（同时支持 `python -m clipwright.cli`）。
+2. **CLI 图标按钮默认挂载点**：挂载在全站最上方顶部栏 `shell.topbar-actions`（主工作台顶栏与编辑器顶栏共享挂载点，全站可见）。
+3. **前端任意位置注入的安全分级**：默认档走「开放命名空间 `<PluginMount>` + `data-cw-mount` Portal + 声明式 `UILayout`/`presentation`（Popover/Drawer/Modal/Floating）」，高级档保留并增强 CSP 沙箱 iframe（`PluginBundleFrame`）+ 受限后端代理；不开放未沙箱化任意 JS 注入宿主。
+4. **复制提示词中的 Token 策略**：允许直接在小面板生成的提示词中内联当前 `CLIPWRIGHT_API_TOKEN`（未配置令牌时自然省略），让用户一键复制后即可直接粘贴给外部 Agent 开箱使用。
